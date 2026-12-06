@@ -1,0 +1,368 @@
+// Drives the assistant's tools the way the model would, with no network, and
+// checks the circuit that comes out.
+import { readFileSync } from 'node:fs';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { doc } from '../core/store';
+import { newProject } from '../core/project';
+import { buildNetlist, runErc } from '../core/netlist';
+import { findByRef } from '../core/build';
+import { findSymbol } from '../library';
+import { executeTool, newToolContext, TOOLS, validateInput, type ToolContext } from './tools';
+import { BLOCKS, nearestStandard, tps54202Design } from './blocks';
+
+// Blocks built around real parts fetch them from the supplier; in tests the
+// saved responses stand in for the network.
+beforeAll(() => {
+  vi.stubGlobal('fetch', async (input: string) => {
+    const m = /easyeda\.com\/api\/products\/(C\d+)\/components/.exec(String(input));
+    if (!m) return new Response('{}', { status: 404 });
+    const body = readFileSync(new URL(`../parts/fixtures/${m[1]}.json`, import.meta.url), 'utf8');
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+});
+afterAll(() => vi.unstubAllGlobals());
+
+let ctx: ToolContext;
+
+async function call<T = Record<string, unknown>>(name: string, input: unknown = {}): Promise<T> {
+  const out = await executeTool(name, input, ctx);
+  if (out.isError) throw new Error(`${name} failed: ${out.content}`);
+  return JSON.parse(out.content) as T;
+}
+
+function netPins(name: string): string[] {
+  const net = buildNetlist(doc.get()).netlist.nets.find((n) => n.name === name);
+  return net ? net.pins.map((p) => `${p.ref}.${p.pin}`).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })) : [];
+}
+
+/** Reference of the single component with this value. */
+function refOf(value: string): string {
+  const hits = doc.get().sheets.flatMap((s) => s.components).filter((c) => c.value === value);
+  expect(hits.length, `components with value ${value}`).toBe(1);
+  return hits[0].ref;
+}
+
+beforeEach(() => {
+  doc.load(newProject('test'));
+  ctx = newToolContext();
+  ctx.sheetId = doc.get().sheets[0].id;
+});
+
+describe('tool definitions', () => {
+  it('are well formed and stream their inputs eagerly', () => {
+    const names = new Set<string>();
+    for (const t of TOOLS) {
+      expect(names.has(t.name)).toBe(false);
+      names.add(t.name);
+      expect(t.description && t.description.length).toBeGreaterThan(30);
+      expect(t.input_schema.type).toBe('object');
+      expect(t.eager_input_streaming).toBe(true);
+    }
+  });
+  it('validates inputs, since the server no longer does', () => {
+    const connect = TOOLS.find((t) => t.name === 'connect')!.input_schema;
+    expect(validateInput(connect, { net: 'GND', pins: ['R1.1'] })).toBeNull();
+    expect(validateInput(connect, { net: 'GND' })).toMatch(/missing/);
+    expect(validateInput(connect, { net: 'GND', pins: 'R1.1' })).toMatch(/array/);
+    expect(validateInput(connect, { net: 'GND', pins: [1] })).toMatch(/string/);
+    expect(validateInput(connect, { net: 'GND', pins: [], extra: 1 })).toMatch(/unknown/);
+  });
+  it('reports bad calls as errors instead of throwing', async () => {
+    expect((await executeTool('nope', {}, ctx)).isError).toBe(true);
+    expect((await executeTool('connect', { net: 'X', pins: ['R9.1'] }, ctx)).content).toMatch(/no component R9/);
+    expect((await executeTool('add_component', { device: 'not-a-part' }, ctx)).isError).toBe(true);
+    expect((await executeTool('get_pins', {}, ctx)).isError).toBe(true);
+  });
+});
+
+describe('building by hand', () => {
+  it('adds parts, connects them by net name and reads the result back', async () => {
+    const r = await call<{ ref: string; pins: { number: string }[] }>('add_component', { device: 'R', value: '330' });
+    const led = await call<{ ref: string }>('add_component', { device: 'LED', value: 'Green' });
+    expect(r.ref).toBe('R1');
+    expect(led.ref).toBe('D1');
+    expect(r.pins.map((p) => p.number)).toEqual(['1', '2']);
+    await call('connect', { net: '+5V', pins: ['R1.1'] });
+    await call('connect', { net: 'LED_A', pins: ['R1.2', 'D1.2'] });
+    await call('connect', { net: 'GND', pins: ['D1.1'] });
+    expect(netPins('LED_A')).toEqual(['D1.2', 'R1.2']);
+    expect(netPins('+5V')).toEqual(['R1.1']);
+    expect(ctx.changed).toBe(true);
+
+    const design = await call<{ components: { ref: string }[]; nets: { name: string }[] }>('get_design');
+    expect(design.components.map((c) => c.ref).sort()).toEqual(['D1', 'R1']);
+    expect(design.nets.map((n) => n.name).sort()).toEqual(['+5V', 'GND', 'LED_A']);
+
+    // Connecting again is harmless; moving a pin needs an explicit disconnect.
+    const again = await call<{ skipped?: string[] }>('connect', { net: 'LED_A', pins: ['R1.2'] });
+    expect(again.skipped?.length).toBe(1);
+    const moved = await executeTool('connect', { net: 'OTHER', pins: ['R1.2'] }, ctx);
+    expect(moved.isError).toBe(true);
+    expect(moved.content).toMatch(/already connected to net LED_A/);
+    await call('disconnect', { pins: ['R1.2'] });
+    expect(netPins('LED_A')).toEqual(['D1.2']);
+    await call('connect', { net: 'OTHER', pins: ['R1.2'] });
+    expect(netPins('OTHER')).toEqual(['R1.2']);
+
+    // Removing a part takes its stubs, labels and power symbols with it.
+    await call('remove_component', { ref: 'R1' });
+    const sheet = doc.get().sheets[0];
+    expect(findByRef(doc.get(), 'R1')).toBeUndefined();
+    expect(sheet.labels.map((l) => l.name).sort()).toEqual(['LED_A']);
+    expect(sheet.components.filter((c) => findSymbol(doc.get(), c.symbolId)?.power).map((c) => c.value)).toEqual(['GND']);
+  });
+
+  it('gives the pin list when a pin number is wrong', async () => {
+    await call('add_component', { device: 'NE555' });
+    const out = await executeTool('connect', { net: 'X', pins: ['U1.OUT'] }, ctx);
+    expect(out.isError).toBe(true);
+    expect(out.content).toMatch(/3=OUT/);
+  });
+
+  it('folds a whole turn into one undo step', async () => {
+    await call('add_component', { device: 'R' });
+    await call('add_component', { device: 'C' });
+    await call('connect', { net: 'A', pins: ['R1.1', 'C1.1'] });
+    doc.commit();
+    expect(doc.get().sheets[0].components.length).toBe(2);
+    doc.undo();
+    expect(doc.get().sheets[0].components.length).toBe(0);
+    expect(doc.canUndo()).toBe(false);
+  });
+});
+
+describe('ready-made blocks', () => {
+  it('places every block with defaults and passes the rule check with no errors', async () => {
+    for (const b of BLOCKS) {
+      doc.load(newProject('t'));
+      ctx = newToolContext();
+      ctx.sheetId = doc.get().sheets[0].id;
+      const out = await call<{ components: string[] }>('place_block', { block: b.id });
+      expect(out.components.length, b.id).toBeGreaterThan(1);
+      const errors = runErc(doc.get()).filter((v) => v.severity === 'error');
+      expect(errors.map((e) => e.message), b.id).toEqual([]);
+      expect(buildNetlist(doc.get()).nameConflicts, b.id).toEqual([]);
+    }
+  });
+
+  it('wires the RP2040 minimal system exactly as the reference design', async () => {
+    await call('place_block', { block: 'rp2040_minimal' });
+    const p = doc.get();
+    const u = refOf('RP2040');
+    const flash = refOf('W25Q16JVSSIQ');
+    const xtal = refOf('12MHz');
+    const pick = (net: string, ref: string) => netPins(net).filter((x) => x.startsWith(`${ref}.`));
+
+    // Supplies on the microcontroller.
+    expect(pick('+3V3', u)).toEqual(['1', '10', '22', '33', '42', '43', '44', '48', '49'].map((n) => `${u}.${n}`));
+    expect(pick('+1V1', u)).toEqual(['23', '45', '50'].map((n) => `${u}.${n}`));
+    expect(pick('GND', u)).toEqual([`${u}.19`, `${u}.57`]);
+    // Cross-check the pin NAMES behind those numbers against the symbol.
+    const sym = findSymbol(p, 'RP2040')!;
+    const name = (n: string) => sym.pins.find((x) => x.number === n)!.name;
+    for (const n of ['1', '10', '22', '33', '42', '49']) expect(name(n)).toBe('IOVDD');
+    expect([name('23'), name('50'), name('45'), name('44'), name('48'), name('43'), name('19'), name('57')])
+      .toEqual(['DVDD', 'DVDD', 'VREG_VOUT', 'VREG_VIN', 'USB_VDD', 'ADC_AVDD', 'TESTEN', 'GND']);
+
+    // Flash: each QSPI line joins the same-named pins on both chips.
+    const fsym = findSymbol(p, 'W25Q_Flash')!;
+    const fname = (n: string) => fsym.pins.find((x) => x.number === n)!.name;
+    const qspi: [string, string, string][] = [
+      ['QSPI_SS', '56', '1'], ['QSPI_SCLK', '52', '6'], ['QSPI_SD0', '53', '5'], ['QSPI_SD1', '55', '2'], ['QSPI_SD2', '54', '3'], ['QSPI_SD3', '51', '7'],
+    ];
+    for (const [net, up, fp] of qspi) {
+      expect(name(up)).toBe(net);
+      expect(netPins(net)).toContain(`${u}.${up}`);
+      expect(netPins(net)).toContain(`${flash}.${fp}`);
+    }
+    expect([fname('1'), fname('6'), fname('5'), fname('2'), fname('3'), fname('7'), fname('8'), fname('4')])
+      .toEqual(['~{CS}', 'CLK', 'DI(IO0)', 'DO(IO1)', 'IO2', 'IO3', 'VCC', 'GND']);
+    expect(netPins('QSPI_SCLK').length).toBe(2);
+    expect(netPins('QSPI_SS').length).toBe(4); // chip, flash, pull-up, BOOTSEL resistor
+
+    // Crystal: XIN straight to the crystal, XOUT through 1k.
+    expect(name('20')).toBe('XIN');
+    expect(name('21')).toBe('XOUT');
+    expect(netPins('XIN').filter((x) => x.startsWith(u) || x.startsWith(xtal))).toEqual([`${u}.20`, `${xtal}.1`]);
+    expect(netPins('XIN').length).toBe(3); // + load capacitor
+    expect(netPins('XOUT').length).toBe(2); // chip + series resistor
+    expect(netPins('XTAL_R')).toContain(`${xtal}.3`);
+    expect(netPins('XTAL_R').length).toBe(3); // crystal, series resistor, load capacitor
+    expect(netPins('GND')).toContain(`${xtal}.2`);
+    expect(netPins('GND')).toContain(`${xtal}.4`);
+
+    // USB, reset, debug.
+    expect(name('47')).toBe('USB_DP');
+    expect(name('46')).toBe('USB_DM');
+    expect(netPins('USB_DP').length).toBe(2);
+    expect(netPins('USB_DM').length).toBe(2);
+    expect(netPins('USB_D+').length).toBe(1);
+    expect(name('26')).toBe('RUN');
+    expect(netPins('RUN').length).toBe(2);
+    expect(netPins('SWCLK')).toContain(`${u}.24`);
+    expect(netPins('SWDIO')).toContain(`${u}.25`);
+
+    // One decoupling capacitor per supply pin: 9 on 3V3 (+1 for the flash), 3 on 1V1.
+    const caps = (net: string) => netPins(net).filter((x) => x.startsWith('C')).length;
+    expect(caps('+3V3')).toBe(10);
+    expect(caps('+1V1')).toBe(3);
+
+    // Every GPIO is still free, and nothing else on the chip is left floating.
+    // An unconnected pin sits alone on a generated net.
+    const { nets } = buildNetlist(p).netlist;
+    const open = nets.filter((n) => !n.named && n.pins.length === 1 && n.pins[0].ref === u).map((n) => n.pins[0].pinName);
+    expect(open.length).toBe(30);
+    expect(open.every((n) => n.startsWith('GPIO'))).toBe(true);
+  });
+
+  it('builds the regulators with the right pins', async () => {
+    await call('place_block', { block: 'ldo_ams1117', params: { vout: '3.3', in_net: 'VBUS' } });
+    const u = refOf('AMS1117-3.3');
+    expect(netPins('VBUS').filter((x) => x.startsWith(u))).toEqual([`${u}.3`]);
+    expect(netPins('+3V3').filter((x) => x.startsWith(u))).toEqual([`${u}.2`]);
+    expect(netPins('GND').filter((x) => x.startsWith(u))).toEqual([`${u}.1`]);
+    await call('place_block', { block: 'ldo_sot23_5', params: { out_net: 'VDD' } });
+    const v = refOf('AP2112K-3.3');
+    expect(netPins('+5V').filter((x) => x.startsWith(v))).toEqual([`${v}.1`, `${v}.3`]);
+    expect(netPins('VDD').filter((x) => x.startsWith(v))).toEqual([`${v}.5`]);
+    const bad = await executeTool('place_block', { block: 'ldo_ams1117', params: { volts: '5' } }, ctx);
+    expect(bad.content).toMatch(/no parameter volts/);
+  });
+
+  it('keeps blocks from landing on top of each other', async () => {
+    await call('place_block', { block: 'ldo_ams1117' });
+    await call('place_block', { block: 'led_indicator' });
+    await call('add_component', { device: 'R' });
+    const comps = doc.get().sheets[0].components;
+    const seen = new Set<string>();
+    for (const c of comps) {
+      const k = `${c.x},${c.y}`;
+      expect(seen.has(k), `two parts at ${k}`).toBe(false);
+      seen.add(k);
+    }
+    // The LED block must not have been shorted into the regulator by a stray stub.
+    expect(buildNetlist(doc.get()).nameConflicts).toEqual([]);
+  });
+});
+
+describe('blocks built around real supplier parts', () => {
+  it('sizes the TPS54202 design like the datasheet example', () => {
+    // Datasheet typical application: 8-28 V in, 5 V 2 A out uses 15 uH and 100k / 13.3k.
+    const d = tps54202Design(28, 5, 2);
+    expect(d.inductorUh).toBe(15);
+    expect(d.rTop).toBe(100000);
+    expect(Math.abs(d.voutActual - 5) / 5).toBeLessThan(0.02);
+    expect(d.peak).toBeGreaterThan(2);
+    expect(d.peak).toBeLessThan(2.5);
+    const v33 = tps54202Design(12, 3.3, 1);
+    expect(v33.rBottom).toBe(22100);
+    expect(v33.voutActual).toBeCloseTo(3.293, 2);
+  });
+
+  it('wires the buck converter per the reference circuit', async () => {
+    const out = await call<{ components: string[]; nets: Record<string, string>; tell_the_user: string[] }>('place_block', { block: 'buck_tps54202', params: { vin_max: '12', vout: '5', iout: '1.5' } });
+    const u = refOf('TPS54202DDCR');
+    const l = doc.get().sheets[0].components.find((c) => c.symbolId === 'L')!;
+    expect(l.value).toBe('15u');
+    expect(l.footprintId).toBeUndefined();
+    expect(out.nets).toMatchObject({ input: 'VIN', output: '+5V', ground: 'GND' });
+    const on = (net: string) => netPins(net);
+    expect(on('VIN')).toContain(`${u}.3`);
+    expect(on('GND')).toContain(`${u}.1`);
+    // Switch node: SW pin, boot capacitor, inductor. Nothing else.
+    const sw = on(`${u}_SW`);
+    expect(sw).toContain(`${u}.2`);
+    expect(sw).toContain(`${l.ref}.1`);
+    expect(sw).toHaveLength(3);
+    expect(on(`${u}_BOOT`)).toHaveLength(2);
+    expect(on(`${u}_BOOT`)).toContain(`${u}.6`);
+    // Feedback node: FB pin, both divider resistors, feed-forward capacitor.
+    const fb = on(`${u}_FB`);
+    expect(fb).toContain(`${u}.4`);
+    expect(fb).toHaveLength(4);
+    expect(on('+5V')).toContain(`${l.ref}.2`);
+    // The divider really sets about 5 V.
+    const res = doc.get().sheets[0].components.filter((c) => c.symbolId === 'R').map((c) => c.value).sort();
+    expect(res).toEqual(['100k', '13.7k']);
+    // EN is flagged as intentionally open, so the only complaint is the inductor's missing footprint.
+    const erc = runErc(doc.get());
+    expect(erc.filter((v) => v.severity === 'error')).toEqual([]);
+    expect(erc.map((v) => v.code)).toEqual(['no-footprint']);
+    expect(out.tell_the_user.join(' ')).toMatch(/no footprint yet/);
+    // The regulator carries its real supplier part and footprint.
+    const comp = findByRef(doc.get(), u)!.comp;
+    expect(comp.part?.sku).toBe('C191884');
+    expect(comp.footprintId).toMatch(/^easyeda:SOT-23-6/);
+  });
+
+  it('refuses buck requests the part cannot meet, leaving nothing behind', async () => {
+    for (const [params, why] of [
+      [{ vin_max: '40' }, /at most 28 V/],
+      [{ iout: '3' }, /at most 2 A/],
+      [{ vin_max: '5', vout: '5' }, /at least 6\.5 V/],
+      [{ vout: 'abc' }, /positive numbers/],
+    ] as const) {
+      const r = await executeTool('place_block', { block: 'buck_tps54202', params }, ctx);
+      expect(r.isError).toBe(true);
+      expect(r.content).toMatch(why);
+    }
+    expect(doc.get().sheets[0].components).toHaveLength(0);
+    expect(doc.get().sheets[0].wires).toHaveLength(0);
+  });
+
+  it('wires the USB-C connector as a 5 V device', async () => {
+    await call('place_block', { block: 'usb_c_power' });
+    const j = refOf('TYPE-C-31-M-12');
+    const on = (net: string) => netPins(net).filter((x) => x.startsWith(`${j}.`));
+    expect(on('VBUS')).toEqual([`${j}.A4B9`, `${j}.B4A9`]);
+    expect(on('USB_D+')).toEqual([`${j}.A6`, `${j}.B6`]);
+    expect(on('USB_D-')).toEqual([`${j}.A7`, `${j}.B7`]);
+    expect(on('GND')).toEqual([`${j}.1`, `${j}.2`, `${j}.3`, `${j}.4`, `${j}.A1B12`, `${j}.B1A12`]);
+    // Each CC pin has its own 5.1k to ground: joining them would break detection with some cables.
+    expect(netPins('USB_CC1')).toHaveLength(2);
+    expect(netPins('USB_CC2')).toHaveLength(2);
+    expect(netPins('USB_CC1')).toContain(`${j}.A5`);
+    expect(netPins('USB_CC2')).toContain(`${j}.B5`);
+    expect(doc.get().sheets[0].components.filter((c) => c.symbolId === 'R').map((c) => c.value)).toEqual(['5.1k', '5.1k']);
+    const erc = runErc(doc.get());
+    expect(erc.filter((v) => v.severity === 'error')).toEqual([]);
+    // SBU pins carry no-connect flags, so no unconnected-pin warnings remain.
+    expect(erc.filter((v) => v.code === 'unconnected-pin')).toEqual([]);
+  });
+});
+
+describe('calculators', () => {
+  it('finds preferred values', () => {
+    expect(nearestStandard(4800, 'E24').nearest).toBe(4700);
+    expect(nearestStandard(4800, 'E12').above).toBe(5600);
+    expect(nearestStandard(0.047, 'E12').nearest).toBeCloseTo(0.047);
+    expect(nearestStandard(33200, 'E96').nearest).toBe(33200);
+  });
+  it('sizes a feedback divider and an LED resistor', async () => {
+    const fb = await call<{ best: { r_top: number; r_bottom: number; vout: number; error_pct: number }[] }>('calculate', { kind: 'feedback_divider', vout: 3.3, vref: 0.768 });
+    const b = fb.best[0];
+    expect(Math.abs(b.error_pct)).toBeLessThan(0.5);
+    expect(0.768 * (1 + b.r_top / b.r_bottom)).toBeCloseTo(b.vout, 3);
+    const led = await call<{ resistor: string; actual_current_ma: number }>('calculate', { kind: 'led_resistor', supply: 5, vf: 2, current_ma: 10 });
+    expect(led.resistor).toBe('300');
+    expect(led.actual_current_ma).toBeCloseTo(10, 1);
+    expect((await executeTool('calculate', { kind: 'led_resistor', supply: 2, vf: 3, current_ma: 5 }, ctx)).isError).toBe(true);
+  });
+});
+
+describe('board hand-off', () => {
+  it('carries the schematic to the board', async () => {
+    await call('place_block', { block: 'ldo_ams1117' });
+    const out = await call<{ added: string[]; unrouted_connections: number }>('update_board', { width: 30, height: 20, corner_radius: 1 });
+    expect(out.added.length).toBe(3);
+    expect(out.unrouted_connections).toBeGreaterThan(0);
+    expect(doc.get().board.components.length).toBe(3);
+    // A pour needs the net to exist on the board, and only one per net and layer.
+    expect((await executeTool('add_copper_pour', { net: 'NOPE' }, ctx)).content).toMatch(/No pad on the board is on net "NOPE"/);
+    const pour = await call<{ layer: string; copper_areas: number }>('add_copper_pour', { net: 'GND' });
+    expect(pour.layer).toBe('B.Cu');
+    expect(doc.get().board.zones).toHaveLength(1);
+    expect((await executeTool('add_copper_pour', { net: 'GND' }, ctx)).content).toMatch(/already a GND pour/);
+    expect((await executeTool('add_copper_pour', { net: 'GND', layer: 'In1.Cu' }, ctx)).content).toMatch(/no In1.Cu/);
+  });
+});

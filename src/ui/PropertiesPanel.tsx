@@ -1,0 +1,483 @@
+// Properties of whatever is selected, in either editor. With nothing selected
+// it shows project / board settings.
+import { useEffect, useMemo, useState } from 'react';
+import type { CopperLayer, FootprintDef, PartInfo, Project, SymbolDef, Zone } from '../core/types';
+import { doc, ui, useDoc, useUi } from '../core/store';
+import { getSheet } from '../core/build';
+import { circleOutline, outlineBBox, rectOutline } from '../core/geom';
+import { copperLayers } from '../core/shapes';
+import { zoneFills } from '../core/zones';
+import { allFootprints, embedDefs, findFootprint, findSymbol, libraryDevices } from '../library';
+import { importDxfOutline } from '../pcb/importOutline';
+import { Icon } from './icons';
+
+export function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
+  return (
+    <label className="field">
+      <span className="field-label" title={hint}>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+/** Text input that commits on Enter or blur and reverts on Escape. */
+export function TextInput({ value, onCommit, placeholder, mono }: { value: string; onCommit: (v: string) => void; placeholder?: string; mono?: boolean }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  return (
+    <input
+      className={`input${mono ? ' mono' : ''}`}
+      value={v}
+      placeholder={placeholder}
+      spellCheck={false}
+      onChange={(e) => setV(e.target.value)}
+      onBlur={() => v !== value && onCommit(v)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+        if (e.key === 'Escape') {
+          setV(value);
+          setTimeout(() => (e.target as HTMLInputElement).blur());
+        }
+      }}
+    />
+  );
+}
+
+export function NumInput({ value, onCommit, step = 0.1, min, max, unit = 'mm' }: { value: number; onCommit: (v: number) => void; step?: number; min?: number; max?: number; unit?: string }) {
+  const fmt = (n: number) => String(Math.round(n * 10000) / 10000);
+  const [v, setV] = useState(fmt(value));
+  useEffect(() => setV(fmt(value)), [value]);
+  const commit = () => {
+    let n = Number(v.replace(',', '.'));
+    if (!Number.isFinite(n)) {
+      setV(fmt(value));
+      return;
+    }
+    if (min !== undefined) n = Math.max(min, n);
+    if (max !== undefined) n = Math.min(max, n);
+    setV(fmt(n));
+    if (Math.abs(n - value) > 1e-9) onCommit(n);
+  };
+  return (
+    <span className="num">
+      <input
+        className="input mono"
+        value={v}
+        inputMode="decimal"
+        onChange={(e) => setV(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            const n = (Number(v) || 0) + (e.key === 'ArrowUp' ? step : -step);
+            setV(fmt(n));
+          }
+        }}
+      />
+      {unit && <span className="unit">{unit}</span>}
+    </span>
+  );
+}
+
+/** Footprints whose pads cover every pin of the symbol. */
+function compatibleFootprints(project: Project, sym: SymbolDef | undefined): FootprintDef[] {
+  const all = allFootprints(project);
+  if (!sym || sym.pins.length === 0) return all;
+  const need = new Set(sym.pins.map((p) => p.number));
+  return all.filter((f) => {
+    const have = new Set(f.pads.map((p) => p.number).filter(Boolean));
+    if (have.size < need.size || have.size > need.size + 2) return false;
+    for (const n of need) if (!have.has(n)) return false;
+    return true;
+  });
+}
+
+function FootprintSelect({ project, symbol, value, onChange }: { project: Project; symbol: SymbolDef | undefined; value: string | undefined; onChange: (id: string) => void }) {
+  const { suggested, others } = useMemo(() => {
+    const dev = libraryDevices().find((d) => d.symbolId === symbol?.id);
+    const sugIds = new Set<string>([...(dev?.footprints ?? []), ...(dev?.footprintId ? [dev.footprintId] : []), ...(symbol?.defaultFootprint ? [symbol.defaultFootprint] : [])]);
+    const sug = [...sugIds].map((id) => findFootprint(project, id)).filter((f): f is FootprintDef => !!f);
+    const rest = compatibleFootprints(project, symbol).filter((f) => !sugIds.has(f.id)).sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+    return { suggested: sug, others: rest };
+  }, [project.footprints, symbol]);
+  const known = value && (suggested.some((f) => f.id === value) || others.some((f) => f.id === value));
+  return (
+    <select className="input" value={value ?? ''} onChange={(e) => onChange(e.target.value)}>
+      <option value="">(none)</option>
+      {value && !known && <option value={value}>{value}</option>}
+      {suggested.length > 0 && (
+        <optgroup label="Suggested">
+          {suggested.map((f) => <option key={f.id} value={f.id}>{f.id}</option>)}
+        </optgroup>
+      )}
+      {others.length > 0 && (
+        <optgroup label="Other matching footprints">
+          {others.map((f) => <option key={f.id} value={f.id}>{f.id}</option>)}
+        </optgroup>
+      )}
+    </select>
+  );
+}
+
+export function PartCard({ part, onClear }: { part: PartInfo | undefined; onClear?: () => void }) {
+  if (!part) {
+    return (
+      <div className="part-card empty-part">
+        <span className="muted small">No real part assigned yet.</span>
+        <button className="btn small" onClick={() => ui.patch({ panel: 'parts' })}>
+          <Icon name="search" size={14} /> Find a part
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="part-card">
+      <div className="part-head">
+        <strong>{part.mpn ?? part.sku ?? 'Part'}</strong>
+        {part.basic && <span className="badge ok">basic</span>}
+      </div>
+      {part.manufacturer && <div className="small">{part.manufacturer}</div>}
+      {part.description && <div className="small muted">{part.description}</div>}
+      <div className="part-meta small">
+        {part.supplier && part.sku && <span>{part.supplier} {part.sku}</span>}
+        {part.price !== undefined && <span>${part.price.toFixed(part.price < 0.1 ? 4 : 2)}</span>}
+        {part.stock !== undefined && <span>{part.stock.toLocaleString()} in stock</span>}
+      </div>
+      <div className="row gap">
+        {part.datasheet && <a className="link small" href={part.datasheet} target="_blank" rel="noreferrer">Datasheet</a>}
+        {part.url && <a className="link small" href={part.url} target="_blank" rel="noreferrer">Supplier page</a>}
+        <button className="btn small" onClick={() => ui.patch({ panel: 'parts' })}>Change</button>
+        {onClear && <button className="btn small" onClick={onClear}>Clear</button>}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------- schematic
+
+function SchematicProps() {
+  const project = useDoc((p) => p);
+  const sheetId = useUi((s) => s.sheetId);
+  const selection = useUi((s) => s.selection);
+  const sheet = getSheet(project, sheetId);
+  const sel = new Set(selection);
+  const comps = sheet.components.filter((c) => sel.has(c.id));
+  const labels = sheet.labels.filter((l) => sel.has(l.id));
+  const texts = sheet.texts.filter((t) => sel.has(t.id));
+  const wires = sheet.wires.filter((w) => sel.has(w.id));
+  const edit = (id: string, fn: (c: (typeof comps)[number], d: Project) => void) =>
+    doc.update((d) => {
+      const c = getSheet(d, sheetId).components.find((x) => x.id === id);
+      if (c) fn(c, d);
+    });
+
+  if (comps.length === 1 && selection.length === 1) {
+    const c = comps[0];
+    const sym = findSymbol(project, c.symbolId);
+    if (sym?.power) {
+      return (
+        <div className="props">
+          <div className="props-head">Power port</div>
+          <Field label="Net name"><TextInput value={c.value} onCommit={(v) => v.trim() && edit(c.id, (x) => { x.value = v.trim(); })} /></Field>
+          <p className="muted small">Every power port and label with this name is one net, on every sheet.</p>
+        </div>
+      );
+    }
+    const fp = findFootprint(project, c.footprintId);
+    return (
+      <div className="props">
+        <div className="props-head">{sym?.name ?? c.symbolId}</div>
+        <div className="grid2">
+          <Field label="Reference"><TextInput mono value={c.ref} onCommit={(v) => v.trim() && edit(c.id, (x) => { x.ref = v.trim(); })} /></Field>
+          <Field label="Value"><TextInput value={c.value} onCommit={(v) => edit(c.id, (x) => { x.value = v; })} /></Field>
+        </div>
+        <Field label="Footprint" hint="The copper pattern this part gets on the board">
+          <FootprintSelect project={project} symbol={sym} value={c.footprintId} onChange={(id) => edit(c.id, (x, d) => {
+            if (id) {
+              x.footprintId = id;
+              embedDefs(d, undefined, id);
+            } else delete x.footprintId;
+          })} />
+        </Field>
+        {fp && <div className="muted small">{fp.description}</div>}
+        <div className="props-sub">Real part</div>
+        <PartCard part={c.part} onClear={() => edit(c.id, (x) => { delete x.part; })} />
+        <label className="check">
+          <input type="checkbox" checked={!!c.dnp} onChange={(e) => edit(c.id, (x) => { if (e.target.checked) x.dnp = true; else delete x.dnp; })} />
+          Do not populate (leave out of BOM and assembly)
+        </label>
+        {sym && sym.pins.length > 0 && sym.pins.length <= 64 && (
+          <>
+            <div className="props-sub">Pins</div>
+            <div className="pin-table">
+              {sym.pins.map((p) => (
+                <div key={p.number} className="pin-row"><span className="mono">{p.number}</span><span>{p.name === '~' ? '' : p.name}</span><span className="muted">{p.type.replace('_', ' ')}</span></div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+    );
+  }
+  if (comps.length > 1 && comps.length === selection.length) {
+    const sameSymbol = new Set(comps.map((c) => c.symbolId)).size === 1;
+    const sym = sameSymbol ? findSymbol(project, comps[0].symbolId) : undefined;
+    const all = (fn: (c: (typeof comps)[number], d: Project) => void) => doc.update((d) => {
+      for (const c of getSheet(d, sheetId).components) if (sel.has(c.id)) fn(c, d);
+    });
+    const commonValue = new Set(comps.map((c) => c.value)).size === 1 ? comps[0].value : '';
+    const commonFp = new Set(comps.map((c) => c.footprintId)).size === 1 ? comps[0].footprintId : undefined;
+    return (
+      <div className="props">
+        <div className="props-head">{comps.length} components</div>
+        <div className="muted small">{comps.map((c) => c.ref).join(', ')}</div>
+        <Field label="Value (all)"><TextInput value={commonValue} placeholder="mixed" onCommit={(v) => all((x) => { x.value = v; })} /></Field>
+        {sameSymbol && (
+          <Field label="Footprint (all)">
+            <FootprintSelect project={project} symbol={sym} value={commonFp} onChange={(id) => all((x, d) => {
+              if (id) {
+                x.footprintId = id;
+                embedDefs(d, undefined, id);
+              }
+            })} />
+          </Field>
+        )}
+      </div>
+    );
+  }
+  if (labels.length === 1 && selection.length === 1) {
+    const l = labels[0];
+    return (
+      <div className="props">
+        <div className="props-head">Net label</div>
+        <Field label="Net name"><TextInput value={l.name} onCommit={(v) => v.trim() && doc.update((d) => {
+          const t = getSheet(d, sheetId).labels.find((x) => x.id === l.id);
+          if (t) t.name = v.trim();
+        })} /></Field>
+        <p className="muted small">Labels with the same name are connected, even on different sheets.</p>
+      </div>
+    );
+  }
+  if (texts.length === 1 && selection.length === 1) {
+    const t = texts[0];
+    const upd = (fn: (t: (typeof texts)[number]) => void) => doc.update((d) => {
+      const x = getSheet(d, sheetId).texts.find((y) => y.id === t.id);
+      if (x) fn(x);
+    });
+    return (
+      <div className="props">
+        <div className="props-head">Text note</div>
+        <Field label="Text"><TextInput value={t.text} onCommit={(v) => upd((x) => { x.text = v; })} /></Field>
+        <Field label="Size"><NumInput value={t.size} min={0.5} max={20} step={0.25} onCommit={(v) => upd((x) => { x.size = v; })} /></Field>
+      </div>
+    );
+  }
+  if (selection.length > 0) {
+    return (
+      <div className="props">
+        <div className="props-head">{selection.length} items selected</div>
+        <div className="muted small">{[comps.length && `${comps.length} components`, wires.length && `${wires.length} wires`, labels.length && `${labels.length} labels`].filter(Boolean).join(', ')}</div>
+        <p className="muted small">Drag to move, R to rotate, Del to delete.</p>
+      </div>
+    );
+  }
+  const parts = sheet.components.filter((c) => !findSymbol(project, c.symbolId)?.power).length;
+  return (
+    <div className="props">
+      <div className="props-head">Project</div>
+      <Field label="Name"><TextInput value={project.name} onCommit={(v) => v.trim() && doc.update((d) => { d.name = v.trim(); })} /></Field>
+      <div className="stat-row"><span>Components</span><strong>{parts}</strong></div>
+      <div className="stat-row"><span>Wires</span><strong>{sheet.wires.length}</strong></div>
+      <div className="props-sub">Getting started</div>
+      <ol className="steps small">
+        <li>Pick a part in the library on the left and click on the sheet to place it.</li>
+        <li>Press <kbd>W</kbd> and click pin to pin to wire them, or press <kbd>L</kbd> to connect by net name.</li>
+        <li>Open the PCB tab and press <strong>Update from schematic</strong>.</li>
+      </ol>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- board
+
+function BoardSettings() {
+  const board = useDoc((p) => p.board);
+  const bb = outlineBBox(board.outline);
+  const w = Math.round((bb.x2 - bb.x1) * 1000) / 1000;
+  const h = Math.round((bb.y2 - bb.y1) * 1000) / 1000;
+  const [radius, setRadius] = useState(2);
+  const rule = (k: keyof typeof board.rules, v: number) => doc.update((d) => { (d.board.rules[k] as number) = v; });
+  const setRect = (nw: number, nh: number, r = radius) => doc.update((d) => { d.board.outline = rectOutline(bb.x1, bb.y1, nw, nh, r); });
+  return (
+    <div className="props">
+      <div className="props-head">Board</div>
+      <div className="props-sub">Shape</div>
+      <div className="grid2">
+        <Field label="Width"><NumInput value={w} min={1} max={1000} step={1} onCommit={(v) => setRect(v, h)} /></Field>
+        <Field label="Height"><NumInput value={h} min={1} max={1000} step={1} onCommit={(v) => setRect(w, v)} /></Field>
+      </div>
+      <Field label="Corner radius"><NumInput value={radius} min={0} max={Math.min(w, h) / 2} step={0.5} onCommit={(v) => { setRadius(v); setRect(w, h, v); }} /></Field>
+      <div className="row gap wrap">
+        <button className="btn small" onClick={() => setRect(w, h)}>Rectangle</button>
+        <button className="btn small" onClick={() => doc.update((d) => { const r = Math.min(w, h) / 2; d.board.outline = circleOutline(bb.x1 + r, bb.y1 + r, r); })}>Circle</button>
+        <button className="btn small" onClick={() => ui.patch({ pcbTool: 'outline', selection: [] })}>Edit points…</button>
+        <button className="btn small" onClick={() => void importDxfOutline()} title="Replace the board shape with one drawn in mechanical CAD">Import DXF…</button>
+      </div>
+      <p className="muted small">Setting width, height or radius replaces the outline with a rectangle. Use Edit points for any other shape.</p>
+      <div className="grid2">
+        <Field label="Thickness"><NumInput value={board.thickness} min={0.2} max={6} step={0.2} onCommit={(v) => doc.update((d) => { d.board.thickness = v; })} /></Field>
+        <Field label="Copper layers">
+          <select className="input" value={board.copperLayers} onChange={(e) => doc.update((d) => { d.board.copperLayers = Number(e.target.value) as 2 | 4; })}>
+            <option value={2}>2</option>
+            <option value={4}>4</option>
+          </select>
+        </Field>
+      </div>
+      <div className="props-sub">Design rules</div>
+      <div className="grid2">
+        <Field label="Clearance" hint="Minimum gap between copper of different nets"><NumInput value={board.rules.clearance} min={0.05} step={0.05} onCommit={(v) => rule('clearance', v)} /></Field>
+        <Field label="Track width" hint="Width of new tracks"><NumInput value={board.rules.trackWidth} min={0.05} step={0.05} onCommit={(v) => rule('trackWidth', v)} /></Field>
+        <Field label="Min track"><NumInput value={board.rules.minTrackWidth} min={0.05} step={0.01} onCommit={(v) => rule('minTrackWidth', v)} /></Field>
+        <Field label="Edge clearance"><NumInput value={board.rules.edgeClearance} min={0} step={0.05} onCommit={(v) => rule('edgeClearance', v)} /></Field>
+        <Field label="Via diameter"><NumInput value={board.rules.viaDia} min={0.2} step={0.05} onCommit={(v) => rule('viaDia', v)} /></Field>
+        <Field label="Via drill"><NumInput value={board.rules.viaDrill} min={0.1} step={0.05} onCommit={(v) => rule('viaDrill', v)} /></Field>
+        <Field label="Min drill"><NumInput value={board.rules.minDrill} min={0.1} step={0.05} onCommit={(v) => rule('minDrill', v)} /></Field>
+        <Field label="Min ring" hint="Minimum copper ring around a hole"><NumInput value={board.rules.minAnnular} min={0.05} step={0.01} onCommit={(v) => rule('minAnnular', v)} /></Field>
+      </div>
+      <p className="muted small">Defaults suit JLCPCB and PCBWay standard 2-layer service.</p>
+    </div>
+  );
+}
+
+function BoardProps() {
+  const project = useDoc((p) => p);
+  const selection = useUi((s) => s.selection);
+  const board = project.board;
+  const sel = new Set(selection);
+  const comps = board.components.filter((c) => sel.has(c.id));
+  const tracks = board.tracks.filter((t) => sel.has(t.id));
+  const vias = board.vias.filter((v) => sel.has(v.id));
+  if (selection.length === 0) return <BoardSettings />;
+
+  if (comps.length === 1 && selection.length === 1) {
+    const c = comps[0];
+    const fp = findFootprint(project, c.footprintId);
+    const upd = (fn: (c: (typeof comps)[number]) => void) => doc.update((d) => {
+      const x = d.board.components.find((y) => y.id === c.id);
+      if (x) fn(x);
+    });
+    const nets = [...new Set(Object.values(c.padNets))];
+    return (
+      <div className="props">
+        <div className="props-head">{c.ref} <span className="muted">{c.value}</span></div>
+        <div className="muted small">{fp?.description ?? c.footprintId}</div>
+        <div className="grid2">
+          <Field label="X"><NumInput value={c.x} step={0.25} onCommit={(v) => upd((x) => { x.x = v; })} /></Field>
+          <Field label="Y"><NumInput value={c.y} step={0.25} onCommit={(v) => upd((x) => { x.y = v; })} /></Field>
+          <Field label="Rotation"><NumInput value={c.rot} step={45} unit="°" onCommit={(v) => upd((x) => { x.rot = ((v % 360) + 360) % 360; })} /></Field>
+          <Field label="Side">
+            <select className="input" value={c.side} onChange={(e) => upd((x) => { x.side = e.target.value as 'top' | 'bottom'; })}>
+              <option value="top">Top</option>
+              <option value="bottom">Bottom</option>
+            </select>
+          </Field>
+        </div>
+        <label className="check"><input type="checkbox" checked={!!c.locked} onChange={(e) => upd((x) => { if (e.target.checked) x.locked = true; else delete x.locked; })} /> Lock position</label>
+        <div className="props-sub">Pads</div>
+        <div className="pin-table">
+          {(fp?.pads ?? []).filter((p) => p.number).slice(0, 80).map((p, i) => (
+            <button key={i} className="pin-row as-btn" onClick={() => ui.patch({ highlightNet: c.padNets[p.number] ?? null })}>
+              <span className="mono">{p.number}</span><span>{c.padNets[p.number] ?? <em className="muted">no net</em>}</span>
+            </button>
+          ))}
+        </div>
+        <div className="muted small">{nets.length} nets. Click a pad to highlight its net.</div>
+        <p className="muted small">Value, footprint and nets come from the schematic. Change them there, then update the board.</p>
+      </div>
+    );
+  }
+  if (tracks.length > 0 && tracks.length === selection.length) {
+    const width = new Set(tracks.map((t) => t.width)).size === 1 ? tracks[0].width : 0;
+    const layer = new Set(tracks.map((t) => t.layer)).size === 1 ? tracks[0].layer : '';
+    const len = tracks.reduce((s, t) => s + Math.hypot(t.x2 - t.x1, t.y2 - t.y1), 0);
+    const all = (fn: (t: (typeof tracks)[number]) => void) => doc.update((d) => {
+      for (const t of d.board.tracks) if (sel.has(t.id)) fn(t);
+    });
+    return (
+      <div className="props">
+        <div className="props-head">{tracks.length === 1 ? 'Track' : `${tracks.length} track segments`}</div>
+        <div className="stat-row"><span>Net</span><strong>{[...new Set(tracks.map((t) => t.net || '—'))].join(', ')}</strong></div>
+        <div className="stat-row"><span>Length</span><strong>{len.toFixed(2)} mm</strong></div>
+        <Field label="Width"><NumInput value={width} min={0.05} step={0.05} onCommit={(v) => all((t) => { t.width = v; })} /></Field>
+        <Field label="Layer">
+          <select className="input" value={layer} onChange={(e) => all((t) => { t.layer = e.target.value as CopperLayer; })}>
+            {!layer && <option value="">mixed</option>}
+            {copperLayers(board.copperLayers).map((l) => <option key={l} value={l}>{l}</option>)}
+          </select>
+        </Field>
+      </div>
+    );
+  }
+  if (vias.length > 0 && vias.length === selection.length) {
+    const all = (fn: (v: (typeof vias)[number]) => void) => doc.update((d) => {
+      for (const v of d.board.vias) if (sel.has(v.id)) fn(v);
+    });
+    return (
+      <div className="props">
+        <div className="props-head">{vias.length === 1 ? 'Via' : `${vias.length} vias`}</div>
+        <div className="stat-row"><span>Net</span><strong>{[...new Set(vias.map((v) => v.net || '—'))].join(', ')}</strong></div>
+        <div className="grid2">
+          <Field label="Diameter"><NumInput value={vias[0].dia} min={0.2} step={0.05} onCommit={(v) => all((x) => { x.dia = v; })} /></Field>
+          <Field label="Drill"><NumInput value={vias[0].drill} min={0.1} step={0.05} onCommit={(v) => all((x) => { x.drill = v; })} /></Field>
+        </div>
+      </div>
+    );
+  }
+  const zone = selection.length === 1 ? board.zones.find((z) => z.id === selection[0]) : undefined;
+  if (zone) {
+    const upd = (fn: (z: Zone) => void) => doc.update((d) => {
+      const z = d.board.zones.find((x) => x.id === zone.id);
+      if (z) fn(z);
+    });
+    const nets = [...new Set(board.components.flatMap((c) => Object.values(c.padNets)))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const fill = zoneFills(project).get(zone.id) ?? [];
+    return (
+      <div className="props">
+        <div className="props-head">Copper pour</div>
+        <Field label="Net" hint="The pour joins every pad, via and track of this net that it reaches">
+          <select className="input" value={zone.net} onChange={(e) => { upd((z) => { z.net = e.target.value; }); ui.patch({ highlightNet: e.target.value }); }}>
+            {!nets.includes(zone.net) && <option value={zone.net}>{zone.net || '(none)'}</option>}
+            {nets.map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </Field>
+        <div className="grid2">
+          <Field label="Layer">
+            <select className="input" value={zone.layer} onChange={(e) => upd((z) => { z.layer = e.target.value as CopperLayer; })}>
+              {copperLayers(board.copperLayers).map((l) => <option key={l} value={l}>{l}</option>)}
+            </select>
+          </Field>
+          <Field label="Clearance" hint="Gap kept from copper on other nets">
+            <NumInput value={zone.clearance ?? board.rules.clearance} min={0.1} step={0.05} onCommit={(v) => upd((z) => { z.clearance = v; })} />
+          </Field>
+        </div>
+        <div className="stat-row"><span>Copper areas</span><strong>{fill.length}</strong></div>
+        {fill.length === 0 && <p className="muted small">No copper: nothing on net {zone.net || '(none)'} lies inside this pour on {zone.layer}.</p>}
+        <p className="muted small">The copper refills itself whenever parts or tracks move. Pads of the same net are joined solidly (no thermal relief spokes yet).</p>
+        <button className="btn small" onClick={() => { doc.update((d) => { d.board.zones = d.board.zones.filter((z) => z.id !== zone.id); }); ui.patch({ selection: [] }); }}>Delete pour</button>
+      </div>
+    );
+  }
+  return (
+    <div className="props">
+      <div className="props-head">{selection.length} items selected</div>
+      <div className="muted small">{[comps.length && `${comps.length} components`, tracks.length && `${tracks.length} tracks`, vias.length && `${vias.length} vias`].filter(Boolean).join(', ')}</div>
+      <p className="muted small">Drag to move, R to rotate, F to flip to the other side, Del to delete.</p>
+    </div>
+  );
+}
+
+export function PropertiesPanel() {
+  const view = useUi((s) => s.view);
+  return view === 'schematic' ? <SchematicProps /> : <BoardProps />;
+}

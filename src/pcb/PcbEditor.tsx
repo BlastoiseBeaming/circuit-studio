@@ -1,0 +1,888 @@
+// Board layout: place footprints, route tracks, shape the outline.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Board, BoardLayer, CopperLayer, OutlinePath, Project } from '../core/types';
+import { doc, setStatus, ui, useDoc, useUi, type PcbTool } from '../core/store';
+import {
+  type BBox, arcFromBulge, circleOutline, closestOnSeg, mergeBBox, outlineBBox, outlineSvgPath, outlineToPoly,
+  pointSegDist, rectOutline, rotatePt, samePt, snap,
+} from '../core/geom';
+import { analyzeConnectivity, courtyardBBox, syncBoard, type CopperItem } from '../core/board';
+import { copperLayers, footprintBBox, primContains, primGap, trackPrim, viaPrim } from '../core/shapes';
+import { uid } from '../core/ids';
+import { fillSvgPath, zoneFills } from '../core/zones';
+import { findFootprint } from '../library';
+import { clickCount, useViewport } from '../ui/viewport';
+import { askText, isTyping, toast } from '../ui/dialogs';
+import { Icon } from '../ui/icons';
+import { FootprintView } from './render';
+import { copperDrawOrder, LAYER_COLORS } from './layers';
+import { importDxfOutline } from './importOutline';
+import { autoroute } from './autoroute';
+
+interface RouteState {
+  net: string;
+  layer: CopperLayer;
+  x: number;
+  y: number;
+  width: number;
+  /** Start with the 45 degree leg (true) or the straight leg (false). */
+  diagFirst: boolean;
+}
+
+interface DragState {
+  startX: number;
+  startY: number;
+  clientX: number;
+  clientY: number;
+  moving: boolean;
+  box: boolean;
+  additive: boolean;
+  hitId?: string;
+  wasSelected?: boolean;
+  base?: Board;
+  ids?: Set<string>;
+}
+
+/** Which outline handle is being dragged: path -1 is the board edge, otherwise a cutout index. */
+interface HandleDrag {
+  path: number;
+  vertex: number;
+  mid: boolean;
+}
+
+const TOOLS: { id: PcbTool; icon: string; label: string; key: string }[] = [
+  { id: 'select', icon: 'cursor', label: 'Select and move', key: 'Esc' },
+  { id: 'route', icon: 'route', label: 'Route track', key: 'X' },
+  { id: 'via', icon: 'via', label: 'Place via', key: 'V' },
+  { id: 'zone', icon: 'zone', label: 'Draw copper pour (ground plane)', key: 'Z' },
+  { id: 'outline', icon: 'outline', label: 'Edit board shape', key: 'O' },
+  { id: 'measure', icon: 'measure', label: 'Measure', key: 'M' },
+];
+
+const getPath = (b: Board, i: number): OutlinePath => (i < 0 ? b.outline : b.cutouts[i]);
+
+/** The two legs of a 45-degree route from A to P: returns the corner point. */
+function routeCorner(ax: number, ay: number, px: number, py: number, diagFirst: boolean): { x: number; y: number } {
+  const dx = px - ax;
+  const dy = py - ay;
+  const d = Math.min(Math.abs(dx), Math.abs(dy));
+  const diag = { x: Math.sign(dx) * d, y: Math.sign(dy) * d };
+  return diagFirst ? { x: ax + diag.x, y: ay + diag.y } : { x: px - diag.x, y: py - diag.y };
+}
+
+function boardBBox(project: Project): BBox {
+  let b = outlineBBox(project.board.outline);
+  for (const c of project.board.components) b = mergeBBox(b, footprintBBox(c, findFootprint(project, c.footprintId)));
+  return b;
+}
+
+export function PcbEditor() {
+  const project = useDoc((p) => p);
+  const board = project.board;
+  const tool = useUi((s) => s.pcbTool);
+  const activeLayer = useUi((s) => s.activeLayer);
+  const hiddenLayers = useUi((s) => s.hiddenLayers);
+  const grid = useUi((s) => s.pcbGrid);
+  const showRats = useUi((s) => s.showRatsnest);
+  const selection = useUi((s) => s.selection);
+  const highlightNet = useUi((s) => s.highlightNet);
+  const drc = useUi((s) => s.drc);
+  const focus = useUi((s) => s.focus);
+  const fitRequest = useUi((s) => s.fit);
+  const vp = useViewport({ x: 120, y: 80, k: 12 });
+  const { view } = vp;
+
+  const [cursor, setCursor] = useState({ x: 0, y: 0 });
+  const [route, setRoute] = useState<RouteState | null>(null);
+  const [box, setBox] = useState<BBox | null>(null);
+  const [measure, setMeasure] = useState<{ x1: number; y1: number; x2: number; y2: number; done: boolean } | null>(null);
+  const [selVertex, setSelVertex] = useState<{ path: number; vertex: number } | null>(null);
+  /** Corners of the copper pour being drawn. */
+  const [zoneDraft, setZoneDraft] = useState<number[] | null>(null);
+  const drag = useRef<DragState | null>(null);
+  const handle = useRef<HandleDrag | null>(null);
+  const spaceDown = useRef(false);
+
+  const hidden = useMemo(() => new Set<BoardLayer>(hiddenLayers), [hiddenLayers]);
+  const selSet = useMemo(() => new Set(selection), [selection]);
+  const conn = useMemo(() => analyzeConnectivity(project), [project.board, project.footprints]);
+  const fills = useMemo(() => zoneFills(project), [project.board, project.footprints]);
+  const netNames = useMemo(() => [...new Set(board.components.flatMap((c) => Object.values(c.padNets)))].sort(), [board.components]);
+  const layers = copperLayers(board.copperLayers);
+  const layerShown = (l: BoardLayer) => !hidden.has(l);
+
+  // ------------------------------------------------------------- view
+  const fitAll = useCallback(() => vp.fit(boardBBox(doc.get()), 50), [vp.fit]);
+  useEffect(() => {
+    const t = setTimeout(fitAll, 30);
+    return () => clearTimeout(t);
+  }, [fitAll, fitRequest]);
+  useEffect(() => {
+    if (focus && focus.view === 'pcb') vp.centerOn(focus.x, focus.y, 30);
+  }, [focus, vp.centerOn]);
+  useEffect(() => {
+    if (!layers.includes(activeLayer)) ui.patch({ activeLayer: 'F.Cu' });
+  }, [activeLayer, board.copperLayers]);
+
+  // -------------------------------------------------------- hit tests
+  const itemAt = (x: number, y: number, tol: number, onlyNet?: string): CopperItem | null => {
+    let best: CopperItem | null = null;
+    for (const it of conn.items) {
+      if (onlyNet !== undefined && it.net !== onlyNet) continue;
+      if (!it.layers.some(layerShown)) continue;
+      if (!primContains(it.prim, x, y, tol)) continue;
+      // Prefer things on the active layer, then vias and pads over tracks.
+      const score = (it.layers.includes(activeLayer) ? 2 : 0) + (it.kind === 'track' ? 0 : 1);
+      const bs = best ? (best.layers.includes(activeLayer) ? 2 : 0) + (best.kind === 'track' ? 0 : 1) : -1;
+      if (score > bs) best = it;
+    }
+    return best;
+  };
+
+  const hitBoard = (x: number, y: number, tol: number): { kind: 'via' | 'track' | 'component' | 'zone'; id: string } | null => {
+    const it = itemAt(x, y, tol);
+    if (it && it.kind !== 'pad') return { kind: it.kind, id: it.id };
+    let best: { id: string; area: number } | null = null;
+    for (const c of board.components) {
+      const b = courtyardBBox(c, findFootprint(project, c.footprintId));
+      if (x < b.x1 - tol || x > b.x2 + tol || y < b.y1 - tol || y > b.y2 + tol) continue;
+      const area = (b.x2 - b.x1) * (b.y2 - b.y1);
+      if (!best || area < best.area) best = { id: c.id, area };
+    }
+    if (best) return { kind: 'component', id: best.id };
+    // A pour is picked by its outline.
+    for (const z of board.zones) {
+      if (!layerShown(z.layer)) continue;
+      const n = z.pts.length;
+      for (let i = 0; i < n; i += 2) {
+        const j = (i + 2) % n;
+        if (pointSegDist(x, y, z.pts[i], z.pts[i + 1], z.pts[j], z.pts[j + 1]) <= tol) return { kind: 'zone', id: z.id };
+      }
+    }
+    return null;
+  };
+
+  /** Snap to copper of the given net (pad centres, via centres, track ends), else to the grid. */
+  const snapCopper = (wx: number, wy: number, net: string | null, layer: CopperLayer | null): { x: number; y: number; item: CopperItem | null } => {
+    const r = Math.max(0.35, 10 / view.k);
+    let best: { x: number; y: number; d: number; item: CopperItem } | null = null;
+    const consider = (x: number, y: number, item: CopperItem) => {
+      const d = Math.hypot(x - wx, y - wy);
+      if (d <= r && (!best || d < best.d)) best = { x, y, d, item };
+    };
+    for (const it of conn.items) {
+      if (net !== null && it.net !== net) continue;
+      if (layer !== null && !it.layers.includes(layer)) continue;
+      if (!it.layers.some(layerShown)) continue;
+      if (it.kind === 'track') {
+        consider(it.prim.pts[0], it.prim.pts[1], it);
+        consider(it.prim.pts[2], it.prim.pts[3], it);
+      } else consider(it.x, it.y, it);
+    }
+    if (best) {
+      const b = best as { x: number; y: number; item: CopperItem };
+      return { x: b.x, y: b.y, item: b.item };
+    }
+    return { x: snap(wx, grid), y: snap(wy, grid), item: null };
+  };
+
+  // ------------------------------------------------------------ edits
+  const setTool = (t: PcbTool) => {
+    setRoute(null);
+    setMeasure(null);
+    setSelVertex(null);
+    setZoneDraft(null);
+    ui.patch({ pcbTool: t, selection: t === 'select' ? ui.get().selection : [] });
+  };
+
+  /** Ask which net a new pour belongs to, then add it on the active layer. */
+  const createZone = async (pts: number[]) => {
+    const suggestions = [...netNames.filter((n) => /gnd|vss/i.test(n)), ...netNames.filter((n) => !/gnd|vss/i.test(n))].slice(0, 12);
+    const net = await askText({
+      title: `Copper pour on ${activeLayer}`,
+      label: 'Net to connect the pour to. It flows around everything on other nets.',
+      value: suggestions[0] ?? 'GND',
+      suggestions,
+    });
+    if (!net?.trim()) return;
+    const id = uid('z');
+    doc.update((d) => {
+      d.board.zones.push({ id, net: net.trim(), layer: activeLayer, pts });
+    });
+    ui.patch({ pcbTool: 'select', selection: [id], highlightNet: net.trim() });
+    if (!netNames.includes(net.trim())) toast(`No pad is on net "${net.trim()}" yet, so the pour has no copper.`, 'info');
+  };
+
+  const finishZone = () => {
+    const pts = zoneDraft;
+    setZoneDraft(null);
+    if (pts && pts.length >= 6) void createZone(pts);
+  };
+
+  const coverBoard = () => {
+    const b = outlineBBox(board.outline);
+    // Slightly larger than the board: the fill is trimmed to the outline anyway.
+    void createZone([b.x1 - 1, b.y1 - 1, b.x2 + 1, b.y1 - 1, b.x2 + 1, b.y2 + 1, b.x1 - 1, b.y2 + 1]);
+  };
+
+  const doSync = () => {
+    let report = { added: [] as string[], updated: [] as string[], removed: [] as string[], warnings: [] as string[] };
+    doc.update((d) => {
+      report = syncBoard(d);
+    });
+    const parts = [
+      report.added.length && `${report.added.length} added`,
+      report.updated.length && `${report.updated.length} updated`,
+      report.removed.length && `${report.removed.length} removed`,
+    ].filter(Boolean);
+    toast(parts.length ? `Board updated: ${parts.join(', ')}` : 'Board already matches the schematic', 'ok');
+    for (const w of report.warnings.slice(0, 3)) toast(w, 'error');
+    if (report.added.length) setTimeout(fitAll, 50);
+  };
+
+  const [routing, setRouting] = useState(false);
+  /** Let the autorouter finish the missing connections. One undo step. */
+  const runAutoroute = () => {
+    if (routing) return;
+    setRouting(true);
+    setStatus('Autorouting…');
+    // Give the button a moment to show it is busy before the router takes the thread.
+    setTimeout(() => {
+      try {
+        const only = highlightNet && conn.ratsnest.some((r) => r.net === highlightNet) && selection.length > 0 ? [highlightNet] : undefined;
+        const r = autoroute(doc.get(), { nets: only });
+        if (r.tracks.length || r.vias.length) {
+          doc.update((d) => {
+            d.board.tracks.push(...r.tracks);
+            d.board.vias.push(...r.vias);
+          });
+        }
+        const left = r.failed.length;
+        if (!r.routed && !left) toast('Nothing to route: every connection is already made.', 'ok');
+        else if (!left) toast(`Autorouted ${r.routed} connection${r.routed === 1 ? '' : 's'}. Check the result, then Ctrl+Z undoes it in one step.`, 'ok');
+        else toast(`Autorouted ${r.routed} connection${r.routed === 1 ? '' : 's'}; ${left} could not be routed cleanly and ${left === 1 ? 'is' : 'are'} left for you${r.timedOut ? ' (time limit reached)' : ''}.`, 'info');
+      } catch (err) {
+        toast(`Autorouter failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      } finally {
+        setRouting(false);
+        setStatus('');
+      }
+    }, 30);
+  };
+
+  const trackWidthFor = (net: string): number => board.rules.netWidths?.[net] ?? board.rules.trackWidth;
+
+  const startRoute = (wx: number, wy: number): void => {
+    const tol = Math.max(0.15, 6 / view.k);
+    const it = itemAt(wx, wy, tol);
+    if (!it || !it.net) {
+      toast(it ? 'That pad has no net. Connect it in the schematic first.' : 'Start a track on a pad, via or existing track.', 'info');
+      return;
+    }
+    let layer = activeLayer;
+    if (!it.layers.includes(layer)) {
+      layer = it.layers[0];
+      ui.patch({ activeLayer: layer });
+    }
+    let x = it.x, y = it.y;
+    if (it.kind === 'track') {
+      const [x1, y1, x2, y2] = it.prim.pts;
+      const s = snapCopper(wx, wy, it.net, layer);
+      if (s.item) {
+        x = s.x;
+        y = s.y;
+      } else {
+        const c = closestOnSeg(wx, wy, x1, y1, x2, y2);
+        x = c.x;
+        y = c.y;
+      }
+    }
+    setRoute({ net: it.net, layer, x, y, width: trackWidthFor(it.net), diagFirst: false });
+    ui.patch({ highlightNet: it.net, selection: [] });
+  };
+
+  const addSegments = (d: Project, r: RouteState, tx: number, ty: number): void => {
+    const c = routeCorner(r.x, r.y, tx, ty, r.diagFirst);
+    const pts = [r.x, r.y, c.x, c.y, tx, ty];
+    for (let i = 0; i + 3 < pts.length; i += 2) {
+      if (samePt(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], 1e-4)) continue;
+      d.board.tracks.push({ id: uid('t'), net: r.net, layer: r.layer, width: r.width, x1: pts[i], y1: pts[i + 1], x2: pts[i + 2], y2: pts[i + 3] });
+    }
+  };
+
+  const routeClick = (wx: number, wy: number, finish: boolean): void => {
+    if (!route) return startRoute(wx, wy);
+    const s = snapCopper(wx, wy, route.net, route.layer);
+    if (samePt(s.x, s.y, route.x, route.y, 1e-4)) {
+      setRoute(null);
+      return;
+    }
+    doc.update((d) => addSegments(d, route, s.x, s.y));
+    // Landing on copper of the same net completes the connection.
+    setRoute(s.item || finish ? null : { ...route, x: s.x, y: s.y });
+  };
+
+  const routeVia = (): void => {
+    if (!route) return;
+    const s = snapCopper(cursor.x, cursor.y, route.net, route.layer);
+    const idx = layers.indexOf(route.layer);
+    const next = layers[(idx + 1) % layers.length];
+    doc.update((d) => {
+      addSegments(d, route, s.x, s.y);
+      if (!d.board.vias.some((v) => samePt(v.x, v.y, s.x, s.y, 1e-3))) {
+        d.board.vias.push({ id: uid('v'), net: route.net, x: s.x, y: s.y, dia: d.board.rules.viaDia, drill: d.board.rules.viaDrill });
+      }
+    });
+    ui.patch({ activeLayer: next });
+    setRoute({ ...route, x: s.x, y: s.y, layer: next });
+  };
+
+  const removeSelection = () => {
+    const ids = new Set(ui.get().selection);
+    if (selVertex && tool === 'outline') {
+      doc.update((d) => {
+        const p = getPath(d.board, selVertex.path);
+        if (!p) return;
+        const min = p.pts.some((v) => v.bulge) ? 2 : 3;
+        if (p.pts.length > min) {
+          p.pts.splice(selVertex.vertex, 1);
+        } else if (selVertex.path >= 0) {
+          d.board.cutouts.splice(selVertex.path, 1);
+        }
+      });
+      setSelVertex(null);
+      return;
+    }
+    if (!ids.size) return;
+    const compCount = board.components.filter((c) => ids.has(c.id)).length;
+    doc.update((d) => {
+      d.board.tracks = d.board.tracks.filter((t) => !ids.has(t.id));
+      d.board.vias = d.board.vias.filter((v) => !ids.has(v.id));
+      d.board.zones = d.board.zones.filter((z) => !ids.has(z.id));
+    });
+    if (compCount) toast('Parts come from the schematic. Delete them there, then update the board.', 'info');
+    ui.patch({ selection: [...ids].filter((id) => board.components.some((c) => c.id === id)) });
+  };
+
+  const rotateSelection = (deg: number) => {
+    const ids = new Set(ui.get().selection);
+    if (!ids.size) return;
+    doc.update((d) => {
+      const comps = d.board.components.filter((c) => ids.has(c.id) && !c.locked);
+      const tracks = d.board.tracks.filter((t) => ids.has(t.id));
+      const vias = d.board.vias.filter((v) => ids.has(v.id));
+      const single = comps.length === 1 && !tracks.length && !vias.length;
+      let px = 0, py = 0;
+      if (single) {
+        px = comps[0].x;
+        py = comps[0].y;
+      } else {
+        let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+        const g = (x: number, y: number) => {
+          x1 = Math.min(x1, x); y1 = Math.min(y1, y); x2 = Math.max(x2, x); y2 = Math.max(y2, y);
+        };
+        comps.forEach((c) => g(c.x, c.y));
+        tracks.forEach((t) => {
+          g(t.x1, t.y1);
+          g(t.x2, t.y2);
+        });
+        vias.forEach((v) => g(v.x, v.y));
+        px = snap((x1 + x2) / 2, grid);
+        py = snap((y1 + y2) / 2, grid);
+      }
+      const map = (x: number, y: number) => {
+        const r = rotatePt(x - px, y - py, deg);
+        return { x: Math.round((px + r.x) * 1e4) / 1e4, y: Math.round((py + r.y) * 1e4) / 1e4 };
+      };
+      for (const c of comps) {
+        const p = map(c.x, c.y);
+        c.x = p.x;
+        c.y = p.y;
+        c.rot = (((c.rot + deg) % 360) + 360) % 360;
+      }
+      for (const t of tracks) {
+        const a = map(t.x1, t.y1), b = map(t.x2, t.y2);
+        Object.assign(t, { x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+      }
+      for (const v of vias) Object.assign(v, map(v.x, v.y));
+    });
+  };
+
+  const flipSelection = () => {
+    const ids = new Set(ui.get().selection);
+    doc.update((d) => {
+      for (const c of d.board.components) {
+        if (!ids.has(c.id) || c.locked) continue;
+        c.side = c.side === 'bottom' ? 'top' : 'bottom';
+        c.rot = (360 - c.rot) % 360;
+      }
+    });
+  };
+
+  // ---------------------------------------------------- outline edits
+  const outlineHandles = useMemo(() => {
+    if (tool !== 'outline') return [];
+    const out: { path: number; vertex: number; x: number; y: number; mid: boolean }[] = [];
+    const add = (p: OutlinePath, pi: number) => {
+      const n = p.pts.length;
+      p.pts.forEach((v, i) => {
+        out.push({ path: pi, vertex: i, x: v.x, y: v.y, mid: false });
+        const w = p.pts[(i + 1) % n];
+        const b = v.bulge ?? 0;
+        let mx = (v.x + w.x) / 2, my = (v.y + w.y) / 2;
+        if (Math.abs(b) > 1e-9) {
+          mx += ((w.y - v.y) * b) / 2;
+          my -= ((w.x - v.x) * b) / 2;
+        }
+        out.push({ path: pi, vertex: i, x: mx, y: my, mid: true });
+      });
+    };
+    add(board.outline, -1);
+    board.cutouts.forEach((c, i) => add(c, i));
+    return out;
+  }, [tool, board.outline, board.cutouts]);
+
+  const addCutout = (round: boolean) => {
+    const b = outlineBBox(board.outline);
+    const cx = snap((b.x1 + b.x2) / 2, grid), cy = snap((b.y1 + b.y2) / 2, grid);
+    doc.update((d) => {
+      d.board.cutouts.push(round ? circleOutline(cx, cy, 3) : rectOutline(cx - 4, cy - 3, 8, 6, 0));
+    });
+  };
+
+  const insertVertexAt = (wx: number, wy: number): boolean => {
+    const tol = 6 / view.k;
+    const paths: [OutlinePath, number][] = [[board.outline, -1], ...board.cutouts.map((c, i): [OutlinePath, number] => [c, i])];
+    for (const [p, pi] of paths) {
+      const n = p.pts.length;
+      for (let i = 0; i < n; i++) {
+        const a = p.pts[i], b = p.pts[(i + 1) % n];
+        if (a.bulge) continue;
+        if (pointSegDist(wx, wy, a.x, a.y, b.x, b.y) <= tol) {
+          const c = closestOnSeg(wx, wy, a.x, a.y, b.x, b.y);
+          doc.update((d) => {
+            getPath(d.board, pi).pts.splice(i + 1, 0, { x: snap(c.x, grid), y: snap(c.y, grid) });
+          });
+          setSelVertex({ path: pi, vertex: i + 1 });
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // ---------------------------------------------------------- pointer
+  const onPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    if (vp.panStart(e, spaceDown.current && e.button === 0)) return;
+    if (e.button !== 0) return;
+    const clicks = clickCount(e);
+    const w = vp.toWorld(e.clientX, e.clientY);
+    const tol = Math.max(0.1, 5 / view.k);
+
+    if (tool === 'route') {
+      routeClick(w.x, w.y, clicks >= 2);
+      return;
+    }
+    if (tool === 'via') {
+      const s = snapCopper(w.x, w.y, null, null);
+      const it = itemAt(s.x, s.y, tol);
+      doc.update((d) => {
+        if (!d.board.vias.some((v) => samePt(v.x, v.y, s.x, s.y, 1e-3))) {
+          d.board.vias.push({ id: uid('v'), net: it?.net ?? '', x: s.x, y: s.y, dia: d.board.rules.viaDia, drill: d.board.rules.viaDrill });
+        }
+      });
+      return;
+    }
+    if (tool === 'zone') {
+      const p = { x: snap(w.x, grid), y: snap(w.y, grid) };
+      if (clicks >= 2) {
+        finishZone();
+        return;
+      }
+      const d = zoneDraft ?? [];
+      // Clicking the first corner again closes the shape.
+      if (d.length >= 6 && Math.hypot(d[0] - p.x, d[1] - p.y) <= Math.max(grid, 8 / view.k)) finishZone();
+      else if (!(d.length >= 2 && samePt(d[d.length - 2], d[d.length - 1], p.x, p.y))) setZoneDraft([...d, p.x, p.y]);
+      return;
+    }
+    if (tool === 'measure') {
+      const p = { x: snap(w.x, grid), y: snap(w.y, grid) };
+      if (!measure || measure.done) setMeasure({ x1: p.x, y1: p.y, x2: p.x, y2: p.y, done: false });
+      else setMeasure({ ...measure, x2: p.x, y2: p.y, done: true });
+      return;
+    }
+    if (tool === 'outline') {
+      const r = 8 / view.k;
+      // Corner handles win over the arc handles between them.
+      const h = outlineHandles.filter((o) => Math.hypot(o.x - w.x, o.y - w.y) <= r).sort((a, b) => Number(a.mid) - Number(b.mid))[0];
+      if (h) {
+        handle.current = { path: h.path, vertex: h.vertex, mid: h.mid };
+        setSelVertex(h.mid ? null : { path: h.path, vertex: h.vertex });
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } else if (clicks >= 2) {
+        insertVertexAt(w.x, w.y);
+      } else setSelVertex(null);
+      return;
+    }
+    // Select tool.
+    const hit = hitBoard(w.x, w.y, tol);
+    const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    if (hit) {
+      const was = selSet.has(hit.id);
+      let sel = selection;
+      if (additive) sel = was ? selection.filter((i) => i !== hit.id) : [...selection, hit.id];
+      else if (!was) sel = [hit.id];
+      const single = sel.length === 1 ? conn.items.find((i) => i.id === sel[0] && i.kind !== 'pad') : undefined;
+      const zoneNet = sel.length === 1 ? board.zones.find((z) => z.id === sel[0])?.net : undefined;
+      ui.patch({ selection: sel, highlightNet: single?.net || zoneNet || (sel.length ? ui.get().highlightNet : null) });
+      drag.current = { startX: w.x, startY: w.y, clientX: e.clientX, clientY: e.clientY, moving: false, box: false, additive, hitId: hit.id, wasSelected: was };
+    } else {
+      if (!additive) ui.patch({ selection: [], highlightNet: null });
+      drag.current = { startX: w.x, startY: w.y, clientX: e.clientX, clientY: e.clientY, moving: false, box: true, additive };
+    }
+  };
+
+  const onPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (vp.panMove(e)) return;
+    const w = vp.toWorld(e.clientX, e.clientY);
+    const p = route ? snapCopper(w.x, w.y, route.net, route.layer) : { x: snap(w.x, grid), y: snap(w.y, grid) };
+    if (p.x !== cursor.x || p.y !== cursor.y) setCursor({ x: p.x, y: p.y });
+    if (tool === 'measure' && measure && !measure.done) setMeasure({ ...measure, x2: p.x, y2: p.y });
+
+    const h = handle.current;
+    if (h) {
+      doc.update((d) => {
+        const path = getPath(d.board, h.path);
+        if (!path) return;
+        const v = path.pts[h.vertex];
+        if (!h.mid) {
+          v.x = snap(w.x, grid);
+          v.y = snap(w.y, grid);
+          return;
+        }
+        const nx = path.pts[(h.vertex + 1) % path.pts.length];
+        const dx = nx.x - v.x, dy = nx.y - v.y;
+        const c = Math.hypot(dx, dy);
+        if (c < 1e-6) return;
+        // Signed height of the pointer above the chord, along the arc-side normal.
+        const s = ((w.x - (v.x + nx.x) / 2) * dy - (w.y - (v.y + nx.y) / 2) * dx) / c;
+        let b = (2 * s) / c;
+        if (Math.abs(b) < 0.04) b = 0;
+        b = Math.max(-1, Math.min(1, b));
+        if (b) v.bulge = Math.round(b * 1000) / 1000;
+        else delete v.bulge;
+      }, { transient: true });
+      return;
+    }
+
+    const d = drag.current;
+    if (!d) return;
+    if (d.box) {
+      if (Math.hypot(e.clientX - d.clientX, e.clientY - d.clientY) > 3) {
+        setBox({ x1: Math.min(d.startX, w.x), y1: Math.min(d.startY, w.y), x2: Math.max(d.startX, w.x), y2: Math.max(d.startY, w.y) });
+      }
+      return;
+    }
+    if (!d.moving) {
+      if (Math.hypot(e.clientX - d.clientX, e.clientY - d.clientY) < 4) return;
+      const sel = ui.get().selection;
+      if (!sel.length) return;
+      d.moving = true;
+      d.base = doc.get().board;
+      d.ids = new Set(sel);
+    }
+    const dx = snap(w.x - d.startX, grid);
+    const dy = snap(w.y - d.startY, grid);
+    const base = d.base!, ids = d.ids!;
+    doc.update((draft) => {
+      const bc = new Map(base.components.map((c) => [c.id, c]));
+      for (const c of draft.board.components) {
+        const b = bc.get(c.id);
+        if (b && ids.has(c.id) && !c.locked) {
+          c.x = Math.round((b.x + dx) * 1e4) / 1e4;
+          c.y = Math.round((b.y + dy) * 1e4) / 1e4;
+        }
+      }
+      const bt = new Map(base.tracks.map((t) => [t.id, t]));
+      for (const t of draft.board.tracks) {
+        const b = bt.get(t.id);
+        if (b && ids.has(t.id)) Object.assign(t, { x1: b.x1 + dx, y1: b.y1 + dy, x2: b.x2 + dx, y2: b.y2 + dy });
+      }
+      const bz = new Map(base.zones.map((z) => [z.id, z]));
+      for (const z of draft.board.zones) {
+        const b = bz.get(z.id);
+        if (b && ids.has(z.id)) z.pts = b.pts.map((v, i) => v + (i % 2 === 0 ? dx : dy));
+      }
+      const bv = new Map(base.vias.map((v) => [v.id, v]));
+      for (const v of draft.board.vias) {
+        const b = bv.get(v.id);
+        if (b && ids.has(v.id)) Object.assign(v, { x: b.x + dx, y: b.y + dy });
+      }
+    }, { transient: true });
+  };
+
+  const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    const travelled = vp.panEnd(e);
+    if (travelled !== null) {
+      if (e.button === 2 && travelled < 4) {
+        if (route) setRoute(null);
+        else if (zoneDraft) finishZone();
+        else if (tool !== 'select') setTool('select');
+      }
+      return;
+    }
+    if (handle.current) {
+      handle.current = null;
+      doc.commit();
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+      return;
+    }
+    const d = drag.current;
+    drag.current = null;
+    if (!d) return;
+    e.currentTarget.releasePointerCapture?.(e.pointerId);
+    if (d.box) {
+      if (box) {
+        const inside = (x: number, y: number) => x >= box.x1 && x <= box.x2 && y >= box.y1 && y <= box.y2;
+        const ids: string[] = [];
+        for (const c of board.components) if (inside(c.x, c.y)) ids.push(c.id);
+        for (const t of board.tracks) if (layerShown(t.layer) && inside(t.x1, t.y1) && inside(t.x2, t.y2)) ids.push(t.id);
+        for (const v of board.vias) if (inside(v.x, v.y)) ids.push(v.id);
+        ui.patch({ selection: d.additive ? [...new Set([...selection, ...ids])] : ids });
+        setBox(null);
+      }
+      return;
+    }
+    if (d.moving) doc.commit();
+    else if (d.hitId && d.wasSelected && !d.additive && selection.length > 1) ui.patch({ selection: [d.hitId] });
+  };
+
+  // --------------------------------------------------------- keyboard
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (ui.get().view !== 'pcb' || isTyping(e) || document.querySelector('.modal-backdrop')) return;
+      if (e.key === ' ') {
+        spaceDown.current = true;
+        e.preventDefault();
+        return;
+      }
+      if (e.ctrlKey || e.metaKey) {
+        if (e.key.toLowerCase() === 'a') {
+          ui.patch({ selection: [...board.components, ...board.tracks, ...board.vias].map((i) => i.id) });
+          e.preventDefault();
+        }
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (e.key === 'Escape') {
+        if (route) setRoute(null);
+        else if (zoneDraft) setZoneDraft(null);
+        else if (measure) setMeasure(null);
+        else if (ui.get().pcbTool !== 'select') setTool('select');
+        else ui.patch({ selection: [], highlightNet: null });
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (route) doc.undo();
+        else removeSelection();
+      } else if (k === 'x') setTool('route');
+      else if (k === 'v') {
+        if (route) routeVia();
+        else setTool('via');
+      } else if (k === 'z') setTool('zone');
+      else if (e.key === 'Enter' && zoneDraft) finishZone();
+      else if (k === 'o') setTool('outline');
+      else if (k === 'm') setTool('measure');
+      else if (k === 'r') rotateSelection(e.shiftKey ? -90 : 90);
+      else if (k === 'f') flipSelection();
+      else if (e.key === 'Home') fitAll();
+      else if (k === '/' && route) setRoute({ ...route, diagFirst: !route.diagFirst });
+      else if (/^[1-4]$/.test(e.key) && layers[Number(e.key) - 1]) {
+        const l = layers[Number(e.key) - 1];
+        ui.patch({ activeLayer: l });
+        if (route) setRoute({ ...route, layer: l });
+      } else return;
+      e.preventDefault();
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.key === ' ') spaceDown.current = false;
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+    };
+  });
+
+  // ----------------------------------------------------------- render
+  const order = copperDrawOrder(board.copperLayers, activeLayer);
+  const corner = route ? routeCorner(route.x, route.y, cursor.x, cursor.y, route.diagFirst) : null;
+  // Would the track being drawn come too close to copper of another net?
+  const routeBlocked = useMemo(() => {
+    if (!route || !corner) return false;
+    const segs = [trackPrim({ x1: route.x, y1: route.y, x2: corner.x, y2: corner.y, width: route.width }), trackPrim({ x1: corner.x, y1: corner.y, x2: cursor.x, y2: cursor.y, width: route.width })];
+    for (const it of conn.items) {
+      if (it.net === route.net || !it.layers.includes(route.layer)) continue;
+      for (const s of segs) if (primGap(s, it.prim) < board.rules.clearance - 5e-4) return true;
+    }
+    return false;
+  }, [route, corner?.x, corner?.y, cursor.x, cursor.y, conn, board.rules.clearance]);
+
+  let gridPx = grid * view.k;
+  let gridStep = grid;
+  while (gridPx < 9) {
+    gridPx *= 5;
+    gridStep *= 5;
+  }
+  const padText = view.k >= 26;
+  const edgeD = outlineSvgPath(board.outline) + board.cutouts.map(outlineSvgPath).join('');
+  const hs = 5 / view.k;
+  const unrouted = conn.ratsnest.length;
+  const schParts = useMemo(() => project.sheets.reduce((n, s) => n + s.components.filter((c) => c.footprintId).length, 0), [project.sheets]);
+  const hint =
+    tool === 'route' ? (route ? `Routing ${route.net} on ${route.layer}: click to add a corner, V drops a via and changes layer, / flips the bend, Esc ends` : 'Click a pad, via or track to start routing')
+    : tool === 'via' ? 'Click to place a via'
+    : tool === 'zone' ? (zoneDraft ? 'Click to add corners; double-click, Enter or click the first corner to finish' : `Click the corners of the area to pour copper on ${activeLayer}, or use Cover whole board`)
+    : tool === 'outline' ? 'Drag corners to reshape, drag the small diamonds to bend an edge into an arc, double-click an edge to add a corner, Del removes one'
+    : tool === 'measure' ? 'Click two points to measure'
+    : 'Drag to move, R rotates, F flips to the other side, X routes';
+
+  return (
+    <div className="editor">
+      <div className="toolstrip">
+        {TOOLS.map((t) => (
+          <button key={t.id} className={`tool${tool === t.id ? ' active' : ''}`} title={`${t.label} (${t.key})`} onClick={() => setTool(t.id)}>
+            <Icon name={t.icon} />
+          </button>
+        ))}
+        <div className="tool-sep" />
+        <button className="tool" title="Rotate (R)" onClick={() => rotateSelection(90)}><Icon name="rotate" /></button>
+        <button className="tool" title="Flip to other side (F)" onClick={flipSelection}><Icon name="flip" /></button>
+        <button className="tool" title="Delete (Del)" onClick={removeSelection}><Icon name="trash" /></button>
+        <div className="tool-sep" />
+        <button className="tool" title="Fit to window (Home)" onClick={fitAll}><Icon name="fit" /></button>
+      </div>
+      <div className="canvas-wrap">
+        <div className="canvas-actions">
+          <button className="btn primary small" onClick={doSync} title="Bring parts and connections over from the schematic">
+            <Icon name="sync" size={14} /> Update from schematic
+          </button>
+          {unrouted > 0 && tool === 'select' && (
+            <button className="btn small" onClick={runAutoroute} disabled={routing} title="Route the remaining connections automatically. It keeps the clearance rules and leaves what it cannot do cleanly.">
+              <Icon name="route" size={14} /> {routing ? 'Routing…' : 'Autoroute'}
+            </button>
+          )}
+          {tool === 'zone' && <button className="btn small" onClick={coverBoard}>Cover whole board</button>}
+          {tool === 'outline' && (
+            <>
+              <button className="btn small" onClick={() => void importDxfOutline()} title="Replace the board shape with one drawn in mechanical CAD">Import DXF…</button>
+              <button className="btn small" onClick={() => addCutout(false)}>Add rectangular cutout</button>
+              <button className="btn small" onClick={() => addCutout(true)}>Add round cutout</button>
+              <button className="btn small" onClick={() => setTool('select')}>Done</button>
+            </>
+          )}
+          <span className={`pill ${unrouted ? 'warn' : 'ok'}`}>{unrouted ? `${unrouted} connection${unrouted === 1 ? '' : 's'} to route` : board.components.length ? 'Fully routed' : 'Empty board'}</span>
+        </div>
+        {board.components.length === 0 && schParts > 0 && (
+          <div className="canvas-empty">
+            <p>The schematic has {schParts} part{schParts === 1 ? '' : 's'} that are not on the board yet.</p>
+            <button className="btn primary" onClick={doSync}><Icon name="sync" size={15} /> Update from schematic</button>
+          </div>
+        )}
+        <svg
+          ref={vp.svgRef}
+          className={`canvas pcb tool-${tool}`}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <defs>
+            <pattern id="pcb-grid" width={gridPx} height={gridPx} patternUnits="userSpaceOnUse" x={view.x} y={view.y}>
+              <circle cx={0.6} cy={0.6} r={0.6} className="grid-dot" />
+            </pattern>
+          </defs>
+          <rect width="100%" height="100%" fill="url(#pcb-grid)" />
+          <g transform={`translate(${view.x} ${view.y}) scale(${view.k})`}>
+            <path className="pcb-board" d={edgeD} fillRule="evenodd" />
+            {order.map((layer) => layerShown(layer) && (
+              <g key={layer} className={`pcb-layer${layer === activeLayer ? ' active' : ''}`}>
+                {board.zones.filter((z) => z.layer === layer).map((z) => (
+                  <g key={z.id} className={`pcb-zone${selSet.has(z.id) ? ' selected' : ''}${highlightNet && z.net === highlightNet ? ' hl' : ''}`}>
+                    <path className="pcb-zone-fill" d={fillSvgPath(fills.get(z.id) ?? [])} fillRule="evenodd" fill={LAYER_COLORS[layer]} />
+                    <polygon className="pcb-zone-outline" points={z.pts.join(' ')} stroke={LAYER_COLORS[layer]} />
+                  </g>
+                ))}
+                {board.tracks.filter((t) => t.layer === layer).map((t) => (
+                  <line
+                    key={t.id}
+                    className={`pcb-track${selSet.has(t.id) ? ' selected' : ''}${highlightNet && t.net === highlightNet ? ' hl' : ''}`}
+                    x1={t.x1} y1={t.y1} x2={t.x2} y2={t.y2}
+                    stroke={LAYER_COLORS[layer]} strokeWidth={t.width}
+                  />
+                ))}
+              </g>
+            ))}
+            {board.components.map((c) => (
+              <FootprintView key={c.id} comp={c} fp={findFootprint(project, c.footprintId)} selected={selSet.has(c.id)} highlightNet={highlightNet} hidden={hidden} padText={padText} />
+            ))}
+            {board.vias.map((v) => (
+              <g key={v.id} className={`pcb-via${selSet.has(v.id) ? ' selected' : ''}${highlightNet && v.net === highlightNet ? ' hl' : ''}`}>
+                <circle cx={v.x} cy={v.y} r={v.dia / 2} className="pcb-via-ring" />
+                <circle cx={v.x} cy={v.y} r={v.drill / 2} className="pcb-hole" />
+              </g>
+            ))}
+            {layerShown('Edge.Cuts') && <path className="pcb-edge" d={edgeD} />}
+            {showRats && conn.ratsnest.map((r, i) => (
+              <line key={i} className={`pcb-rat${highlightNet && r.net === highlightNet ? ' hl' : ''}`} x1={r.x1} y1={r.y1} x2={r.x2} y2={r.y2} />
+            ))}
+            {board.components.filter((c) => selSet.has(c.id)).map((c) => {
+              const b = courtyardBBox(c, findFootprint(project, c.footprintId));
+              return <rect key={`s${c.id}`} className="sel-box" x={b.x1 - 0.15} y={b.y1 - 0.15} width={b.x2 - b.x1 + 0.3} height={b.y2 - b.y1 + 0.3} />;
+            })}
+            {drc.filter((v) => v.x !== undefined && v.code !== 'unrouted').map((v, i) => (
+              <circle key={i} className={`marker ${v.severity}`} cx={v.x} cy={v.y} r={7 / view.k} />
+            ))}
+            {route && corner && (
+              <g className={`pcb-route${routeBlocked ? ' blocked' : ''}`} stroke={LAYER_COLORS[route.layer]} strokeWidth={route.width}>
+                <polyline points={`${route.x},${route.y} ${corner.x},${corner.y} ${cursor.x},${cursor.y}`} />
+              </g>
+            )}
+            {tool === 'via' && <circle className="pcb-via-ghost" cx={cursor.x} cy={cursor.y} r={board.rules.viaDia / 2} />}
+            {zoneDraft && (
+              <polyline className="pcb-zone-draft" points={`${zoneDraft.join(' ')} ${cursor.x} ${cursor.y}`} stroke={LAYER_COLORS[activeLayer]} />
+            )}
+            {tool === 'outline' && outlineHandles.map((h, i) => {
+              const on = !h.mid && selVertex?.path === h.path && selVertex.vertex === h.vertex;
+              return h.mid
+                ? <rect key={i} className="handle mid" x={h.x - hs * 0.7} y={h.y - hs * 0.7} width={hs * 1.4} height={hs * 1.4} transform={`rotate(45 ${h.x} ${h.y})`} />
+                : <rect key={i} className={`handle${on ? ' on' : ''}`} x={h.x - hs} y={h.y - hs} width={hs * 2} height={hs * 2} />;
+            })}
+            {measure && (
+              <g className="pcb-measure">
+                <line x1={measure.x1} y1={measure.y1} x2={measure.x2} y2={measure.y2} />
+                <text x={(measure.x1 + measure.x2) / 2} y={(measure.y1 + measure.y2) / 2 - 8 / view.k} fontSize={13 / view.k} textAnchor="middle">
+                  {Math.hypot(measure.x2 - measure.x1, measure.y2 - measure.y1).toFixed(3)} mm  (Δx {Math.abs(measure.x2 - measure.x1).toFixed(3)}, Δy {Math.abs(measure.y2 - measure.y1).toFixed(3)})
+                </text>
+              </g>
+            )}
+            {(tool === 'route' || tool === 'via' || tool === 'measure' || tool === 'zone') && (
+              <path className="crosshair" d={`M${cursor.x - 6 / view.k} ${cursor.y}H${cursor.x + 6 / view.k}M${cursor.x} ${cursor.y - 6 / view.k}V${cursor.y + 6 / view.k}`} />
+            )}
+            {box && <rect className="rubber" x={box.x1} y={box.y1} width={box.x2 - box.x1} height={box.y2 - box.y1} />}
+          </g>
+        </svg>
+        <div className="canvas-hint">
+          <span>{hint}</span>
+          <span className="coords">
+            {highlightNet ? `net ${highlightNet}   ` : ''}grid {gridStep === grid ? grid : `${grid} (dots ${gridStep})`}   x {cursor.x.toFixed(3)}  y {cursor.y.toFixed(3)} mm
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Re-exported for tests and other modules that need the same geometry.
+export { routeCorner, arcFromBulge, outlineToPoly, viaPrim, setStatus };

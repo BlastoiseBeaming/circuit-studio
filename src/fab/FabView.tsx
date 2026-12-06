@@ -1,0 +1,152 @@
+// Fabrication page: readiness summary, the files a fab house needs, and the
+// bill of materials.
+import { useMemo } from 'react';
+import { doc, ui, useDoc, useUi } from '../core/store';
+import { runDrc } from '../core/board';
+import { runErc } from '../core/netlist';
+import { withZoneFills } from '../core/zones';
+import { downloadBlob, toast } from '../ui/dialogs';
+import { Icon } from '../ui/icons';
+import { fileBase, generateBom, generateCpl, generateFab, zipFab, type FabFile } from './index';
+import { exportKicadPcb } from './kicad';
+
+const kb = (s: string) => (s.length < 1024 ? `${s.length} B` : `${(s.length / 1024).toFixed(1)} kB`);
+
+function Ready({ ok, warn, label, detail, onFix }: { ok: boolean; warn?: boolean; label: string; detail: string; onFix?: () => void }) {
+  return (
+    <div className={`ready-row ${ok ? 'ok' : warn ? 'warn' : 'bad'}`}>
+      <Icon name={ok ? 'check' : 'warn'} size={16} />
+      <div>
+        <strong>{label}</strong>
+        <span className="muted"> {detail}</span>
+      </div>
+      {!ok && onFix && <button className="btn small" onClick={onFix}>Show</button>}
+    </div>
+  );
+}
+
+export function FabView() {
+  const project = useDoc((p) => p);
+  const ercStore = useUi((s) => s.erc);
+  // Recompute here rather than trust panel state, so the page is right the moment it opens.
+  const { pkg, bom, cpl, erc, drc, error } = useMemo(() => {
+    try {
+      return { pkg: generateFab(withZoneFills(project)), bom: generateBom(project), cpl: generateCpl(project), erc: runErc(project), drc: runDrc(project), error: null as string | null };
+    } catch (err) {
+      return { pkg: { files: [], warnings: [] }, bom: [], cpl: [], erc: [], drc: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }, [project]);
+  void ercStore;
+
+  const ercErrors = erc.filter((v) => v.severity === 'error').length;
+  const unrouted = drc.filter((v) => v.code === 'unrouted').length;
+  const drcErrors = drc.filter((v) => v.severity === 'error' && v.code !== 'unrouted').length;
+  const hasParts = project.board.components.length > 0;
+  const base = fileBase(project.name);
+  const priced = bom.filter((r) => r.sku).length;
+
+  const downloadAll = () => {
+    try {
+      downloadBlob(`${base}-fabrication.zip`, zipFab(generateFab(withZoneFills(doc.get()))), 'application/zip');
+      toast(`Saved ${base}-fabrication.zip`, 'ok');
+    } catch (err) {
+      toast(`Could not build the zip: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+  const downloadKicad = () => {
+    try {
+      const out = exportKicadPcb(doc.get());
+      downloadBlob(`${base}.kicad_pcb`, out.content, 'text/plain');
+      toast(`Saved ${base}.kicad_pcb`, 'ok');
+      for (const w of out.warnings.slice(0, 3)) toast(w, 'info');
+    } catch (err) {
+      toast(`KiCad export failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+  const downloadOne = (f: FabFile) => downloadBlob(f.name, f.content, f.name.endsWith('.csv') ? 'text/csv' : 'text/plain');
+
+  return (
+    <div className="page">
+      <div className="page-inner">
+        <div className="page-head">
+          <div>
+            <h2>Fabrication files</h2>
+            <p className="muted">Everything a PCB manufacturer needs to make and assemble this board.</p>
+          </div>
+          <button className="btn primary" onClick={downloadAll} disabled={!!error || pkg.files.length === 0}>
+            <Icon name="download" size={16} /> Download all (.zip)
+          </button>
+        </div>
+        {error && <div className="callout bad">Could not generate the files: {error}</div>}
+
+        <section className="card">
+          <h3>Ready to order?</h3>
+          <Ready ok={hasParts} label="Board has parts" detail={hasParts ? `${project.board.components.length} placed` : 'Open the PCB tab and update it from the schematic.'} onFix={() => ui.patch({ view: 'pcb' })} />
+          <Ready ok={ercErrors === 0} label="Schematic check" detail={ercErrors ? `${ercErrors} error${ercErrors === 1 ? '' : 's'} in the schematic` : 'no errors'} onFix={() => ui.patch({ view: 'schematic', panel: 'checks' })} />
+          <Ready ok={unrouted === 0} label="Routing" detail={unrouted ? `${unrouted} connection${unrouted === 1 ? '' : 's'} still not routed` : 'every connection is routed'} onFix={() => ui.patch({ view: 'pcb', panel: 'checks' })} />
+          <Ready ok={drcErrors === 0} label="Design rules" detail={drcErrors ? `${drcErrors} clearance or size error${drcErrors === 1 ? '' : 's'}` : 'no errors'} onFix={() => ui.patch({ view: 'pcb', panel: 'checks' })} />
+          {pkg.warnings.map((w, i) => (
+            <div key={i} className="ready-row warn"><Icon name="warn" size={16} /><div>{w}</div></div>
+          ))}
+          <p className="muted small">
+            Before paying for boards, open the zip in an independent Gerber viewer (your manufacturer's upload page shows one) and check that it matches the PCB tab.
+          </p>
+        </section>
+
+        <section className="card">
+          <h3>Files ({pkg.files.length})</h3>
+          <table className="table">
+            <thead><tr><th>File</th><th>Contents</th><th className="num-col">Size</th><th /></tr></thead>
+            <tbody>
+              {pkg.files.map((f) => (
+                <tr key={f.name}>
+                  <td className="mono">{f.name}</td>
+                  <td>{f.description}</td>
+                  <td className="num-col mono">{kb(f.content)}</td>
+                  <td className="num-col"><button className="btn small ghost" title={`Download ${f.name}`} onClick={() => downloadOne(f)}><Icon name="download" size={14} /></button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+
+        <section className="card">
+          <h3>Other formats</h3>
+          <div className="ready-row">
+            <Icon name="file" size={16} />
+            <div>
+              <strong>KiCad board</strong>
+              <span className="muted"> Opens in KiCad 7 or later with footprints, nets, tracks, vias, outline and pours, so the design is never locked into this tool.</span>
+            </div>
+            <button className="btn small" onClick={downloadKicad}><Icon name="download" size={14} /> .kicad_pcb</button>
+          </div>
+          <p className="muted small">The 3D tab exports STEP, GLB, STL and OBJ models of the board.</p>
+        </section>
+
+        <section className="card">
+          <h3>Bill of materials ({bom.length} line{bom.length === 1 ? '' : 's'}, {bom.reduce((n, r) => n + r.qty, 0)} parts)</h3>
+          {bom.length === 0 ? <p className="muted">No parts on the board yet.</p> : (
+            <table className="table">
+              <thead><tr><th>Value</th><th>References</th><th>Footprint</th><th>Supplier part</th><th>MPN</th><th className="num-col">Qty</th></tr></thead>
+              <tbody>
+                {bom.map((r, i) => (
+                  <tr key={i}>
+                    <td>{r.comment}</td>
+                    <td className="mono">{r.designators.join(', ')}</td>
+                    <td className="mono">{r.footprint}</td>
+                    <td className="mono">{r.sku || <span className="muted">not chosen</span>}</td>
+                    <td>{r.mpn}</td>
+                    <td className="num-col mono">{r.qty}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <p className="muted small">
+            {priced} of {bom.length} lines have a supplier part number. Pick real parts in the schematic (select a component, then the Parts tab) so the manufacturer can assemble the board. {cpl.length} surface-mount part{cpl.length === 1 ? ' is' : 's are'} in the placement file.
+          </p>
+        </section>
+      </div>
+    </div>
+  );
+}
