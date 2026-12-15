@@ -8,7 +8,7 @@ import { buildNetlist, runErc } from '../core/netlist';
 import { findByRef } from '../core/build';
 import { findSymbol } from '../library';
 import { executeTool, newToolContext, TOOLS, validateInput, type ToolContext } from './tools';
-import { BLOCKS, nearestStandard, tps54202Design } from './blocks';
+import { BLOCKS, nearestStandard, tps2121Design, tps54202Design } from './blocks';
 
 // Blocks built around real parts fetch them from the supplier; in tests the
 // saved responses stand in for the network.
@@ -319,15 +319,183 @@ describe('blocks built around real supplier parts', () => {
     expect(on('USB_D-')).toEqual([`${j}.A7`, `${j}.B7`]);
     expect(on('GND')).toEqual([`${j}.1`, `${j}.2`, `${j}.3`, `${j}.4`, `${j}.A1B12`, `${j}.B1A12`]);
     // Each CC pin has its own 5.1k to ground: joining them would break detection with some cables.
-    expect(netPins('USB_CC1')).toHaveLength(2);
-    expect(netPins('USB_CC2')).toHaveLength(2);
-    expect(netPins('USB_CC1')).toContain(`${j}.A5`);
-    expect(netPins('USB_CC2')).toContain(`${j}.B5`);
+    expect(netPins(`${j}_CC1`)).toHaveLength(2);
+    expect(netPins(`${j}_CC2`)).toHaveLength(2);
+    expect(netPins(`${j}_CC1`)).toContain(`${j}.A5`);
+    expect(netPins(`${j}_CC2`)).toContain(`${j}.B5`);
     expect(doc.get().sheets[0].components.filter((c) => c.symbolId === 'R').map((c) => c.value)).toEqual(['5.1k', '5.1k']);
     const erc = runErc(doc.get());
     expect(erc.filter((v) => v.severity === 'error')).toEqual([]);
     // SBU pins carry no-connect flags, so no unconnected-pin warnings remain.
     expect(erc.filter((v) => v.code === 'unconnected-pin')).toEqual([]);
+  });
+});
+
+describe('priority power multiplexer (TPS2121)', () => {
+  const pinsOf = (ref: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const n of buildNetlist(doc.get()).netlist.nets) for (const p of n.pins) if (p.ref === ref) out[p.pin] = n.name;
+    return out;
+  };
+  const byValue = (symbolId: string, value: string) => doc.get().sheets[0].components.filter((c) => c.symbolId === symbolId && c.value === value);
+
+  it('sizes the dividers and current limit like the datasheet', () => {
+    // Section 10.3, 12 V main and 5 V backup switching at 7.6 V, with the evaluation
+    // board's 5 k bottom resistors: CP2 from 10.2 k / 5 k (1.64 V), PR1 from 18.2 k / 5 k.
+    const ev = tps2121Design({ vin1: 12, vin2: 5, switchBelow: 7.6, load: 2, rBottom: 5000 });
+    expect(ev.rCp2Top).toBe(10200);
+    expect(ev.vCp2).toBeCloseTo(1.64, 2);
+    expect(ev.rPr1Top).toBe(18200);
+    expect(ev.switchBelow).toBeCloseTo(7.6, 1);
+    // Section 7.5, typical current limits: 44.2 k gives 2.5 A, 22.1 k gives 4.5 A, 80 k gives 1.5 A.
+    const at = (load: number) => tps2121Design({ vin1: 5, vin2: 5, switchBelow: 4.25, load });
+    expect(at(2).rIlm).toBe(44200);
+    expect(at(2).limit).toBeCloseTo(2.5, 1);
+    expect(at(4).rIlm).toBe(22100);
+    expect(at(4).limit).toBeCloseTo(4.5, 1);
+    expect(at(1).rIlm).toBe(80600);
+    expect(at(1).limit).toBeCloseTo(1.5, 1);
+    // Equation 9: 59 k is 1.95 A.
+    expect(65.2 / Math.pow(59, 0.861)).toBeCloseTo(1.95, 2);
+    // The limit resistor always stays inside the 18 k to 100 k the datasheet allows.
+    for (const load of [0.1, 0.5, 1, 2, 3, 4]) {
+      expect(at(load).rIlm).toBeGreaterThanOrEqual(18000);
+      expect(at(load).rIlm).toBeLessThanOrEqual(100000);
+      expect(at(load).limit - 0.5).toBeGreaterThanOrEqual(Math.min(load, 4) - 0.05);
+    }
+  });
+
+  it('gives two 5 V supplies a sensible switch point', () => {
+    const d5 = tps2121Design({ vin1: 5, vin2: 5, switchBelow: 4.25, load: 2 });
+    expect(d5.rBottom).toBe(10000);
+    expect(d5.rCp2Top).toBe(20500);
+    expect(d5.rPr1Top).toBe(15800);
+    expect(d5.switchBelow).toBeCloseTo(4.23, 2);
+    expect(d5.switchRatio).toBeCloseTo(0.846, 3);
+    // CP2 stays above the 1.1 V worst-case reference, so fast switchover works, until the backup sags to 3.4 V.
+    expect(d5.vCp2).toBeGreaterThan(1.6);
+    expect(d5.fastAboveVin2).toBeLessThan(3.4);
+    // With both supplies at 5 V, PR1 sits above CP2 by far more than the 40 mV comparator offset: input 1 wins.
+    const vPr1 = (5 * d5.rBottom) / (d5.rBottom + d5.rPr1Top);
+    expect(vPr1 - d5.vCp2).toBeGreaterThan(0.2);
+    expect(vPr1).toBeLessThan(5.5);
+    // Cut-off about 20 % up, above the 5.5 V a USB supply may legitimately reach even at the low end of the reference tolerance.
+    expect(d5.rOv1Top).toBe(46400);
+    expect(d5.ov1).toBeCloseTo(5.98, 2);
+    expect((d5.ov1 * 1.01) / 1.06).toBeGreaterThan(5.5);
+    expect(d5.bulkUf).toBe(220);
+    expect(d5.cssNf).toBe(100);
+    expect(d5.dip).toBeLessThan(0.05);
+    expect(d5.inrush).toBeLessThan(0.25);
+    expect(d5.senseMaxVin).toBeGreaterThan(14);
+  });
+
+  it('wires the chip as the datasheet priority circuit', async () => {
+    const out = await call<{ components: string[]; nets: Record<string, string>; tell_the_user: string[] }>('place_block', {
+      block: 'power_mux_tps2121', params: { in1_net: 'VBUS1', in2_net: 'VBUS2', out_net: '+5V' },
+    });
+    const u = refOf('TPS2121RUXR');
+    expect(out.nets).toEqual({ input_1: 'VBUS1', input_2: 'VBUS2', output: '+5V', ground: 'GND', status: `${u}_ST` });
+    // Every pin of the chip, against the datasheet pin table.
+    expect(pinsOf(u)).toEqual({
+      '1': '+5V', '2': 'VBUS2', '3': `${u}_CP2`, '4': `${u}_OV2`, '5': `${u}_OV1`, '6': `${u}_PR1`,
+      '7': 'VBUS1', '8': '+5V', '9': `${u}_ST`, '10': `${u}_ILM`, '11': `${u}_SS`, '12': 'GND',
+    });
+    // Each divider hangs on its own input: PR1 and OV1 sense input 1, CP2 and OV2 sense input 2.
+    const ends = (c: { ref: string }) => Object.values(pinsOf(c.ref)).sort();
+    expect(ends(byValue('R', '15.8k')[0])).toEqual([`${u}_PR1`, 'VBUS1']);
+    expect(ends(byValue('R', '20.5k')[0])).toEqual([`${u}_CP2`, 'VBUS2']);
+    expect(byValue('R', '46.4k').map(ends).sort()).toEqual([[`${u}_OV1`, 'VBUS1'], [`${u}_OV2`, 'VBUS2']]);
+    expect(byValue('R', '10k').map((c) => ends(c)[1]).sort()).toEqual([`${u}_CP2`, `${u}_OV1`, `${u}_OV2`, `${u}_PR1`]);
+    expect(byValue('R', '10k').every((c) => ends(c)[0] === 'GND')).toBe(true);
+    expect(ends(byValue('R', '44.2k')[0])).toEqual(['GND', `${u}_ILM`]);
+    // Nothing else is on the sense nodes.
+    for (const n of ['PR1', 'CP2', 'OV1', 'OV2']) expect(netPins(`${u}_${n}`), n).toHaveLength(3);
+    for (const n of ['ILM', 'SS', 'ST']) expect(netPins(`${u}_${n}`), n).toHaveLength(2);
+    // Bypass on both inputs, bulk on the output with its + on the rail.
+    expect(byValue('C', '10u 10V').map((c) => ends(c)[1]).sort()).toEqual(['VBUS1', 'VBUS2']);
+    const bulk = byValue('CP', '220u 10V')[0];
+    expect(pinsOf(bulk.ref)).toEqual({ '1': '+5V', '2': 'GND' });
+    expect(bulk.footprintId).toBe('CP_Radial_D6.3_P2.5');
+    // Status light: from the output through 6.8 k and the LED into ST, cathode (pin 1) on ST.
+    const led = doc.get().sheets[0].components.find((c) => c.symbolId === 'LED')!;
+    expect(pinsOf(led.ref)['1']).toBe(`${u}_ST`);
+    expect(ends(byValue('R', '6.8k')[0])).toContain('+5V');
+    expect(ends(byValue('R', '6.8k')[0])).toContain(pinsOf(led.ref)['2']);
+    const erc = runErc(doc.get());
+    expect(erc.filter((v) => v.severity === 'error')).toEqual([]);
+    expect(erc.filter((v) => v.code === 'unconnected-pin' || v.code === 'no-footprint')).toEqual([]);
+    const comp = findByRef(doc.get(), u)!.comp;
+    expect(comp.part?.sku).toBe('C485916');
+    expect(comp.footprintId).toMatch(/^easyeda:VQFN-HR-12/);
+    const said = out.tell_the_user.join(' ');
+    expect(said).toMatch(/VBUS1 has priority/);
+    expect(said).toMatch(/below about 4\.23 V/);
+    expect(said).toMatch(/Current limit is about 2\.5 A/);
+  });
+
+  it('grounds what is switched off and drops the status light above 5.5 V', async () => {
+    const out = await call<{ nets: Record<string, string>; tell_the_user: string[] }>('place_block', {
+      block: 'power_mux_tps2121', params: { vin1: '12', vin2: '5', switch_below: '7.6', overvoltage: 'no' },
+    });
+    const u = refOf('TPS2121RUXR');
+    const p = pinsOf(u);
+    // Datasheet: connect OV1, OV2 and ST to GND when not required.
+    expect([p['4'], p['5'], p['9']]).toEqual(['GND', 'GND', 'GND']);
+    expect(out.nets.status).toBeUndefined();
+    expect(doc.get().sheets[0].components.filter((c) => c.symbolId === 'LED')).toEqual([]);
+    expect(doc.get().sheets[0].components.filter((c) => c.symbolId === 'R')).toHaveLength(5);
+    // Input capacitors rated for the supply they sit on, with margin for hot-plug ringing.
+    expect(byValue('C', '10u 25V')).toHaveLength(1);
+    expect(byValue('C', '10u 10V')).toHaveLength(1);
+    expect(out.tell_the_user.join(' ')).toMatch(/TVS/);
+    expect(runErc(doc.get()).filter((v) => v.severity === 'error')).toEqual([]);
+  });
+
+  it('refuses requests the part cannot meet, leaving nothing behind', async () => {
+    for (const [params, why] of [
+      [{ vin1: '30' }, /2\.8 V to 22 V/],
+      [{ vin2: '2' }, /2\.8 V to 22 V/],
+      [{ load_current: '5' }, /up to 4 A/],
+      [{ switch_below: '4.9' }, /switch_below must be between/],
+      [{ vin1: '20', switch_below: '5' }, /switch_below must be between/],
+      [{ vin2: 'x' }, /positive numbers/],
+    ] as const) {
+      const r = await executeTool('place_block', { block: 'power_mux_tps2121', params }, ctx);
+      expect(r.isError).toBe(true);
+      expect(r.content).toMatch(why);
+    }
+    expect(doc.get().sheets[0].components).toHaveLength(0);
+    expect(doc.get().sheets[0].wires).toHaveLength(0);
+  });
+
+  it('builds a dual USB-C supply with failover from three blocks', async () => {
+    await call('place_block', { block: 'usb_c_power', params: { vbus_net: 'VBUS1', data: 'no' } });
+    await call('place_block', { block: 'usb_c_power', params: { vbus_net: 'VBUS2', data: 'no' } });
+    await call('place_block', { block: 'power_mux_tps2121', params: { in1_net: 'VBUS1', in2_net: 'VBUS2', out_net: '+5V' } });
+    const u = refOf('TPS2121RUXR');
+    const js = doc.get().sheets[0].components.filter((c) => c.value === 'TYPE-C-31-M-12').map((c) => c.ref);
+    expect(js).toHaveLength(2);
+    for (const [i, j] of js.entries()) {
+      const vbus = netPins(`VBUS${i + 1}`);
+      // Both VBUS contacts of this connector, and nothing from the other one.
+      expect(vbus.filter((x) => x.startsWith('USBC'))).toEqual([`${j}.A4B9`, `${j}.B4A9`]);
+      expect(vbus).toContain(`${u}.${i === 0 ? '7' : '2'}`);
+      // Its own pair of 5.1 k pull-downs: a shared CC net would stop one cable being detected.
+      for (const cc of ['CC1', 'CC2']) {
+        const pins = netPins(`${j}_${cc}`);
+        expect(pins).toHaveLength(2);
+        expect(pins.filter((x) => x.startsWith(`${j}.`))).toHaveLength(1);
+      }
+    }
+    expect(doc.get().sheets[0].components.filter((c) => c.value === '5.1k')).toHaveLength(4);
+    // Power only: no data nets exist at all.
+    expect(netPins('USB_D+')).toEqual([]);
+    expect(netPins('USB_D-')).toEqual([]);
+    expect(buildNetlist(doc.get()).nameConflicts).toEqual([]);
+    const erc = runErc(doc.get());
+    expect(erc.filter((v) => v.severity === 'error')).toEqual([]);
+    expect(erc.filter((v) => v.code === 'unconnected-pin' || v.code === 'no-footprint')).toEqual([]);
   });
 });
 

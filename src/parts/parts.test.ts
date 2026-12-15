@@ -121,6 +121,7 @@ const PARTS: Expected[] = [
   { id: 'C2286', what: '0603 LED', mpn: 'KT-0603R', prefix: 'LED', footprintId: 'easyeda:LED-SMD_L1.6-W0.8-R-RD', pads: 2, npth: 0, pins: 2, smd: true },
   { id: 'C1046', what: '0805 inductor', mpn: 'SDFL2012S100KTF', prefix: 'L', footprintId: 'easyeda:L0805', pads: 2, npth: 0, pins: 2, smd: true },
   { id: 'C71035', what: 'SOIC-14 quad op-amp (LM324)', mpn: 'LM324DT', prefix: 'U', footprintId: 'easyeda:SOIC-14_L8.7-W3.9-P1.27-LS6.0-BL', pads: 14, npth: 0, pins: 14, smd: true },
+  { id: 'C485916', what: 'VQFN-HR-12 power multiplexer (TPS2121)', mpn: 'TPS2121RUXR', prefix: 'U', footprintId: 'easyeda:VQFN-HR-12_L2.5-W2.0-P0.50-BL', pads: 12, npth: 0, pins: 12, smd: true },
 ];
 
 describe('fixtures', () => {

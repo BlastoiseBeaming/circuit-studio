@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { produce } from 'immer';
 import type { Project } from '../core/types';
 import { sampleProject } from '../core/sample';
-import { analyzeConnectivity, runDrc } from '../core/board';
+import { newProject } from '../core/project';
+import { rectOutline } from '../core/geom';
+import { primGap, viaPrim } from '../core/shapes';
+import { analyzeConnectivity, copperItems, runDrc } from '../core/board';
 import { autoroute } from './autoroute';
 
 const bare = (): Project =>
@@ -55,6 +58,58 @@ describe('autorouter', () => {
     expect(analyzeConnectivity(after).ratsnest).toEqual([]);
     // Ground is reached through vias into the pour rather than long tracks.
     expect(r.vias.filter((v) => v.net === 'GND').length).toBeGreaterThan(0);
+    // No via sits on a surface-mount pad, where it would wick the solder away.
+    const smd = copperItems(after).filter((it) => it.kind === 'pad' && it.layers.length === 1);
+    for (const v of r.vias) for (const pad of smd) expect(primGap(viaPrim(v), pad.prim), `via at ${v.x},${v.y} on ${pad.label}`).toBeGreaterThan(-1e-6);
+  });
+
+  it('rips up its own tracks when they box a later connection in, and routes them again', () => {
+    // A walled box, the same on both layers, with one door in each side wall just wide enough
+    // for a single track. Nets A and C run left to right and are shorter, so they go first:
+    // straight through the doors, one on each layer. Net B runs top to bottom inside the box
+    // and has to cross both of them. The only way to route all three is to take one of the
+    // crossing nets out, lay B, and send the evicted net round the outside of the box.
+    const p = produce(newProject('rip-up'), (d) => {
+      d.board.outline = rectOutline(0, 0, 30, 24, 0);
+      const point = (ref: string, net: string, x: number, y: number) =>
+        d.board.components.push({ id: ref, ref, value: 'TP', footprintId: 'PinHeader_1x01_P2.54', x, y, rot: 0, side: 'top', padNets: { '1': net } });
+      point('A1', 'A', 9, 12);
+      point('A2', 'A', 21, 12);
+      point('C1', 'C', 9, 10);
+      point('C2', 'C', 21, 10);
+      point('B1', 'B', 15, 5.5);
+      point('B2', 'B', 15, 18.5);
+      let n = 0;
+      const wall = (x1: number, y1: number, x2: number, y2: number) => {
+        for (const layer of ['F.Cu', 'B.Cu'] as const) d.board.tracks.push({ id: `w${n++}`, net: 'WALL', layer, width: 0.3, x1, y1, x2, y2 });
+      };
+      wall(11, 4, 19, 4);
+      wall(11, 20, 19, 20);
+      for (const x of [11, 19]) {
+        wall(x, 4, x, 11.3);
+        wall(x, 12.7, x, 20);
+      }
+    });
+    expect(analyzeConnectivity(p).ratsnest.map((r) => r.net).sort()).toEqual(['A', 'B', 'C']);
+    const trace: string[] = [];
+    const r = autoroute(p, { trace: (line) => trace.push(line) });
+    const after = apply(p, r);
+    expect(r.failed).toEqual([]);
+    expect(analyzeConnectivity(after).ratsnest).toEqual([]);
+    expect(serious(after).map((v) => v.message)).toEqual([]);
+    // B was boxed in and one of the crossing nets was ripped up for it...
+    const ripped = trace.find((line) => line.includes('ripping up'));
+    expect(ripped).toMatch(/^B .*boxed in, ripping up (A|C)$/);
+    // ...and B then runs straight between its two pads, inside the box.
+    const b = r.tracks.filter((t) => t.net === 'B');
+    expect(b.length).toBeGreaterThan(0);
+    for (const t of b) for (const x of [t.x1, t.x2]) expect(Math.abs(x - 15)).toBeLessThan(2);
+    // The evicted net found another way: round the outside of the box, or under B through a pair of vias.
+    const evicted = ripped!.endsWith('A') ? 'A' : 'C';
+    const ys = r.tracks.filter((t) => t.net === evicted).flatMap((t) => [t.y1, t.y2]);
+    expect(Math.min(...ys) < 4 || Math.max(...ys) > 20 || r.vias.some((v) => v.net === evicted)).toBe(true);
+    // Each of the three nets was laid as one route in the end: nothing left over from the first attempt.
+    expect(r.routed).toBe(3);
   });
 
   it('routes only the nets it is asked to, and nothing when nothing is missing', () => {

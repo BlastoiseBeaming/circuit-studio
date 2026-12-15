@@ -1,6 +1,7 @@
 // Copper pours. A zone is an outline the user draws on one copper layer for
 // one net; the fill is what is left of it after keeping clear of the board
-// edge and of every pad, track, via and hole that is not on that net.
+// edge, of every pad, track, via and hole that is not on that net, and of
+// smaller pours on other nets that overlap it on the same layer.
 //
 // Fills are never stored in the project. They are derived from the board, so
 // they cannot go stale when a part or track moves: everything that needs them
@@ -58,6 +59,13 @@ function toExPolygons(paths: Paths): ExPolygon[] {
   return ClipperLib.JS.PolyTreeToExPolygons(tree);
 }
 
+/** Signed area of a flat x,y ring (shoelace). */
+function ringArea(pts: number[]): number {
+  let a = 0;
+  for (let i = 0, n = pts.length; i < n; i += 2) a += pts[i] * pts[(i + 3) % n] - pts[(i + 2) % n] * pts[i + 1];
+  return a / 2;
+}
+
 interface Obstacle {
   net: string;
   prim: Prim;
@@ -69,7 +77,7 @@ interface Obstacle {
 /** Narrowest copper a fill is allowed to leave (thin slivers peel off in etching). */
 export const zoneMinWidth = (board: Board): number => Math.max(board.rules.minTrackWidth, 0.15);
 
-function fillOne(project: Project, zone: Zone, boardArea: Paths, items: Obstacle[], holes: Prim[]): ZoneFill {
+function fillOne(project: Project, zone: Zone, boardArea: Paths, items: Obstacle[], holes: Prim[], otherPours: Paths): ZoneFill {
   if (zone.pts.length < 6) return [];
   const rules = project.board.rules;
   const clearance = zone.clearance ?? rules.clearance;
@@ -84,6 +92,8 @@ function fillOne(project: Project, zone: Zone, boardArea: Paths, items: Obstacle
   }
   for (const h of holes) keepOut.push(toPath(primOutline({ pts: h.pts, r: h.r + Math.max(clearance, rules.edgeClearance) }, 6)));
   if (keepOut.length) area = clip(ClipperLib.ClipType.ctDifference, area, keepOut);
+  // And of the copper of pours on other nets that take priority on this layer.
+  if (otherPours.length) area = clip(ClipperLib.ClipType.ctDifference, area, offset(otherPours, clearance));
   // Shrink then grow back: necks and slivers thinner than the minimum width vanish.
   const w = zoneMinWidth(project.board);
   area = offset(offset(area, -w / 2), w / 2);
@@ -117,7 +127,12 @@ export function zoneFills(project: Project): Map<string, ZoneFill> {
       if (!fpCache.has(id)) fpCache.set(id, findFootprint(project, id));
       return fpCache.get(id);
     };
-    for (const zone of board.zones) {
+    // Where pours of different nets overlap on a layer, the smaller outline wins and the
+    // larger one flows round its copper at the rule clearance (an island of supply copper
+    // inside a ground plane, say). Fill smallest first so each can avoid those before it.
+    const order = board.zones.map((zone, i) => ({ zone, i, area: Math.abs(ringArea(zone.pts)) })).sort((a, b) => a.area - b.area || a.i - b.i);
+    const done: { zone: Zone; copper: Paths }[] = [];
+    for (const { zone } of order) {
       const items: Obstacle[] = [];
       const holes: Prim[] = [];
       for (const c of board.components) {
@@ -141,7 +156,10 @@ export function zoneFills(project: Project): Map<string, ZoneFill> {
       }
       for (const t of board.tracks) if (t.layer === zone.layer) items.push({ net: t.net, prim: trackPrim(t), x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2 });
       for (const v of board.vias) items.push({ net: v.net, prim: viaPrim(v), x: v.x, y: v.y });
-      fills.set(zone.id, boardArea.length ? fillOne(project, zone, boardArea, items, holes) : []);
+      const others = done.filter((o) => o.zone.layer === zone.layer && !(zone.net && o.zone.net === zone.net)).flatMap((o) => o.copper);
+      const fill = boardArea.length ? fillOne(project, zone, boardArea, items, holes, others) : [];
+      fills.set(zone.id, fill);
+      done.push({ zone, copper: fill.flatMap((poly) => poly.map(toPath)) });
     }
   }
   cache = { board, footprints: project.footprints, fills };

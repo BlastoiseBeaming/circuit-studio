@@ -2,3 +2,8 @@ node_modules
 dist
 *.local
 .vite
+
+# Boards built with the app: project files, 3D models, fabrication packages.
+# The dual USB-C example can be recreated with:
+#   WRITE_EXAMPLES=1 npx vitest run src/examples
+/examples/

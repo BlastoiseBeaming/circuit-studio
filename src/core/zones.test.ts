@@ -59,6 +59,55 @@ describe('copper pours', () => {
     expect(runDrc(p).filter((v) => v.code === 'clearance' || v.code === 'short')).toEqual([]);
   });
 
+  it('keeps overlapping pours of different nets apart, the smaller one winning', () => {
+    // A board-wide ground pour on the top layer, and a supply pour drawn inside it around R1.
+    const r1 = sampleProject().board.components.find((c) => c.ref === 'R1')!;
+    const supply = Object.values(r1.padNets).find((n) => n !== 'GND')!;
+    const island = [r1.x - 4, r1.y - 3, r1.x + 4, r1.y - 3, r1.x + 4, r1.y + 3, r1.x - 4, r1.y + 3];
+    const build = (order: 'ground-first' | 'island-first') =>
+      produce(sampleProject(), (d) => {
+        // Give the ground pour something to hold on to on the top layer.
+        d.board.tracks = [];
+        d.board.vias = [{ id: 'v1', x: 3, y: 3, dia: 0.6, drill: 0.3, net: 'GND' }];
+        const ground = { id: 'gnd', net: 'GND', layer: 'F.Cu' as const, pts: [-5, -5, 45, -5, 45, 35, -5, 35] };
+        const isl = { id: 'isl', net: supply, layer: 'F.Cu' as const, pts: island };
+        d.board.zones.push(...(order === 'ground-first' ? [ground, isl] : [isl, ground]));
+      });
+    for (const order of ['ground-first', 'island-first'] as const) {
+      const p = build(order);
+      const fills = zoneFills(p);
+      const gnd = fills.get('gnd')!, isl = fills.get('isl')!;
+      expect(isl.length, order).toBeGreaterThan(0);
+      expect(gnd.length, order).toBeGreaterThan(0);
+      // The island keeps its full shape; the ground pour is the one that gives way.
+      const islandArea = isl.reduce((a, poly) => a + Math.abs(polyArea(poly[0])) - poly.slice(1).reduce((h, r) => h + Math.abs(polyArea(r)), 0), 0);
+      expect(islandArea, order).toBeGreaterThan(8 * 6 * 0.5);
+      // No point of the island's copper is inside the ground copper, or nearer to it than the clearance.
+      const gndRings = gnd.flat();
+      for (const ring of isl.flat()) {
+        for (let i = 0; i < ring.length; i += 2) {
+          expect(pointInFill(gnd, ring[i], ring[i + 1]), order).toBe(-1);
+          const gap = Math.min(...gndRings.map((r) => pointPolyEdgeDist(ring[i], ring[i + 1], r)));
+          expect(gap, order).toBeGreaterThan(p.board.rules.clearance - 0.012);
+        }
+      }
+      // The ground pour still surrounds the island: copper on both sides of it.
+      expect(pointInFill(gnd, r1.x - 6, r1.y), order).toBeGreaterThanOrEqual(0);
+      expect(pointInFill(gnd, r1.x + 6, r1.y), order).toBeGreaterThanOrEqual(0);
+    }
+    // A pour on the other layer is not affected at all.
+    const twoLayers = produce(build('ground-first'), (d) => {
+      d.board.zones.push({ id: 'bot', net: 'GND', layer: 'B.Cu', pts: [-5, -5, 45, -5, 45, 35, -5, 35] });
+    });
+    const bot = zoneFills(twoLayers).get('bot')!;
+    expect(pointInFill(bot, r1.x + 3.5, r1.y + 2.5)).toBeGreaterThanOrEqual(0);
+    // Two overlapping pours on the same net simply merge: neither is cut back.
+    const same = produce(build('ground-first'), (d) => {
+      d.board.zones.find((z) => z.id === 'isl')!.net = 'GND';
+    });
+    expect(pointInFill(zoneFills(same).get('gnd')!, r1.x + 3.5, r1.y + 2.5)).toBeGreaterThanOrEqual(0);
+  });
+
   it('follows the board when something moves, with nothing stored in the project', () => {
     const p = withPlane('B.Cu');
     expect(p.board.zones[0].filled).toBeUndefined();
