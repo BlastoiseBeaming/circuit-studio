@@ -93,7 +93,9 @@ describe('dual USB-C failover example', () => {
     for (const part of ['F_Cu', 'B_Cu', 'F_Mask', 'F_Paste', 'F_SilkS', 'Edge_Cuts']) expect(names.some((n) => n.includes(part)), part).toBe(true);
     expect(names.some((n) => /\.drl$/i.test(n))).toBe(true);
     // The only thing left to do before ordering assembly is picking real parts for the generic ones.
-    expect(fab.warnings.filter((w) => !/LCSC part number/.test(w))).toEqual([]);
+    // until then nobody can tell which way round the assembler's library draws the three LEDs.
+    expect(fab.warnings.some((w) => /^Rotation not confirmed for D1, D2, D3:/.test(w))).toBe(true);
+    expect(fab.warnings.filter((w) => !/LCSC part number|^Rotation not confirmed/.test(w))).toEqual([]);
     const step = exportStep(buildAssembly(p));
     expect(step.warnings).toEqual([]);
     // The board, and at least one solid for each of the 31 parts that have a body.

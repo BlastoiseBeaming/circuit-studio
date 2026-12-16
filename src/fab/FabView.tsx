@@ -1,13 +1,16 @@
 // Fabrication page: readiness summary, the files a fab house needs, and the
 // bill of materials.
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { doc, ui, useDoc, useUi } from '../core/store';
 import { runDrc } from '../core/board';
 import { runErc } from '../core/netlist';
 import { withZoneFills } from '../core/zones';
 import { downloadBlob, toast } from '../ui/dialogs';
 import { Icon } from '../ui/icons';
-import { fileBase, generateBom, generateCpl, generateFab, zipFab, type FabFile } from './index';
+import { applyPicks, partWishes, pickParts, type PickReport } from '../parts/autopick';
+import { fetchLcscPart } from '../parts/easyeda';
+import { jlcProvider } from '../parts/jlcsearch';
+import { fileBase, generateBom, generateCpl, generateFab, lookUpTurns, turnsNeeded, zipFab, type FabFile, type Turns } from './index';
 import { exportKicadPcb } from './kicad';
 
 const kb = (s: string) => (s.length < 1024 ? `${s.length} B` : `${(s.length / 1024).toFixed(1)} kB`);
@@ -28,14 +31,29 @@ function Ready({ ok, warn, label, detail, onFix }: { ok: boolean; warn?: boolean
 export function FabView() {
   const project = useDoc((p) => p);
   const ercStore = useUi((s) => s.erc);
+  // How the assembler's library turns each part: looked up once per part number.
+  const [turns, setTurns] = useState<Turns>(new Map());
+  const wanted = useMemo(() => turnsNeeded(project).map((n) => n.key).join('\n'), [project]);
+  const looking = wanted !== '' && wanted.split('\n').some((k) => !turns.has(k));
+  useEffect(() => {
+    if (!wanted) return;
+    let live = true;
+    void lookUpTurns(doc.get(), fetchLcscPart, turns).then((t) => {
+      if (live) setTurns(t);
+    });
+    return () => {
+      live = false;
+    };
+    // `turns` is only a cache here: a change to it must not start another round.
+  }, [wanted]);
   // Recompute here rather than trust panel state, so the page is right the moment it opens.
   const { pkg, bom, cpl, erc, drc, error } = useMemo(() => {
     try {
-      return { pkg: generateFab(withZoneFills(project)), bom: generateBom(project), cpl: generateCpl(project), erc: runErc(project), drc: runDrc(project), error: null as string | null };
+      return { pkg: generateFab(withZoneFills(project), turns), bom: generateBom(project), cpl: generateCpl(project, turns), erc: runErc(project), drc: runDrc(project), error: null as string | null };
     } catch (err) {
       return { pkg: { files: [], warnings: [] }, bom: [], cpl: [], erc: [], drc: [], error: err instanceof Error ? err.message : String(err) };
     }
-  }, [project]);
+  }, [project, turns]);
   void ercStore;
 
   const ercErrors = erc.filter((v) => v.severity === 'error').length;
@@ -45,9 +63,29 @@ export function FabView() {
   const base = fileBase(project.name);
   const priced = bom.filter((r) => r.sku).length;
 
+  // Real parts for the generic values. One undo step.
+  const [picking, setPicking] = useState(false);
+  const [report, setReport] = useState<PickReport | null>(null);
+  const open = useMemo(() => partWishes(project).wishes.reduce((n, w) => n + w.refs.length, 0), [project]);
+  const choose = async () => {
+    if (picking) return;
+    setPicking(true);
+    try {
+      const r = await pickParts(doc.get(), jlcProvider.search);
+      let n = 0;
+      if (r.picked.length) doc.update((d) => { n = applyPicks(d, r.picked); });
+      setReport(r);
+      toast(n ? `Chose real parts for ${n} component${n === 1 ? '' : 's'}. Check the list, or undo with Ctrl+Z.` : 'No part could be chosen automatically.', n ? 'ok' : 'info');
+    } catch (err) {
+      toast(`Could not choose parts: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setPicking(false);
+    }
+  };
+
   const downloadAll = () => {
     try {
-      downloadBlob(`${base}-fabrication.zip`, zipFab(generateFab(withZoneFills(doc.get()))), 'application/zip');
+      downloadBlob(`${base}-fabrication.zip`, zipFab(generateFab(withZoneFills(doc.get()), turns)), 'application/zip');
       toast(`Saved ${base}-fabrication.zip`, 'ok');
     } catch (err) {
       toast(`Could not build the zip: ${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -73,8 +111,8 @@ export function FabView() {
             <h2>Fabrication files</h2>
             <p className="muted">Everything a PCB manufacturer needs to make and assemble this board.</p>
           </div>
-          <button className="btn primary" onClick={downloadAll} disabled={!!error || pkg.files.length === 0}>
-            <Icon name="download" size={16} /> Download all (.zip)
+          <button className="btn primary" onClick={downloadAll} disabled={!!error || looking || pkg.files.length === 0} title={looking ? 'Checking with the supplier how each part is turned in its library' : undefined}>
+            <Icon name="download" size={16} /> {looking ? 'Checking part rotations…' : 'Download all (.zip)'}
           </button>
         </div>
         {error && <div className="callout bad">Could not generate the files: {error}</div>}
@@ -125,6 +163,22 @@ export function FabView() {
 
         <section className="card">
           <h3>Bill of materials ({bom.length} line{bom.length === 1 ? '' : 's'}, {bom.reduce((n, r) => n + r.qty, 0)} parts)</h3>
+          {open > 0 && (
+            <div className="ready-row">
+              <Icon name="parts" size={16} />
+              <div>
+                <strong>{open} generic part{open === 1 ? '' : 's'}</strong>
+                <span className="muted"> can be given a real, in-stock LCSC part number by value and size.</span>
+              </div>
+              <button className="btn small" onClick={() => void choose()} disabled={picking}>{picking ? 'Looking…' : 'Choose parts'}</button>
+            </div>
+          )}
+          {report && (report.picked.some((x) => x.note) || report.skipped.length > 0) && (
+            <div className="callout">
+              {report.picked.filter((x) => x.note).map((x) => <div key={x.wish.refs[0]}><strong>{x.wish.refs.join(', ')}</strong> ({x.part.sku}): {x.note}.</div>)}
+              {report.skipped.map((s) => <div key={`${s.refs[0]}-${s.reason}`}><strong>{s.refs.join(', ')}</strong>{s.value ? ` ${s.value}` : ''}: {s.reason}.</div>)}
+            </div>
+          )}
           {bom.length === 0 ? <p className="muted">No parts on the board yet.</p> : (
             <table className="table">
               <thead><tr><th>Value</th><th>References</th><th>Footprint</th><th>Supplier part</th><th>MPN</th><th className="num-col">Qty</th></tr></thead>

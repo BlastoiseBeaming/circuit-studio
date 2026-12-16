@@ -6,6 +6,7 @@ import { doc, ui, useDoc, useUi } from '../core/store';
 import { getSheet } from '../core/build';
 import { circleOutline, outlineBBox, rectOutline } from '../core/geom';
 import { copperLayers } from '../core/shapes';
+import { labelAt, placedLabel } from '../core/labels';
 import { zoneFills } from '../core/zones';
 import { allFootprints, embedDefs, findFootprint, findSymbol, libraryDevices } from '../library';
 import { importDxfOutline } from '../pcb/importOutline';
@@ -368,6 +369,7 @@ function BoardProps() {
       if (x) fn(x);
     });
     const nets = [...new Set(Object.values(c.padNets))];
+    const label = placedLabel(c, fp);
     return (
       <div className="props">
         <div className="props-head">{c.ref} <span className="muted">{c.value}</span></div>
@@ -384,6 +386,21 @@ function BoardProps() {
           </Field>
         </div>
         <label className="check"><input type="checkbox" checked={!!c.locked} onChange={(e) => upd((x) => { if (e.target.checked) x.locked = true; else delete x.locked; })} /> Lock position</label>
+        <div className="props-sub">Label on the board</div>
+        <label className="check"><input type="checkbox" checked={!c.label?.hidden} onChange={(e) => upd((x) => {
+          if (e.target.checked) {
+            const { hidden: _hidden, ...rest } = x.label ?? {};
+            if (Object.keys(rest).length) x.label = rest;
+            else delete x.label;
+          } else x.label = { ...x.label, hidden: true, fixed: true };
+        })} /> Print {c.ref} on the silkscreen</label>
+        {label && (
+          <div className="grid2">
+            <Field label="Letter height"><NumInput value={label.size} min={0.5} step={0.1} onCommit={(v) => upd((x) => { x.label = { ...labelAt(x, label.x, label.y, label.rot), ...(x.label?.fixed ? { fixed: true } : {}), size: v }; })} /></Field>
+            <Field label="Angle"><NumInput value={label.rot} step={90} unit="°" onCommit={(v) => upd((x) => { x.label = { ...labelAt(x, label.x, label.y, v, x.label?.size), fixed: true }; })} /></Field>
+          </div>
+        )}
+        {c.label && <button className="btn small" onClick={() => upd((x) => { delete x.label; })}>Reset label</button>}
         <div className="props-sub">Pads</div>
         <div className="pin-table">
           {(fp?.pads ?? []).filter((p) => p.number).slice(0, 80).map((p, i) => (
@@ -461,9 +478,16 @@ function BoardProps() {
             <NumInput value={zone.clearance ?? board.rules.clearance} min={0.1} step={0.05} onCommit={(v) => upd((z) => { z.clearance = v; })} />
           </Field>
         </div>
+        <Field label="Thermal relief" hint="Thin spokes instead of solid copper, so the pour does not draw the heat away while soldering. Choose solid for pads that carry high current or must shed heat.">
+          <select className="input" value={zone.relief ?? 'through-hole'} onChange={(e) => upd((z) => { z.relief = e.target.value as Zone['relief']; })}>
+            <option value="through-hole">Through-hole pads</option>
+            <option value="all">All pads except large heat pads</option>
+            <option value="none">None (solid)</option>
+          </select>
+        </Field>
         <div className="stat-row"><span>Copper areas</span><strong>{fill.length}</strong></div>
         {fill.length === 0 && <p className="muted small">No copper: nothing on net {zone.net || '(none)'} lies inside this pour on {zone.layer}.</p>}
-        <p className="muted small">The copper refills itself whenever parts or tracks move. Pads of the same net are joined solidly (no thermal relief spokes yet).</p>
+        <p className="muted small">The copper refills itself whenever parts or tracks move. A pad with no room for at least two spokes is joined solidly.</p>
         <button className="btn small" onClick={() => { doc.update((d) => { d.board.zones = d.board.zones.filter((z) => z.id !== zone.id); }); ui.patch({ selection: [] }); }}>Delete pour</button>
       </div>
     );

@@ -380,6 +380,15 @@ export function runDrc(project: Project): Violation[] {
     }
   }
 
+  // A via on a solder pad drains the solder away down its hole. Large heat pads are the
+  // exception: vias belong there. The 0.05 mm lets a via touch the rim of its own pad.
+  const smdPads = items.filter((it) => it.kind === 'pad' && it.layers.length === 1 && Math.min(it.bbox.x2 - it.bbox.x1, it.bbox.y2 - it.bbox.y1) < 1.8);
+  for (const v of items) {
+    if (v.kind !== 'via') continue;
+    const pad = smdPads.find((it) => bboxOverlap(it.bbox, v.bbox, 0) && primGap(it.prim, { ...v.prim, r: (v.drill ?? 0) / 2 }) < -0.05);
+    if (pad) out.push({ severity: 'warning', code: 'via-in-pad', message: `Via in pad ${pad.label}: solder can run down the hole and leave a weak joint. Move it off the pad, or have the via filled`, x: v.x, y: v.y, ids: [v.id, pad.id] });
+  }
+
   // Board edge.
   const { outline, cutouts } = boardPolygons(board);
   if (outline.length >= 6) {

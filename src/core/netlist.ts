@@ -251,6 +251,61 @@ export function junctionDots(project: Pick<Project, 'symbols'>, sheet: Sheet): {
 
 const DRIVER_TYPES = new Set(['output', 'power_out', 'bidirectional', 'tristate', 'passive', 'open_collector', 'open_emitter', 'unspecified']);
 
+const GROUND_NAME = /^([ADP]?GND[A-Z]*|VSS[A-Z]*)$/i;
+/** Two-pin parts that pass supply current along. Capacitors and crystals do not. */
+const SERIES_PARTS = new Set(['R', 'L', 'D', 'FB', 'F', 'SW', 'JP']);
+const BLOCKING_PARTS = new Set(['C', 'Y']);
+
+/**
+ * Nets that feed a chip's power input but have nothing to supply them, e.g. a
+ * regulator expecting +5V in a design whose connector delivers VBUS. A source is
+ * an output, or any pin of a connector or chip that is not itself an input;
+ * supply also reaches a net through a series part from a net that has one.
+ * Ground never counts: an LED from the rail to ground does not feed the rail.
+ */
+export function unsuppliedNets(project: Project, netlist: Netlist = buildNetlist(project).netlist): { net: Net; loads: NetPin[] }[] {
+  const prefix = new Map<string, { letter: string; pins: number }>();
+  for (const sheet of project.sheets) {
+    for (const c of sheet.components) {
+      const sym = findSymbol(project, c.symbolId);
+      if (sym) prefix.set(c.id, { letter: sym.refPrefix, pins: sym.pins.length });
+    }
+  }
+  const supplied = new Set<string>();
+  const links = new Map<string, string[]>();
+  const ends = new Map<string, string[]>();
+  for (const net of netlist.nets) {
+    if (GROUND_NAME.test(net.name)) continue;
+    for (const pin of net.pins) {
+      const part = prefix.get(pin.compId);
+      const two = part?.pins === 2;
+      if (two && BLOCKING_PARTS.has(part.letter)) continue;
+      if (two && SERIES_PARTS.has(part.letter)) {
+        ends.set(pin.compId, [...(ends.get(pin.compId) ?? []), net.name]);
+        continue;
+      }
+      if (pin.type !== 'power_in' && pin.type !== 'input' && pin.type !== 'no_connect') supplied.add(net.name);
+    }
+  }
+  for (const nets of ends.values()) {
+    if (nets.length !== 2 || nets[0] === nets[1]) continue;
+    links.set(nets[0], [...(links.get(nets[0]) ?? []), nets[1]]);
+    links.set(nets[1], [...(links.get(nets[1]) ?? []), nets[0]]);
+  }
+  const queue = [...supplied];
+  for (let n = queue.pop(); n !== undefined; n = queue.pop()) {
+    for (const m of links.get(n) ?? []) {
+      if (supplied.has(m)) continue;
+      supplied.add(m);
+      queue.push(m);
+    }
+  }
+  return netlist.nets
+    .filter((net) => !supplied.has(net.name) && !GROUND_NAME.test(net.name))
+    .map((net) => ({ net, loads: net.pins.filter((q) => q.type === 'power_in') }))
+    .filter((e) => e.loads.length > 0);
+}
+
 export function runErc(project: Project): Violation[] {
   const out: Violation[] = [];
   const res = buildNetlist(project);
@@ -340,6 +395,9 @@ export function runErc(project: Project): Violation[] {
       out.push({ severity: 'warning', code: 'single-pin-net', message: `Net ${net.name} connects only ${p.ref} pin ${p.pin}; nothing else uses that name`, ...where, ids: [p.compId] });
     }
     if (net.pins.length < 2) continue;
+    if (net.named && net.pins.every((q) => q.ref === net.pins[0].ref)) {
+      out.push({ severity: 'warning', code: 'single-pin-net', message: `Net ${net.name} connects only to ${net.pins[0].ref}; nothing else uses that name`, ...where, ids: [net.pins[0].compId] });
+    }
     const outs = net.pins.filter((p) => p.type === 'output' || p.type === 'power_out');
     if (outs.length > 1) {
       out.push({
@@ -354,6 +412,15 @@ export function runErc(project: Project): Violation[] {
       const kind = needsPower.length === net.pins.length ? 'power inputs' : 'inputs';
       out.push({ severity: 'warning', code: 'undriven', message: `Net ${net.name} has only ${kind} and nothing driving it`, ...where, ids: net.pins.map((p) => p.compId) });
     }
+  }
+
+  for (const { net, loads } of unsuppliedNets(project, res.netlist)) {
+    if (net.pins.length < 2 && !net.named) continue; // already reported as an unconnected pin
+    const pins = loads.slice(0, 4).map((q) => `${q.ref}.${q.pin}`).join(', ') + (loads.length > 4 ? ` and ${loads.length - 4} more` : '');
+    out.push({
+      severity: 'warning', code: 'no-supply', message: `Net ${net.name} powers ${pins} but nothing supplies it. Connect it to a regulator output, a connector or another supply net`,
+      ...pinPos.get(`${loads[0].compId}:${loads[0].pin}`), ids: loads.map((q) => q.compId),
+    });
   }
 
   for (const c of res.nameConflicts) {

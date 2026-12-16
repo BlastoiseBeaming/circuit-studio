@@ -224,7 +224,13 @@ textarea.input { resize: vertical; min-height: 60px; }
   background: linear-gradient(transparent, rgba(16, 18, 22, 0.92) 55%); pointer-events: none;
 }
 .canvas-hint .coords { font-family: var(--mono); white-space: pre; }
-.canvas-actions { position: absolute; top: 10px; left: 10px; display: flex; gap: 6px; z-index: 5; }
+.canvas-actions { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 6px; z-index: 5; pointer-events: none; }
+.canvas-actions > * { pointer-events: auto; }
+.sheet-tabs { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 4px; z-index: 5; pointer-events: none; }
+.sheet-tab { pointer-events: auto; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; font: inherit; font-size: 12px; color: var(--muted); background: rgba(27, 30, 37, 0.9); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+.sheet-tab:hover { color: var(--text); }
+.sheet-tab.active { color: var(--text); border-color: var(--accent); }
+.sheet-tab.icon { padding: 4px 7px; display: inline-flex; align-items: center; }
 .grid-dot { fill: #2c313c; }
 .rubber { fill: rgba(76, 154, 255, 0.1); stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 4 3; }
 .sel-box { fill: rgba(76, 154, 255, 0.06); stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 3 3; }
@@ -282,7 +288,7 @@ textarea.input { resize: vertical; min-height: 60px; }
 .net-row:hover { background: var(--bg-3); }
 .net-row.active { background: var(--accent-2); color: #fff; }
 .net-row.active .muted { color: rgba(255, 255, 255, 0.75); }
-.pill { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; background: rgba(27, 30, 37, 0.9); border: 1px solid var(--line); }
+.pill { white-space: nowrap; display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; background: rgba(27, 30, 37, 0.9); border: 1px solid var(--line); }
 .pill.ok { color: var(--ok); }
 .pill.warn { color: var(--warn); }
 .canvas-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; z-index: 4; pointer-events: none; color: var(--muted); }
@@ -326,6 +332,8 @@ textarea.input { resize: vertical; min-height: 60px; }
 .viewer-error { position: absolute; inset: 0; display: grid; place-items: center; color: var(--warn); padding: 40px; text-align: center; pointer-events: none; }
 .canvas-actions { align-items: center; }
 .canvas-actions.at-end { left: auto; right: 10px; }
+/* Two groups side by side need the room; in a narrow window the second goes below the first. */
+@media (max-width: 1280px) { .canvas-actions.at-end { top: 46px; } }
 .btn-group { display: flex; }
 .btn-group .btn { border-radius: 0; margin-left: -1px; }
 .btn-group .btn:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
@@ -385,7 +393,7 @@ textarea.input { resize: vertical; min-height: 60px; }
 .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .page-head h2 { margin: 0 0 2px; font-size: 20px; }
 .page-head p { margin: 0; }
-.card { background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.card { overflow-x: auto; background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
 .card h3 { margin: 0 0 4px; font-size: 14px; }
 .ready-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
 .ready-row > div { flex: 1; }

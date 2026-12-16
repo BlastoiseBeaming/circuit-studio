@@ -33,6 +33,15 @@ const P: Record<string, ReactNode> = {
       <circle cx="18" cy="12" r="2" />
     </>
   ),
+  autoplace: (
+    <>
+      <rect x="4" y="4" width="8" height="8" rx="1" />
+      <rect x="15" y="5" width="5" height="3" rx="0.8" />
+      <rect x="15" y="11" width="5" height="3" rx="0.8" />
+      <rect x="4" y="16" width="5" height="4" rx="0.8" />
+      <rect x="12" y="17" width="8" height="3" rx="0.8" />
+    </>
+  ),
   via: (
     <>
       <circle cx="12" cy="12" r="7" />

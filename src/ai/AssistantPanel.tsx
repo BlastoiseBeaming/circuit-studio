@@ -8,6 +8,7 @@ const EXAMPLES = [
   'Add an RP2040 with everything it needs to run, powered from 5 V USB.',
   'Design a 3.3 V supply from a 5 V input for about 300 mA.',
   'Add a power LED on the 3.3 V rail.',
+  'Lay out the board: USB on the left edge, as small as is sensible.',
   'Check my schematic and tell me what looks wrong.',
 ];
 

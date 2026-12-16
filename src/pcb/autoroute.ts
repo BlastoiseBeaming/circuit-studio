@@ -13,12 +13,17 @@
 // tracks it laid itself, rips those up, routes the boxed-in connection, and
 // puts the ripped ones back in the queue.
 //
-// It is meant for ordinary boards. Dense fine-pitch escapes, differential
-// pairs and length matching are beyond it.
+// Pads too fine for the grid are left by an "escape": a short stub along the
+// pad's own centre line, as wide as its neighbours allow, that joins the grid
+// once it is clear of the row. Near such pads a track may also run at a reduced
+// neck width, and it widens again where there is room.
+//
+// It is meant for ordinary boards. Differential pairs and length matching are
+// beyond it.
 import type { CopperLayer, Project, Track, Via } from '../core/types';
-import { outlineToPoly, pointInPoly, pointPolyEdgeDist } from '../core/geom';
+import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyArea } from '../core/geom';
 import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trackPrim, viaPrim } from '../core/shapes';
-import { analyzeConnectivity, copperItems, type CopperItem } from '../core/board';
+import { analyzeConnectivity, copperItems, type CopperItem, type RatLine } from '../core/board';
 import { pointInFill, zoneFills } from '../core/zones';
 import { findFootprint } from '../library';
 
@@ -31,6 +36,8 @@ export interface AutorouteOptions {
   nets?: string[];
   /** Called with one line per decision the router takes, for finding out why a connection failed. */
   trace?: (line: string) => void;
+  /** Called whenever a round does better than all before it. */
+  onBetter?: (best: AutorouteResult) => void;
 }
 
 export interface AutorouteResult {
@@ -42,6 +49,7 @@ export interface AutorouteResult {
 }
 
 const BLOCKED = -1;
+/** Via costs are in steps of a 0.25 mm grid: 14 means a via is worth a detour of 3.5 mm. */
 const VIA_COST = 14;
 /**
  * Cost of a via that drops straight into the net's own pour on the other side. Cheap, so a
@@ -57,11 +65,43 @@ const VIA_IN_PAD_COST = 40;
  * through and the tracks crowd into them.
  */
 const POUR_COST = 0.25;
+/**
+ * The same for a pour that covers only part of the board. Someone drew it there to carry a supply
+ * current, so a track should cut it only when there is no reasonable way round.
+ */
+const SUPPLY_POUR_COST = 2;
 const MAX_EXPANSIONS = 600_000;
 /** Cost per cell of pushing through copper this run laid for another net, when looking for what to rip up. */
 const RIP_COST = 25;
-/** Routes that may be taken out again in one pass, so two nets cannot evict each other for ever. */
-const MAX_RIPS = 40;
+/** Routes that may be taken out again in one round, so nets cannot evict each other for ever. */
+const MAX_RIPS = 250;
+/** Times one connection may rip others up in a round. */
+const RIPS_EACH = 6;
+/**
+ * Added to the cost of a cell each time two nets fight over it. Contested ground gets dearer
+ * for everyone, so the nets that have another way round take it and leave it to the one that
+ * does not.
+ */
+const CONTEST_COST = 1;
+
+/**
+ * How far the queue is shuffled from the third round on, as a power of two: 2 moves a connection
+ * as if it were up to twice as long or half as long. Measured on six arrangements of the RP2040
+ * board with 25 s each: 2.2 connections left open on average without it, 1.0 with it.
+ */
+const JITTER = 2;
+/** Most times the router starts over. */
+const ROUNDS = 12;
+/** Width of a track squeezed between fine-pitch pads; never below the minimum in the rules. */
+const NECK_WIDTH = 0.15;
+/** Extra cost per cell of running at the neck width, so that it is kept short. */
+const NECK_COST = 0.6;
+/** How far from a fine pad a track may be necked down, mm. */
+const NECK_RANGE = 3;
+/** A pad narrower than this is offered escapes. */
+const FINE_PAD = 0.45;
+/** Longest escape stub beyond the end of the pad, mm. */
+const ESCAPE_REACH = 1.6;
 
 /** Binary min-heap of cell indices keyed by a float priority. */
 class Heap {
@@ -108,36 +148,78 @@ class Heap {
   }
 }
 
+/** The long axis of a pad: a unit vector along it, half its length, and its width across. */
+function padAxis(p: Prim): { ux: number; uy: number; half: number; narrow: number } {
+  const n = p.pts.length / 2;
+  const edge = (i: number, j: number) => ({ x: p.pts[j * 2] - p.pts[i * 2], y: p.pts[j * 2 + 1] - p.pts[i * 2 + 1] });
+  if (n < 2) return { ux: 1, uy: 0, half: p.r, narrow: 2 * p.r };
+  const a = edge(0, 1), b = n >= 3 ? edge(1, 2) : { x: 0, y: 0 };
+  const la = Math.hypot(a.x, a.y), lb = Math.hypot(b.x, b.y);
+  const [v, long, short] = la >= lb ? [a, la, lb] : [b, lb, la];
+  return { ux: v.x / (long || 1), uy: v.y / (long || 1), half: long / 2 + p.r, narrow: short + 2 * p.r };
+}
+/** A surface-mount pad too narrow to rely on the grid: tracks leave it through its escapes only. */
+const isFine = (it: CopperItem): boolean => it.kind === 'pad' && it.layers.length === 1 && padAxis(it.prim).narrow < FINE_PAD;
+
 const DIRS: [number, number, number][] = [
   [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
   [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2],
 ];
 
 /**
- * Route what is missing. The router lays connections one after another and
- * never rips one up, so the order matters: an early track can box in a later
- * net. To get round that it makes up to three passes (shortest first; then
- * the nets that failed first; then the same on a grid twice as fine) and
- * keeps the pass that leaves the fewest connections unrouted.
+ * Route what is missing. Connections are laid one after another, so the order
+ * matters even with rip-up. The router therefore starts over several times: the
+ * nets that failed most often so far go first, and from the third round on the
+ * grid is twice as fine. It keeps the round that leaves the fewest connections
+ * open, and stops as soon as one leaves none.
  */
 export function autoroute(project: Project, opts: AutorouteOptions = {}): AutorouteResult {
   const started = Date.now();
   const budget = opts.timeBudgetMs ?? 10_000;
   const remaining = () => Math.max(200, budget - (Date.now() - started));
-  let best = routeOnce(project, { ...opts, timeBudgetMs: remaining() }, new Set());
+  const grid = opts.grid ?? 0.25;
   const better = (a: AutorouteResult, b: AutorouteResult) =>
     a.failed.length < b.failed.length || (a.failed.length === b.failed.length && a.vias.length + a.tracks.length < b.vias.length + b.tracks.length);
-  const grid = opts.grid ?? 0.25;
-  for (const g of [grid, grid / 2]) {
-    if (!best.failed.length || Date.now() - started > budget * 0.8) break;
-    const priority = new Set(best.failed.map((f) => f.net));
-    const next = routeOnce(project, { ...opts, grid: g, timeBudgetMs: remaining() }, priority);
-    if (better(next, best)) best = next;
+  const failures = new Map<string, number>();
+  let best: AutorouteResult | null = null;
+  let slowest = 0;
+  for (let round = 0; round < ROUNDS; round++) {
+    const t0 = Date.now();
+    const next = routeOnce(project, { ...opts, grid: round < 2 ? grid : grid / 2, timeBudgetMs: remaining() }, failures, round);
+    slowest = Math.max(slowest, Date.now() - t0);
+    opts.trace?.(`round ${round + 1}: ${next.failed.length} open${next.timedOut ? ' (out of time)' : ''}`);
+    if (!best || better(next, best)) {
+      best = next;
+      opts.onBetter?.(best);
+    }
+    // A round that would be cut short is not worth starting.
+    if (!best.failed.length || remaining() < Math.max(slowest, budget * 0.2)) break;
+    for (const net of new Set(next.failed.map((f) => f.net))) failures.set(net, (failures.get(net) ?? 0) + 1);
   }
-  return best;
+  return best!;
 }
 
-function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<string>): AutorouteResult {
+/** Rules that give the router room between the pads of a 0.4 mm pitch chip; within the standard process of the usual makers. */
+export const FINE_PITCH_RULES = { clearance: 0.15, trackWidth: 0.2 };
+
+/** Parts with pads at 0.4 mm pitch or less, when the rules are too coarse to route them well. */
+export function tooFineForRules(project: Project): string[] {
+  const { clearance, trackWidth } = project.board.rules;
+  if (clearance <= FINE_PITCH_RULES.clearance + 1e-9 && trackWidth <= FINE_PITCH_RULES.trackWidth + 1e-9) return [];
+  const verdict = new Map<string, boolean>();
+  const fine = (footprintId: string): boolean => {
+    let v = verdict.get(footprintId);
+    if (v === undefined) {
+      const pads = (findFootprint(project, footprintId)?.pads ?? []).filter((p) => p.type === 'smd' && Math.min(p.w, p.h) < 0.3);
+      v = pads.some((p, i) => pads.some((q, j) => j > i && p.number !== q.number && Math.hypot(p.x - q.x, p.y - q.y) < 0.42));
+      verdict.set(footprintId, v);
+    }
+    return v;
+  };
+  return project.board.components.filter((c) => fine(c.footprintId)).map((c) => c.ref);
+}
+
+function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyMap<string, number>, round: number): AutorouteResult {
   const started = Date.now();
   const budget = opts.timeBudgetMs ?? 10_000;
   const board = project.board;
@@ -173,7 +255,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
   // One obstacle map per track width in use. A wide supply track needs more room than a
   // signal track, and if every net were held to the widest one no signal could leave a
   // fine-pitch pad once a single net has been given a wide track.
-  const widths = [...new Set([rules.trackWidth, ...[...netNames].map(widthOf)])].sort((a, b) => a - b);
+  const viaScale = 0.25 / g;
+  const neck = Math.max(rules.minTrackWidth, NECK_WIDTH);
+  const widths = [...new Set([neck, rules.trackWidth, ...[...netNames].map(widthOf)])].sort((a, b) => a - b);
   const netId = new Map<string, number>([...netNames].map((n, i) => [n, i + 1]));
   const idOf = (net: string) => netId.get(net) ?? BLOCKED;
 
@@ -231,7 +315,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
     }
   }
 
-  let work = project;
+  // Pours are refilled after every route. Relief spokes make no difference to what is connected
+  // and take time to work out, so the working copy has solid ones.
+  let work: Project = { ...project, board: { ...board, zones: board.zones.map((z) => ({ ...z, relief: 'none' as const })) } };
   let items: CopperItem[] = copperItems(work);
   for (const it of items) addObstacle(it.prim, it.net, it.layers);
   // Everything marked so far was on the board before the router started and stays put.
@@ -241,7 +327,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
   interface Route { key: string; net: string; tracks: Track[]; vias: Via[] }
   let routes: Route[] = [];
   let rips = 0;
-  const ripStarted = new Set<string>();
+  const ripsBy = new Map<string, number>();
+  const contested = new Float32Array(plane * L);
   /** Nets that had routes ripped up for them: they go to the front of the queue. */
   const urgent = new Set<string>();
   const relay = () => {
@@ -272,6 +359,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
   // picture would call a pad joined to copper that is by then on the far side of a track.
   const zoneNet = new Int32Array(plane * L);
   const zoneIsland = new Int32Array(plane * L);
+  const toll = new Float32Array(plane * L);
+  const boardSize = Math.abs(polyArea(outline));
+  const tollOf = board.zones.map((z) => (Math.abs(polyArea(z.pts)) < 0.6 * boardSize ? SUPPLY_POUR_COST : POUR_COST));
   let zones: { z: Project['board']['zones'][number]; zi: number; l: number; fill: number[][][] }[] = [];
   const samplePours = (fills: ReturnType<typeof zoneFills>) => {
     zoneNet.fill(0);
@@ -303,6 +393,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
             for (let i = i0; i <= i1; i++) {
               const at = l * plane + j * W + i;
               zoneNet[at] = zid;
+              toll[at] = tollOf[zi];
               zoneIsland[at] = zi * 4096 + ri + 1;
             }
           }
@@ -310,7 +401,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
       });
     }
   };
-  samplePours(zoneFills(project));
+  samplePours(zoneFills(work));
   let poursStale = false;
 
   const poured = new Set(board.zones.map((z) => z.net));
@@ -319,6 +410,81 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
   const settled = new Uint8Array(plane * L); // popped once already: its distance is final
   const self = new Uint8Array(plane * L); // 1 = own copper in the source cluster, 2 = own copper elsewhere (a goal)
   const thru = new Uint8Array(plane); // own plated hole: change layer here without a new via
+  const inNeckZone = new Uint8Array(plane);
+  const openNeckZone = (x: number, y: number) => {
+    const i0 = Math.max(0, Math.ceil((x - NECK_RANGE - x0) / g)), i1 = Math.min(W - 1, Math.floor((x + NECK_RANGE - x0) / g));
+    const j0 = Math.max(0, Math.ceil((y - NECK_RANGE - y0) / g)), j1 = Math.min(H - 1, Math.floor((y + NECK_RANGE - y0) / g));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (Math.hypot(cx(i) - x, cy(j) - y) <= NECK_RANGE) inNeckZone[j * W + i] = 1;
+  };
+  /** Ids of the tracks and vias this run laid. */
+  const laid = new Set<string>();
+
+  interface Escape {
+    /** Grid cell (with layer) where the stub joins the grid. */
+    at: number;
+    layer: number;
+    segments: { x1: number; y1: number; x2: number; y2: number; width: number }[];
+    length: number;
+    /** As in `self`: 1 when the pad is where the search starts, 2 when it is a goal. */
+    value: number;
+  }
+  /** Ways out of a fine pad: one for each end of it, the shortest that reaches a usable grid cell. */
+  const escapes = (pad: CopperItem, layer: number, id: number, w: number, nw: number, others: CopperItem[], maps: Map<number, Int32Array>): Omit<Escape, 'value'>[] => {
+    const name = layers[layer];
+    const far = ESCAPE_REACH + 3;
+    const near = others.filter((o) => o.layers.includes(name) && o.bbox.x1 < pad.x + far && o.bbox.x2 > pad.x - far && o.bbox.y1 < pad.y + far && o.bbox.y2 > pad.y - far);
+    const clear = (seg: { x1: number; y1: number; x2: number; y2: number; width: number }): boolean => {
+      const sp = trackPrim(seg);
+      return near.every((o) => primGap(sp, o.prim) >= rules.clearance - 4e-4);
+    };
+    const usable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
+    const wide = maps.get(w)!, slim = maps.get(nw)!;
+    const { ux, uy, half, narrow } = padAxis(pad.prim);
+    // As wide as the net wants, if the neighbours allow; never wider than the pad itself.
+    const stubs = [...new Set([Math.min(w, narrow), 0.25, 0.2, nw].filter((v) => v >= nw - 1e-9 && v <= Math.min(w, Math.max(narrow, nw)) + 1e-9))].sort((a, b) => b - a);
+    const out: Omit<Escape, 'value'>[] = [];
+    for (const dir of [1, -1]) {
+      let fallback: Omit<Escape, 'value'> | null = null, found: Omit<Escape, 'value'> | null = null;
+      for (let d = Math.max(0, half - 0.1); d <= half + ESCAPE_REACH && !found; d += 0.1) {
+        const ex = pad.x + dir * ux * d, ey = pad.y + dir * uy * d;
+        const width = stubs.find((v) => clear({ x1: pad.x, y1: pad.y, x2: ex, y2: ey, width: v }));
+        if (width === undefined) break; // something is in the way, and stays in the way further out
+        const i0 = Math.floor((ex - x0) / g), j0 = Math.floor((ey - y0) / g);
+        const cells = [[i0, j0], [i0 + 1, j0], [i0, j0 + 1], [i0 + 1, j0 + 1]]
+          .filter(([i, j]) => i >= 0 && j >= 0 && i < W && j < H)
+          .map(([i, j]) => ({ i, j, off: Math.hypot(cx(i) - ex, cy(j) - ey) }))
+          .sort((a, b) => a.off - b.off);
+        for (const { i, j, off } of cells) {
+          const at = layer * plane + j * W + i;
+          const roomy = usable(wide, at);
+          if (!roomy && (fallback || !usable(slim, at))) continue;
+          const joint = { x1: ex, y1: ey, x2: cx(i), y2: cy(j), width };
+          if (off > 1e-6 && !clear(joint)) continue;
+          const way = { at, layer, length: d + off, segments: [{ x1: pad.x, y1: pad.y, x2: ex, y2: ey, width }, ...(off > 1e-6 ? [joint] : [])] };
+          if (roomy) found = way;
+          else fallback = way;
+          break;
+        }
+      }
+      if (fallback) out.push(fallback);
+      if (found) out.push(found);
+    }
+    return out;
+  };
+
+  /**
+   * From the third round on every connection's place in the queue is shifted by a factor that
+   * depends on the round: otherwise the rounds repeat one another and get stuck on the same few
+   * connections. The same board still gives the same result every time.
+   */
+  const shuffle = (...names: string[]): number => {
+    if (round < 2) return 1;
+    let h = 2166136261 ^ round;
+    for (const ch of names.join('|')) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
+    h = Math.imul(h ^ (h >>> 15), 2246822519);
+    return 2 ** ((((h ^ (h >>> 13)) >>> 0) / 4294967296 - 0.5) * JITTER);
+  };
+
   const attempted = new Set<string>();
   let nextId = 0;
   const newId = (p: string) => `${p}ar${Date.now().toString(36)}${(nextId++).toString(36)}`;
@@ -328,25 +494,33 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
       result.timedOut = true;
       break;
     }
-    const conn = analyzeConnectivity(work, items);
-    if (poursStale) {
-      samplePours(zoneFills(work));
-      poursStale = false;
-    }
-    const todo = conn.ratsnest
+    const queue = (ratsnest: RatLine[]) => ratsnest
       .filter((r) => !opts.nets || opts.nets.includes(r.net))
-      .map((r) => ({ r, key: `${r.net}|${r.x1.toFixed(3)},${r.y1.toFixed(3)}|${r.x2.toFixed(3)},${r.y2.toFixed(3)}`, len: Math.hypot(r.x2 - r.x1, r.y2 - r.y1) }))
+      .map((r) => ({ r, key: `${r.net}|${r.x1.toFixed(3)},${r.y1.toFixed(3)}|${r.x2.toFixed(3)},${r.y2.toFixed(3)}`, len: Math.hypot(r.x2 - r.x1, r.y2 - r.y1) * shuffle(r.net, r.from, r.to) }))
       .filter((t) => !attempted.has(t.key))
-      // Nets that got boxed in on an earlier pass go first. Nets with a pour go last: they only
-      // need a via dropped somewhere free, which is easy to find once the signals are in place,
-      // whereas an early via beside a pad can block its neighbours' way out. Then shortest first.
-      .sort((a, b) => Number(urgent.has(b.r.net)) - Number(urgent.has(a.r.net)) || Number(priority.has(b.r.net)) - Number(priority.has(a.r.net)) || Number(poured.has(a.r.net)) - Number(poured.has(b.r.net)) || a.len - b.len);
+      // Nets that got boxed in go first, then those that failed in earlier rounds, then shortest first.
+      .sort((a, b) => Number(urgent.has(b.r.net)) - Number(urgent.has(a.r.net)) || (failures.get(b.r.net) ?? 0) - (failures.get(a.r.net) ?? 0) || a.len - b.len);
+    // Nets with a pour go last: they mostly need a via dropped somewhere free, which is easy to
+    // find once the signals are in place, whereas an early via beside a pad can block its
+    // neighbours' way out. It also means the pours, which take long to work out, need not be
+    // refilled after every signal track: until their turn comes they are simply left out.
+    let conn = analyzeConnectivity(poured.size ? { ...work, board: { ...work.board, zones: [] } } : work, items);
+    let todo = queue(conn.ratsnest.filter((r) => !poured.has(r.net)));
+    if (!todo.length && poured.size) {
+      conn = analyzeConnectivity(work, items);
+      if (poursStale) samplePours(zoneFills(work));
+      poursStale = false;
+      todo = queue(conn.ratsnest.filter((r) => poured.has(r.net)));
+    }
     if (!todo.length) break;
     const { r, key } = todo[0];
     attempted.add(key);
     const id = idOf(r.net);
     const w = widthOf(r.net);
     const owner = owners.get(w)!;
+    const nw = Math.min(neck, w);
+    const neckOwner = owners.get(nw)!;
+    const passable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
     const mine = items.filter((it) => it.net === r.net);
     const srcItem = mine.find((it) => it.label === r.from && Math.abs(it.x - r.x1) < 1e-6 && Math.abs(it.y - r.y1) < 1e-6) ?? mine.find((it) => it.label === r.from);
     if (!srcItem || id === BLOCKED) {
@@ -366,19 +540,37 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
       for (let j = j0; j <= j1; j++) {
         for (let i = i0; i <= i1; i++) {
           if (primPointGap(prim, cx(i), cy(j)) > 1e-6) continue;
-          any = true;
-          for (const l of layerIdx) self[l * plane + j * W + i] = value;
+          for (const l of layerIdx) {
+            const at = l * plane + j * W + i;
+            // Own copper is a place to start or end only where a track fits beside the neighbours:
+            // a cell can lie inside a narrow pad or stub and still be too far off its centre line.
+            if (!isThru && !passable(owner, at) && !passable(neckOwner, at)) continue;
+            self[at] = value;
+            any = true;
+          }
           if (isThru) thru[j * W + i] = 1;
         }
       }
       return any;
     };
     const seeds: number[] = [];
+    inNeckZone.fill(0);
+    const now = new Map<number, Escape>(), bare = new Map<number, Escape>();
+    const foreign = items.filter((it) => it.net !== r.net);
+    const foreignFixed = routes.length ? foreign.filter((it) => !laid.has(it.id)) : foreign;
     for (const it of mine) {
       const li = it.layers.map((l) => layers.indexOf(l)).filter((l) => l >= 0);
       const inSource = conn.cluster.get(it.key) === srcCluster;
-      const covered = paint(it.prim, li, inSource ? 1 : 2, li.length > 1);
-      if (!covered) {
+      const fine = isFine(it);
+      const covered = !fine && paint(it.prim, li, inSource ? 1 : 2, li.length > 1);
+      if (fine) {
+        // Off the grid: leave along the pad's own axis instead.
+        openNeckZone(it.x, it.y);
+        for (const [found, against, maps] of [[now, foreign, owners], [bare, foreignFixed, fixedOwners]] as const) {
+          for (const e of escapes(it, li[0], id, w, nw, against, maps)) if (!found.has(e.at)) found.set(e.at, { ...e, value: inSource ? 1 : 2 });
+        }
+      }
+      if (!covered && !fine) {
         // A pad narrower than the grid: use the nearest cell so it can still be reached or left.
         const i = Math.round((it.x - x0) / g), j = Math.round((it.y - y0) / g);
         if (i >= 0 && j >= 0 && i < W && j < H && Math.hypot(cx(i) - it.x, cy(j) - it.y) <= g) {
@@ -402,7 +594,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
       self[at] = sourceIslands.has(zoneIsland[at]) ? 1 : 2;
     }
     for (let at = 0; at < plane * L; at++) if (self[at] === 1) seeds.push(at);
-    if (!seeds.length) {
+    if (!seeds.length && ![...bare.values()].some((e) => e.value === 1)) {
       result.failed.push({ net: r.net, from: r.from, to: r.to });
       continue;
     }
@@ -410,8 +602,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
     // A* from the source copper to any other copper of the net. In rip mode the search may also
     // push through cells that only the router's own earlier tracks and vias close, at a price.
     const fixedOwner = fixedOwners.get(w)!;
-    const open = (at: number) => self[at] !== 0 || owner[at] === 0 || owner[at] === id;
-    const openFixed = (at: number) => self[at] !== 0 || fixedOwner[at] === 0 || fixedOwner[at] === id;
+    const fixedNeckOwner = fixedOwners.get(nw)!;
+    const open = (at: number) => self[at] !== 0 || passable(owner, at) || (inNeckZone[at % plane] === 1 && passable(neckOwner, at));
+    const openFixed = (at: number) => self[at] !== 0 || passable(fixedOwner, at) || (inNeckZone[at % plane] === 1 && passable(fixedNeckOwner, at));
     const viaOk = (c: number) => viaOwner[c] === 0 || viaOwner[c] === id;
     const viaOkFixed = (c: number) => fixedViaOwner[c] === 0 || fixedViaOwner[c] === id;
     const ti = (r.x2 - x0) / g, tj = (r.y2 - y0) / g;
@@ -425,15 +618,19 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
       from.fill(-1);
       settled.fill(0);
       const heap = new Heap();
-      for (const s of seeds) {
-        dist[s] = 0;
+      const seed = (s: number, cost: number) => {
+        if (cost >= dist[s]) return;
+        dist[s] = cost;
         const c = s % plane;
-        heap.push(s, h(c % W, (c / W) | 0));
-      }
+        heap.push(s, cost + h(c % W, (c / W) | 0));
+      };
+      for (const s of seeds) seed(s, 0);
+      const ways = rip ? bare : now;
+      for (const e of ways.values()) if (e.value === 1) seed(e.at, e.length / g);
       let expansions = 0;
       while (heap.size) {
         const at = heap.pop();
-        if (self[at] === 2) return at;
+        if (self[at] === 2 || ways.get(at)?.value === 2) return at;
         // A cell is pushed again whenever a shorter way to it turns up; only its first pop counts.
         if (settled[at]) continue;
         settled[at] = 1;
@@ -452,7 +649,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
           // Even layers prefer running left-right, odd layers up-down: this keeps the layers from fighting.
           const against = l % 2 === 0 ? dj !== 0 && di === 0 : di !== 0 && dj === 0;
           let step = base * (against ? 1.3 : 1);
-          if (self[nat] === 0 && zoneNet[nat] !== 0 && zoneNet[nat] !== id) step += POUR_COST;
+          if (self[nat] === 0 && zoneNet[nat] !== 0 && zoneNet[nat] !== id) step += toll[nat];
+          if (self[nat] === 0 && !passable(rip ? fixedOwner : owner, nat)) step += NECK_COST;
+          step += contested[nat];
           if (rip && !open(nat)) step += RIP_COST;
           const nd = d0 + step;
           if (nd < dist[nat]) {
@@ -468,7 +667,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
             if (nl === l) continue;
             const nat = nl * plane + c;
             if (!pass(nat)) continue;
-            let nd = d0 + (free ? 0.01 : (zoneNet[nat] === id ? VIA_TO_POUR_COST : VIA_COST) + (onSmdPad[c] ? VIA_IN_PAD_COST : 0));
+            let nd = d0 + contested[nat] + (free ? 0.01 : ((zoneNet[nat] === id ? VIA_TO_POUR_COST : VIA_COST) + (onSmdPad[c] ? VIA_IN_PAD_COST : 0)) * viaScale);
             if (rip && ((!free && !viaOk(c)) || !open(nat))) nd += RIP_COST;
             if (nd < dist[nat]) {
               dist[nat] = nd;
@@ -481,12 +680,25 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
       return -1;
     };
     const goal = search(false);
-    if (goal < 0 && routes.length && rips < MAX_RIPS && !ripStarted.has(key)) {
+    if (goal < 0 && routes.length && rips < MAX_RIPS && (ripsBy.get(key) ?? 0) < RIPS_EACH) {
       // Boxed in. Find the cheapest way through what the router laid itself and take those routes out.
-      ripStarted.add(key);
+      ripsBy.set(key, (ripsBy.get(key) ?? 0) + 1);
       const through = search(true);
       if (through >= 0) {
         const victims = new Set<Route>();
+        // The stubs that leave the pads at either end need their room too.
+        let first = through;
+        while (from[first] >= 0) first = from[first];
+        for (const e of [bare.get(first), bare.get(through)]) {
+          if (!e) continue;
+          for (const seg of e.segments) {
+            const sp = trackPrim(seg);
+            for (const rt of routes) {
+              if (rt.net === r.net) continue;
+              if (rt.tracks.some((t) => t.layer === layers[e.layer] && primGap(trackPrim(t), sp) < rules.clearance - 1e-6) || rt.vias.some((v) => primGap(viaPrim(v), sp) < rules.clearance - 1e-6)) victims.add(rt);
+            }
+          }
+        }
         let prevLayer = -1, prevCell = -1;
         for (let at = through; at >= 0; at = from[at]) {
           const l = (at / plane) | 0, c = at % plane;
@@ -495,6 +707,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
           prevLayer = l;
           prevCell = c;
           if (open(at) && !(viaHere && !viaOk(c))) continue;
+          contested[at] += CONTEST_COST;
           for (const rt of routes) {
             if (rt.net === r.net) continue;
             const near = (prim: Prim, reach: number) => primPointGap(prim, x, y) <= reach + 1e-6;
@@ -535,42 +748,54 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
       const c = at % plane;
       return { l: (at / plane) | 0, x: cx(c % W), y: cy((c / W) | 0), c };
     };
-    const addTrack = (layer: number, ax: number, ay: number, bx: number, by: number) => {
+    const addTrack = (layer: number, ax: number, ay: number, bx: number, by: number, width = w) => {
       if (Math.hypot(ax - bx, ay - by) < 1e-6) return;
-      newTracks.push({ id: newId('t'), net: r.net, layer: layers[layer], width: w, x1: ax, y1: ay, x2: bx, y2: by });
+      newTracks.push({ id: newId('t'), net: r.net, layer: layers[layer], width, x1: ax, y1: ay, x2: bx, y2: by });
     };
+    /** Width a track may have at a cell. */
+    const widthAt = (at: number): number => (passable(owner, at) || !passable(neckOwner, at) ? w : nw);
     /** Centre of the pad or via of this net that covers a cell, so the track ends neatly on it. */
     const anchor = (at: number): { x: number; y: number } | null => {
       const p = pos(at);
-      const hit = mine.find((it) => it.kind !== 'track' && it.layers.includes(layers[p.l]) && primPointGap(it.prim, p.x, p.y) <= g);
+      const hit = mine.find((it) => it.kind !== 'track' && !isFine(it) && it.layers.includes(layers[p.l]) && primPointGap(it.prim, p.x, p.y) <= g);
       return hit ? { x: hit.x, y: hit.y } : null;
     };
     let runStart = pos(path[0]);
-    const a0 = anchor(path[0]);
-    if (a0) addTrack(runStart.l, a0.x, a0.y, runStart.x, runStart.y);
+    const leave = (e: Escape) => {
+      for (const t of e.segments) addTrack(e.layer, t.x1, t.y1, t.x2, t.y2, t.width);
+    };
+    const e0 = self[path[0]] === 0 ? now.get(path[0]) : undefined;
+    const a0 = e0 ? null : anchor(path[0]);
+    if (e0) leave(e0);
+    if (a0) addTrack(runStart.l, a0.x, a0.y, runStart.x, runStart.y, widthAt(path[0]));
     let prev = runStart;
-    let dirX = 0, dirY = 0;
+    let dirX = 0, dirY = 0, runWidth = w;
     for (let k = 1; k < path.length; k++) {
       const p = pos(path[k]);
+      // The step from the last cell to this one is as wide as the tighter of the two allows.
+      const stepWidth = Math.min(widthAt(path[k - 1]), widthAt(path[k]));
       if (p.l !== prev.l) {
-        addTrack(prev.l, runStart.x, runStart.y, prev.x, prev.y);
+        addTrack(prev.l, runStart.x, runStart.y, prev.x, prev.y, runWidth);
         if (thru[p.c] !== 1) newVias.push({ id: newId('v'), net: r.net, x: p.x, y: p.y, dia: rules.viaDia, drill: rules.viaDrill });
         runStart = p;
         dirX = dirY = 0;
       } else {
         const ndx = Math.sign(p.x - prev.x), ndy = Math.sign(p.y - prev.y);
-        if ((dirX !== 0 || dirY !== 0) && (ndx !== dirX || ndy !== dirY)) {
-          addTrack(prev.l, runStart.x, runStart.y, prev.x, prev.y);
+        if ((dirX !== 0 || dirY !== 0) && (ndx !== dirX || ndy !== dirY || stepWidth !== runWidth)) {
+          addTrack(prev.l, runStart.x, runStart.y, prev.x, prev.y, runWidth);
           runStart = prev;
         }
         dirX = ndx;
         dirY = ndy;
+        runWidth = stepWidth;
       }
       prev = p;
     }
-    addTrack(prev.l, runStart.x, runStart.y, prev.x, prev.y);
-    const a1 = anchor(goal);
-    if (a1) addTrack(prev.l, prev.x, prev.y, a1.x, a1.y);
+    addTrack(prev.l, runStart.x, runStart.y, prev.x, prev.y, runWidth);
+    const e1 = self[goal] === 0 ? now.get(goal) : undefined;
+    const a1 = e1 ? null : anchor(goal);
+    if (e1) leave(e1);
+    if (a1) addTrack(prev.l, prev.x, prev.y, a1.x, a1.y, widthAt(goal));
 
     // Keep the route only if every piece clears every other net by the full rule.
     const others = items.filter((it) => it.net !== r.net);
@@ -605,11 +830,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, priority: Set<strin
     }
 
     routes.push({ key, net: r.net, tracks: newTracks, vias: newVias });
+    urgent.delete(r.net);
     opts.trace?.(`${r.net} ${r.from} > ${r.to}: routed with ${newTracks.length} segments and ${newVias.length} vias`);
     work = { ...work, board: { ...work.board, tracks: [...work.board.tracks, ...newTracks], vias: [...work.board.vias, ...newVias] } };
     items = copperItems(work);
     for (const t of newTracks) addObstacle(trackPrim(t), t.net, [t.layer]);
     for (const v of newVias) addObstacle(viaPrim(v), v.net, layers);
+    for (const q of [...newTracks, ...newVias]) laid.add(q.id);
     poursStale = board.zones.length > 0;
   }
   result.tracks = routes.flatMap((rt) => rt.tracks);

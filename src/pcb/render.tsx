@@ -2,6 +2,7 @@
 import { memo } from 'react';
 import type { BoardComponent, BoardLayer, FootprintDef, FpGraphic, Pad } from '../core/types';
 import { rotatePt } from '../core/geom';
+import { placedGraphics } from '../core/labels';
 import { strokeWidth, textStrokes } from '../core/strokeFont';
 import { LAYER_COLORS, THRU_PAD_COLOR } from './layers';
 
@@ -86,7 +87,7 @@ export const FootprintView = memo(function FootprintView({ comp, fp, selected, h
   const anyCopper = !hidden.has('F.Cu') || !hidden.has('B.Cu') || !hidden.has('In1.Cu') || !hidden.has('In2.Cu');
   return (
     <g transform={t} className={`pcb-comp${selected ? ' selected' : ''}${dim ? ' dim' : ''}`}>
-      {fp.graphics.map((g, i) => {
+      {placedGraphics(comp, fp).map((g, i) => {
         const layer = layerOf[g.layer];
         if (hidden.has(layer)) return null;
         return <Graphic key={i} g={g} color={selected && g.layer !== 'fab' ? '#ffffff' : LAYER_COLORS[layer]} ref_={comp.ref} value={comp.value} />;

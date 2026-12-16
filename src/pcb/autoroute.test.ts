@@ -141,4 +141,85 @@ describe('autorouter', () => {
     // Both LED connections (LED_A and GND) stay unrouted and are reported.
     expect(r.failed.filter((f) => f.from.startsWith('D1') || f.to.startsWith('D1')).length).toBe(2);
   });
+
+  describe('fine-pitch pads', () => {
+    /** A chip in the middle, with each listed pin wired to its own test point round the edge. */
+    const fanout = (footprintId: string, pins: number[], at: (i: number) => [number, number], change: (d: Project) => void = () => undefined): Project =>
+      produce(newProject('fan-out'), (d) => {
+        d.board.outline = rectOutline(0, 0, 40, 40, 0);
+        const all = Object.fromEntries(pins.map((n) => [String(n), `N${n}`]));
+        // Deliberately off the routing grid.
+        d.board.components.push({ id: 'u', ref: 'U1', value: '', footprintId, x: 20.07, y: 19.94, rot: 0, side: 'top', padNets: all });
+        pins.forEach((n, i) => {
+          const [x, y] = at(i);
+          d.board.components.push({ id: `t${n}`, ref: `T${n}`, value: '', footprintId: 'PinHeader_1x01_P2.54', x, y, rot: 0, side: 'top', padNets: { '1': `N${n}` } });
+        });
+        change(d);
+      });
+    const ring = (count: number) => (i: number): [number, number] => {
+      const a = Math.PI + (i / count) * 2 * Math.PI;
+      return [20 + 16 * Math.cos(a), 20 - 16 * Math.sin(a)];
+    };
+
+    it('leaves the pads of a 0.4 mm pitch chip, which fit no grid, side by side', () => {
+      // Three neighbours on each side: the middle one has a track on both sides of it.
+      const pins = [6, 7, 8, 20, 21, 22, 34, 35, 36, 48, 49, 50];
+      const p = fanout('QFN-56_7x7_P0.4_EP3.2', pins, ring(pins.length));
+      const r = autoroute(p, { timeBudgetMs: 60_000 });
+      const after = apply(p, r);
+      expect(r.failed).toEqual([]);
+      expect(runDrc(after).map((v) => v.message)).toEqual([]);
+      // Each track starts on the centre of its pad and leaves straight along it.
+      const pads = copperItems(p).filter((i) => i.kind === 'pad' && i.label.startsWith('U1.') && i.net);
+      for (const pad of pads) {
+        const first = r.tracks.filter((t) => t.net === pad.net && [[t.x1, t.y1], [t.x2, t.y2]].some(([x, y]) => Math.hypot(x - pad.x, y - pad.y) < 1e-6));
+        expect(first.length, pad.label).toBeGreaterThan(0);
+        const across = pad.bbox.x2 - pad.bbox.x1 > pad.bbox.y2 - pad.bbox.y1 ? (t: (typeof first)[number]) => Math.abs(t.y1 - t.y2) : (t: (typeof first)[number]) => Math.abs(t.x1 - t.x2);
+        expect(Math.min(...first.map(across)), pad.label).toBeLessThan(1e-6);
+      }
+    });
+
+    it('narrows a wide supply track only where a small pad forces it', () => {
+      const p = fanout('QFN-16_3x3_P0.5', [2, 3, 4], (i) => [4, 14 + i * 6], (d) => {
+        d.board.rules.netWidths = { N3: 0.8 };
+      });
+      const r = autoroute(p, { timeBudgetMs: 60_000 });
+      expect(r.failed).toEqual([]);
+      expect(runDrc(apply(p, r)).map((v) => v.message)).toEqual([]);
+      const wide = r.tracks.filter((t) => t.net === 'N3');
+      const length = (list: typeof wide) => list.reduce((a, t) => a + Math.hypot(t.x2 - t.x1, t.y2 - t.y1), 0);
+      const thin = wide.filter((t) => t.width < 0.8);
+      expect(thin.length).toBeGreaterThan(0);
+      expect(Math.min(...wide.map((t) => t.width))).toBeGreaterThanOrEqual(p.board.rules.minTrackWidth);
+      // Thin only beside the chip, and most of the way at full width.
+      for (const t of thin) expect(Math.hypot((t.x1 + t.x2) / 2 - 20.07, (t.y1 + t.y2) / 2 - 19.94)).toBeLessThan(5.5);
+      expect(length(thin)).toBeLessThan(length(wide) * 0.4);
+      // The other nets keep the ordinary width away from the chip.
+      expect(r.tracks.filter((t) => t.net !== 'N3').some((t) => t.width === p.board.rules.trackWidth)).toBe(true);
+    });
+
+    it('never goes below the minimum track width in the rules', () => {
+      const p = fanout('QFN-16_3x3_P0.5', [2, 3, 4], (i) => [4, 14 + i * 6], (d) => {
+        d.board.rules.minTrackWidth = 0.22;
+      });
+      const r = autoroute(p, { timeBudgetMs: 60_000 });
+      expect(r.tracks.length).toBeGreaterThan(0);
+      for (const t of r.tracks) expect(t.width).toBeGreaterThanOrEqual(0.22);
+      expect(serious(apply(p, r))).toEqual([]);
+    });
+  });
+
+  it('warns about a via on a solder pad, but not on a heat pad', () => {
+    const p = produce(newProject('vip'), (d) => {
+      d.board.outline = rectOutline(0, 0, 30, 30, 0);
+      d.board.components.push({ id: 'u', ref: 'U1', value: '', footprintId: 'QFN-56_7x7_P0.4_EP3.2', x: 15, y: 15, rot: 0, side: 'top', padNets: { '57': 'GND' } });
+      d.board.components.push({ id: 'r', ref: 'R1', value: '', footprintId: 'R_0603', x: 5, y: 5, rot: 0, side: 'top', padNets: { '1': 'GND' } });
+      d.board.vias.push({ id: 'heat', net: 'GND', x: 15, y: 15, dia: 0.6, drill: 0.3 });
+    });
+    const codes = (q: Project) => runDrc(q).filter((v) => v.code === 'via-in-pad').map((v) => v.message);
+    expect(codes(p)).toEqual([]);
+    const pad = copperItems(p).find((i) => i.label === 'R1.1')!;
+    const bad = produce(p, (d) => { d.board.vias.push({ id: 'v', net: 'GND', x: pad.x, y: pad.y, dia: 0.6, drill: 0.3 }); });
+    expect(codes(bad)).toEqual([expect.stringMatching(/^Via in pad R1\.1/)]);
+  });
 });

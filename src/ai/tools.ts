@@ -2,29 +2,24 @@
 // through the same helpers the editors use, as transient updates that the chat
 // loop commits as one undo step per assistant turn.
 import type Anthropic from '@anthropic-ai/sdk';
-import type { CopperLayer, PartInfo, Project, Sheet, SymbolDef } from '../core/types';
-import { copperLayers } from '../core/shapes';
-import { zoneFills } from '../core/zones';
+import type { PartInfo, Project, Sheet, SymbolDef } from '../core/types';
 import { doc, ui } from '../core/store';
-import { addComponent, connectPinToNet, findByRef, getSheet, isPowerNetName, SCH_GRID } from '../core/build';
-import { buildNetlist, componentPins, runErc } from '../core/netlist';
-import { analyzeConnectivity, syncBoard } from '../core/board';
-import { outlineBBox, pointOnSeg, ptKey, rectOutline, rotatePt, samePt, snap } from '../core/geom';
+import { addSheet, sheetIsEmpty } from '../core/project';
+import { addComponent, connectPinToNet, findByRef, getSheet, isGroundNetName, isPowerNetName, SCH_GRID } from '../core/build';
+import { buildNetlist, componentPins, runErc, unsuppliedNets } from '../core/netlist';
+import { analyzeConnectivity } from '../core/board';
+import { outlineBBox, pointOnSeg, ptKey, rotatePt, samePt, snap } from '../core/geom';
 import { uid } from '../core/ids';
 import { embedDefs, findFootprint, findSymbol, libraryDevices, searchDevices } from '../library';
 import { sheetBBox, symbolBBox, tidyWires } from '../schematic/schgeom';
+import { applyPicks, pickParts } from '../parts/autopick';
 import { jlcProvider } from '../parts/jlcsearch';
 import { fetchLcscPart } from '../parts/easyeda';
 import { BlockError, BLOCKS, findBlock, formatOhms, nearestStandard, SERIES } from './blocks';
-import { autoroute } from '../pcb/autoroute';
+import { isOnBoard } from '../pcb/autoplace';
+import { BOARD_TOOLS, boardHandlers } from './boardTools';
+import { edit, type Handler, type Input, num, obj, type Schema, str, type ToolContext, ToolError } from './toolkit';
 import type { CadPart } from '../parts/types';
-
-type Schema = Anthropic.Beta.BetaTool['input_schema'];
-type Input = Record<string, unknown>;
-
-const str = (description: string) => ({ type: 'string', description });
-const num = (description: string) => ({ type: 'number', description });
-const obj = (properties: Record<string, unknown>, required: string[] = []): Schema => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const TOOLS: Anthropic.Beta.BetaTool[] = [
   {
@@ -72,6 +67,11 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
     input_schema: obj({ pins: { type: 'array', items: { type: 'string' }, description: 'Pins as REF.PIN' } }, ['pins']),
   },
   {
+    name: 'use_sheet',
+    description: 'Switch to a schematic sheet by name, creating it if there is none. Everything placed afterwards goes on that sheet. Nets with the same name are one net on all sheets, so nothing else is needed to connect them. Worth it for larger designs, for example one sheet for power and one for the microcontroller; a small circuit belongs on one sheet.',
+    input_schema: obj({ name: str('Sheet name, e.g. "Power"') }, ['name']),
+  },
+  {
     name: 'edit_component',
     description: 'Change a placed component\'s value, footprint or reference designator.',
     input_schema: obj({ ref: str('Component to change'), value: str('New value'), footprint: str('New footprint id'), new_ref: str('New reference designator') }, ['ref']),
@@ -110,10 +110,15 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
     input_schema: obj({ ref: str('Component reference'), lcsc: str('LCSC part number, e.g. "C25804"') }, ['ref', 'lcsc']),
   },
   {
+    name: 'choose_parts',
+    description: 'Give every generic chip resistor, ceramic capacitor and single-colour chip LED a real, orderable LCSC part by value, package and (for capacitors) voltage rating, preferring JLCPCB basic parts with plenty in stock. Parts that already have a supplier part are left alone unless named in refs. Returns what was chosen, what to check, and which parts it cannot decide (chips, connectors, inductors, crystals, electrolytics): choose those with search_parts and assign_part. Use it once the values are final.',
+    input_schema: obj({ refs: { type: 'array', items: { type: 'string' }, description: 'Only these parts (optional)' } }),
+  },
+  {
     name: 'calculate',
-    description: 'Exact component-value arithmetic, so values are computed rather than estimated. kind "standard_value": nearest E-series value to `value`. kind "feedback_divider": resistor pair for a regulator feedback pin given `vout` and `vref` (Vout = Vref x (1 + Rtop / Rbottom)). kind "led_resistor": series resistor for `supply` volts, forward voltage `vf` and `current_ma`. kind "rc": time constant and -3 dB frequency for `r` ohms and `c` farads.',
+    description: 'Exact component-value arithmetic, so values are computed rather than estimated. kind "standard_value": nearest E-series value to `value`. kind "feedback_divider": resistor pair for a regulator feedback pin given `vout` and `vref` (Vout = Vref x (1 + Rtop / Rbottom)). kind "led_resistor": series resistor for `supply` volts, forward voltage `vf` and `current_ma`. kind "rc": time constant and -3 dB frequency for `r` ohms and `c` farads. kind "track_width": copper track width needed for `current_a` amps (IPC-2221, outer layer, 1 oz copper, 10 C rise unless given).',
     input_schema: obj({
-      kind: { type: 'string', enum: ['standard_value', 'feedback_divider', 'led_resistor', 'rc'] },
+      kind: { type: 'string', enum: ['standard_value', 'feedback_divider', 'led_resistor', 'rc', 'track_width'] },
       value: num('standard_value: the target value'),
       series: { type: 'string', enum: ['E12', 'E24', 'E96'], description: 'Preferred-number series, default E24 (E96 for feedback dividers)' },
       vout: num('feedback_divider: wanted output voltage'),
@@ -123,6 +128,9 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
       current_ma: num('led_resistor: LED current in mA'),
       r: num('rc: resistance in ohms'),
       c: num('rc: capacitance in farads'),
+      current_a: num('track_width: current in amps'),
+      temp_rise_c: num('track_width: allowed temperature rise in degrees C, default 10'),
+      copper_oz: num('track_width: copper weight in oz, default 1'),
     }, ['kind']),
   },
   {
@@ -130,24 +138,7 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
     description: 'Run the electrical rule check on the schematic and return the problems found. Run this after making changes and fix what you caused.',
     input_schema: obj({}),
   },
-  {
-    name: 'update_board',
-    description: 'Bring the PCB in line with the schematic: adds footprints for new components (parked beside the board for the user to place), updates nets, removes deleted parts. Optionally set a rectangular board size. Routing tracks is left to the user.',
-    input_schema: obj({ width: num('Board width in mm (optional)'), height: num('Board height in mm (optional)'), corner_radius: num('Corner radius in mm (optional)') }),
-  },
-  {
-    name: 'add_copper_pour',
-    description: 'Add a copper pour (plane) covering the whole board on one copper layer, connected to one net, typically GND on the bottom layer. The pour keeps clear of other nets automatically and connects every pad and via of its net that it reaches, which removes most ground routing. Run update_board first so the parts are on the board.',
-    input_schema: obj({
-      net: str('Net the pour connects to, e.g. "GND"'),
-      layer: { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'], description: 'Copper layer, default B.Cu' },
-    }, ['net']),
-  },
-  {
-    name: 'autoroute',
-    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Only useful after the person has placed the parts on the board: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain.',
-    input_schema: obj({ nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' } }),
-  },
+  ...BOARD_TOOLS,
 ].map((t) => ({ ...t, eager_input_streaming: true }));
 
 // ------------------------------------------------------------- validation
@@ -172,26 +163,7 @@ export function validateInput(schema: Schema, input: unknown): string | null {
   return null;
 }
 
-// --------------------------------------------------------------- context
-
-export interface ToolContext {
-  sheetId: string;
-  /** Set once any tool has edited the design in this turn. */
-  changed: boolean;
-  /** Where the next automatically placed part goes. */
-  cursor: { x0: number; x: number; y: number; rowH: number } | null;
-}
-
-export function newToolContext(): ToolContext {
-  return { sheetId: ui.get().sheetId, changed: false, cursor: null };
-}
-
-class ToolError extends Error {}
-
-function edit(ctx: ToolContext, fn: (d: Project) => void): void {
-  doc.update(fn, { transient: true });
-  ctx.changed = true;
-}
+// --------------------------------------------------------- placing parts
 
 const ROW_WIDTH = 230;
 
@@ -288,8 +260,6 @@ function partInfoFrom(r: Awaited<ReturnType<typeof jlcProvider.search>>[number])
 
 // ----------------------------------------------------------------- tools
 
-type Handler = (input: Input, ctx: ToolContext) => unknown | Promise<unknown>;
-
 const handlers: Record<string, Handler> = {
   get_design() {
     const p = doc.get();
@@ -300,6 +270,7 @@ const handlers: Record<string, Handler> = {
     const erc = runErc(p);
     return {
       project: p.name,
+      ...(p.sheets.length > 1 ? { sheets: p.sheets.map((s) => s.name), current_sheet: getSheet(p, ui.get().sheetId).name } : {}),
       components: comps.map((c) => ({
         ref: c.ref, value: c.value, symbol: c.symbolId, footprint: c.footprintId ?? null,
         ...(c.part?.sku ? { part: `${c.part.supplier ?? ''} ${c.part.sku} ${c.part.mpn ?? ''}`.trim() } : {}),
@@ -310,7 +281,8 @@ const handlers: Record<string, Handler> = {
       board: {
         size_mm: [Math.round((bb.x2 - bb.x1) * 100) / 100, Math.round((bb.y2 - bb.y1) * 100) / 100],
         copper_layers: p.board.copperLayers,
-        components_on_board: p.board.components.length,
+        components_placed: p.board.components.filter((c) => isOnBoard(p, c)).length,
+        components_parked_off_board: p.board.components.filter((c) => !isOnBoard(p, c)).length,
         tracks: p.board.tracks.length,
         unrouted_connections: conn.ratsnest.length,
       },
@@ -466,6 +438,26 @@ const handlers: Record<string, Handler> = {
     return { marked: out };
   },
 
+  use_sheet(input, ctx) {
+    const name = String(input.name).trim();
+    if (!name) throw new ToolError('The sheet name is empty.');
+    const p = doc.get();
+    const same = p.sheets.find((s) => s.name.toLowerCase() === name.toLowerCase());
+    let id = same?.id ?? '';
+    const blank = p.sheets.length === 1 && sheetIsEmpty(p.sheets[0]);
+    if (!same) {
+      edit(ctx, (d) => {
+        // The empty sheet a new project starts with is simply given the name.
+        if (blank) d.sheets[0].name = name;
+        id = blank ? d.sheets[0].id : addSheet(d, name).id;
+      });
+    }
+    ctx.sheetId = id;
+    ctx.cursor = null;
+    ui.patch({ sheetId: id, selection: [] });
+    return { sheet: name, created: !same, sheets: doc.get().sheets.map((s) => ({ name: s.name, parts: s.components.filter((c) => !findSymbol(doc.get(), c.symbolId)?.power).length })) };
+  },
+
   edit_component(input, ctx) {
     const hit = findByRef(doc.get(), String(input.ref));
     if (!hit) throw new ToolError(`There is no component ${input.ref}.`);
@@ -546,7 +538,14 @@ const handlers: Record<string, Handler> = {
     const r = result as unknown as ReturnType<typeof block.build>;
     if (ctx.cursor) ctx.cursor.y += snap(r.height + 16, 2.54);
     const warnings = Object.values(parts).flatMap((p) => p.warnings ?? []);
-    return { block: block.id, components: r.refs, nets: r.nets, tell_the_user: r.notes, ...(warnings.length ? { import_warnings: warnings } : {}) };
+    const now = doc.get();
+    const hungry = unsuppliedNets(now).filter((e) => e.loads.some((q) => r.refs.includes(q.ref))).map((e) => e.net.name);
+    const rails = buildNetlist(now).netlist.nets.filter((n) => isPowerNetName(n.name) && !isGroundNetName(n.name) && !hungry.includes(n.name)).map((n) => n.name);
+    return {
+      block: block.id, components: r.refs, nets: r.nets, tell_the_user: r.notes,
+      ...(hungry.length ? { nothing_supplies_yet: hungry, supply_hint: `Nets are joined only by having the same name.${rails.length ? ` Supplies in the design so far: ${rails.join(', ')}.` : ''} Place the block that makes this supply, or use matching net names.` } : {}),
+      ...(warnings.length ? { import_warnings: warnings } : {}),
+    };
   },
 
   async search_parts(input) {
@@ -572,6 +571,17 @@ const handlers: Record<string, Handler> = {
       c.part = part;
     });
     return { ref: hit.comp.ref, part: `${part.sku} ${part.mpn ?? ''}`.trim(), package: part.package, footprint_on_schematic: hit.comp.footprintId ?? null, check: 'Confirm the package matches the footprint.' };
+  },
+
+  async choose_parts(input, ctx) {
+    const refs = Array.isArray(input.refs) && input.refs.length ? (input.refs as string[]) : undefined;
+    for (const r of refs ?? []) if (!findByRef(doc.get(), r)) throw new ToolError(`There is no component ${r}.`);
+    const r = await pickParts(doc.get(), jlcProvider.search, refs);
+    if (r.picked.length) edit(ctx, (d) => void applyPicks(d, r.picked));
+    return {
+      chosen: r.picked.map((x) => ({ refs: x.wish.refs, value: x.wish.value, part: `${x.part.sku} ${x.part.mpn ?? ''}`.trim(), description: x.part.description, basic: !!x.part.basic, price_usd: x.part.price, ...(x.note ? { check: x.note } : {}) })),
+      ...(r.skipped.length ? { left_for_you: r.skipped } : {}),
+    };
   },
 
   calculate(input) {
@@ -612,6 +622,13 @@ const handlers: Record<string, Handler> = {
       const r = need('r'), c = need('c');
       return { time_constant_s: r * c, cutoff_hz: 1 / (2 * Math.PI * r * c) };
     }
+    if (kind === 'track_width') {
+      // IPC-2221 for outer layers: I = 0.048 x dT^0.44 x A^0.725, A in square mils; 1 oz copper is 1.378 mil thick.
+      const amps = need('current_a');
+      const rise = input.temp_rise_c === undefined ? 10 : need('temp_rise_c'), oz = input.copper_oz === undefined ? 1 : need('copper_oz');
+      const area = (amps / (0.048 * rise ** 0.44)) ** (1 / 0.725);
+      return { width_mm: Number(((area / (oz * 1.378)) * 0.0254).toFixed(3)), for: `${amps} A, ${rise} C rise, ${oz} oz copper, outer layer (IPC-2221)`, note: 'Inner layers need roughly 2.6 times this width. A copper pour carries far more than a track.' };
+    }
     throw new ToolError(`Unknown calculation "${kind}".`);
   },
 
@@ -623,57 +640,10 @@ const handlers: Record<string, Handler> = {
     };
   },
 
-  update_board(input, ctx) {
-    let report = { added: [] as string[], updated: [] as string[], removed: [] as string[], warnings: [] as string[] };
-    const w = Number(input.width), h = Number(input.height);
-    edit(ctx, (d) => {
-      if (w > 0 && h > 0) d.board.outline = rectOutline(0, 0, w, h, Math.max(0, Number(input.corner_radius) || 0));
-      report = syncBoard(d);
-    });
-    const conn = analyzeConnectivity(doc.get());
-    return { ...report, unrouted_connections: conn.ratsnest.length, note: 'New footprints are parked to the right of the board outline. The user places and routes them in the PCB tab.' };
-  },
-
-  add_copper_pour(input, ctx) {
-    const p = doc.get();
-    const net = String(input.net).trim();
-    const layer = (typeof input.layer === 'string' ? input.layer : 'B.Cu') as CopperLayer;
-    if (!copperLayers(p.board.copperLayers).includes(layer)) throw new ToolError(`The board has ${p.board.copperLayers} copper layers, so there is no ${layer}.`);
-    const nets = new Set(p.board.components.flatMap((c) => Object.values(c.padNets)));
-    if (!nets.has(net)) throw new ToolError(`No pad on the board is on net "${net}". Run update_board first, or check the net name with get_design.`);
-    if (p.board.zones.some((z) => z.net === net && z.layer === layer)) throw new ToolError(`There is already a ${net} pour on ${layer}.`);
-    const b = outlineBBox(p.board.outline);
-    const id = uid('z');
-    edit(ctx, (d) => {
-      d.board.zones.push({ id, net, layer, pts: [b.x1 - 1, b.y1 - 1, b.x2 + 1, b.y1 - 1, b.x2 + 1, b.y2 + 1, b.x1 - 1, b.y2 + 1] });
-    });
-    const now = doc.get();
-    const islands = (zoneFills(now).get(id) ?? []).length;
-    return {
-      net, layer, copper_areas: islands, unrouted_connections: analyzeConnectivity(now).ratsnest.length,
-      note: islands ? 'Surface-mount pads on the other side still need a via down to the pour.' : 'The pour has no copper yet: no pad of this net is on this layer inside the board outline. Place the parts on the board first.',
-    };
-  },
-
-  autoroute(input, ctx) {
-    const p = doc.get();
-    if (!p.board.components.length) throw new ToolError('The board has no parts yet. Run update_board first.');
-    const nets = Array.isArray(input.nets) && input.nets.length ? (input.nets as string[]) : undefined;
-    const r = autoroute(p, { nets, timeBudgetMs: 8000 });
-    if (r.tracks.length || r.vias.length) {
-      edit(ctx, (d) => {
-        d.board.tracks.push(...r.tracks);
-        d.board.vias.push(...r.vias);
-      });
-    }
-    return {
-      routed_connections: r.routed, vias_added: r.vias.length,
-      still_unrouted: r.failed.slice(0, 40).map((f) => `${f.net}: ${f.from} to ${f.to}`),
-      ...(r.timedOut ? { note: 'Stopped at the time limit; run it again to continue.' } : {}),
-      ...(r.failed.length ? { hint: 'Unrouted connections usually mean the parts are too close together or still outside the board outline. The person can move parts apart and run it again, or route those by hand.' } : {}),
-    };
-  },
+  ...boardHandlers,
 };
+
+export { newToolContext, type ToolContext } from './toolkit';
 
 export interface ToolOutcome {
   content: string;
@@ -707,17 +677,31 @@ export function describeCall(name: string, input: unknown): string {
     case 'connect': return `Connecting ${Array.isArray(i.pins) ? i.pins.join(', ') : ''} to ${i.net ?? ''}`;
     case 'disconnect': return `Disconnecting ${Array.isArray(i.pins) ? i.pins.join(', ') : ''}`;
     case 'mark_no_connect': return `Marking ${Array.isArray(i.pins) ? i.pins.join(', ') : ''} as unused`;
+    case 'use_sheet': return `Going to the sheet "${i.name ?? ''}"`;
     case 'edit_component': return `Editing ${i.ref ?? ''}`;
     case 'remove_component': return `Removing ${i.ref ?? ''}`;
     case 'list_blocks': return 'Looking at the ready-made circuit blocks';
     case 'place_block': return `Placing the ${i.block ?? ''} block`;
     case 'search_parts': return `Searching supplier parts for "${i.query ?? ''}"`;
     case 'assign_part': return `Assigning ${i.lcsc ?? ''} to ${i.ref ?? ''}`;
+    case 'choose_parts': return 'Choosing real parts for the generic values';
     case 'calculate': return `Calculating (${i.kind ?? ''})`;
     case 'run_checks': return 'Running the electrical rule check';
     case 'update_board': return 'Updating the board from the schematic';
+    case 'get_board': return 'Reading the board';
+    case 'set_board_outline': return `Setting the board outline (${i.shape ?? ''})`;
+    case 'place_part': return `Placing ${i.ref ?? 'a part'}${i.edge ? ` on the ${i.edge} edge` : ''}`;
+    case 'auto_place': return 'Placing the parts on the board';
+    case 'auto_layout': return 'Laying out the board (this can take a minute or two)';
+    case 'tidy_labels': return 'Tidying the part labels';
+    case 'set_design_rules': return 'Setting the design rules';
+    case 'set_net_width': return `Setting the track width of ${Array.isArray(i.nets) ? i.nets.join(', ') : ''}`;
     case 'autoroute': return 'Autorouting the board';
+    case 'clear_routing': return Array.isArray(i.nets) && i.nets.length ? `Clearing the tracks of ${i.nets.join(', ')}` : 'Clearing all tracks';
     case 'add_copper_pour': return `Adding a ${i.net ?? ''} copper pour on ${i.layer ?? 'B.Cu'}`;
+    case 'remove_copper_pour': return `Removing the ${i.net ?? ''} copper pour`;
+    case 'add_board_text': return `${i.remove ? 'Removing' : 'Printing'} "${i.text ?? ''}" on the board`;
+    case 'check_board': return 'Checking the board';
     default: return name;
   }
 }

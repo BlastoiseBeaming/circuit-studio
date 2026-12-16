@@ -4,6 +4,7 @@
 import type { BoardComponent, BoardGraphic, BoardLayer, CopperLayer, FootprintDef, FpGraphic, OutlinePath, Pad, Project, Side } from '../core/types';
 import { arcFromBulge, fpRot, fpToWorld, polyArea, rotatePt } from '../core/geom';
 import { type Prim, copperLayers, padHole, padLayers, padPrim, primOutline } from '../core/shapes';
+import { placedGraphics } from '../core/labels';
 import { strokeWidth, textStrokes } from '../core/strokeFont';
 import { type FabFrame, outlineUsable } from './coords';
 import { GerberWriter } from './gerberWriter';
@@ -301,7 +302,7 @@ function plotSilk(ctx: FabContext, side: Side): GerberWriter {
   for (const { comp, fp } of ctx.placed) {
     if (comp.side !== side) continue;
     // Only the silk layer is printed; fab and courtyard graphics are documentation.
-    for (const g of fp.graphics) if (g.layer === 'silk') plotFootprintSilk(w, f, comp, g);
+    for (const g of placedGraphics(comp, fp)) if (g.layer === 'silk') plotFootprintSilk(w, f, comp, g);
   }
   const layer = side === 'top' ? 'F.SilkS' : 'B.SilkS';
   for (const g of ctx.project.board.graphics) {

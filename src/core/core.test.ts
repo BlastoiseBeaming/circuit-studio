@@ -3,8 +3,9 @@ import { produce } from 'immer';
 import { sampleProject } from './sample';
 import { buildNetlist, runErc, junctionDots } from './netlist';
 import { analyzeConnectivity, runDrc, syncBoard } from './board';
-import { newProject } from './project';
-import { addComponent, addWire } from './build';
+import { addSheet, newProject, removeSheet, sheetIsEmpty } from './project';
+import { addComponent, addWire, connectPinToNet } from './build';
+import type { Project } from './types';
 import { arcFromBulge, circleOutline, outlineToPoly, polyArea, rectOutline, rotatePt } from './geom';
 import { padPrim, primGap, primOutline, trackPrim } from './shapes';
 import { builtinFootprints, builtinSymbols, libraryDevices, findFootprint, findSymbol } from '../library';
@@ -103,6 +104,36 @@ describe('netlist', () => {
     const errors = runErc(p).filter((v) => v.severity === 'error');
     expect(errors).toEqual([]);
   });
+  it('notices a supply that nothing feeds, and follows power through series parts', () => {
+    const net = (d: Project, c: { id: string }, pin: string, name: string) => connectPinToNet(d, undefined, c.id, pin, name);
+    const warnings = (build: (d: Project) => void): string[] => runErc(produce(newProject(), build)).filter((v) => v.code === 'no-supply').map((v) => v.message);
+    const regulator = (d: Project, vin: string) => {
+      const u = addComponent(d, undefined, { symbolId: 'Regulator_SOT223', x: 100, y: 0 });
+      net(d, u, '3', vin);
+      net(d, u, '2', '+3V3');
+      net(d, u, '1', 'GND');
+    };
+    const two = (d: Project, symbolId: string, x: number, a: string, b: string) => {
+      const c = addComponent(d, undefined, { symbolId, x, y: 60 });
+      net(d, c, '1', a);
+      net(d, c, '2', b);
+    };
+    // A capacitor, and an LED with its resistor, hang on the rail but do not feed it.
+    const hungry = (d: Project) => {
+      regulator(d, '+5V');
+      two(d, 'C', 0, '+5V', 'GND');
+      two(d, 'R', 20, '+5V', 'LED');
+      two(d, 'LED', 40, 'GND', 'LED');
+    };
+    expect(warnings(hungry)).toEqual([expect.stringMatching(/^Net \+5V powers U1\.3 but nothing supplies it/)]);
+    // A connector on the rail does feed it...
+    expect(warnings((d) => { hungry(d); two(d, 'Conn_01x02', 150, '+5V', 'GND'); })).toEqual([]);
+    // ...also through a fuse and a diode, but not through a capacitor.
+    expect(warnings((d) => { hungry(d); two(d, 'Conn_01x02', 150, 'JACK', 'GND'); two(d, 'F', 60, 'JACK', 'FUSED'); two(d, 'D', 80, '+5V', 'FUSED'); })).toEqual([]);
+    expect(warnings((d) => { hungry(d); two(d, 'Conn_01x02', 150, 'JACK', 'GND'); two(d, 'C', 60, 'JACK', '+5V'); })).toHaveLength(1);
+    // The regulator's own output is a source for what hangs on it.
+    expect(warnings((d) => { hungry(d); two(d, 'Conn_01x02', 150, '+5V', 'GND'); const u = addComponent(d, undefined, { symbolId: 'Regulator_SOT223', x: 200, y: 0 }); net(d, u, '3', '+3V3'); net(d, u, '1', 'GND'); net(d, u, '2', '+1V8'); })).toEqual([]);
+  });
   it('connects T joints but not plain crossings', () => {
     const q = produce(newProject(), (d) => {
       const a = addComponent(d, undefined, { symbolId: 'R', x: 0, y: 0 });
@@ -121,6 +152,27 @@ describe('netlist', () => {
     expect(joined.pins.map((x) => `${x.ref}.${x.pin}`).sort()).toEqual(['R1.1', 'R2.1', 'R3.1']);
     expect(junctionDots(q, q.sheets[0]).length).toBe(1);
     expect(new Set(Object.values(r.wireNet)).size).toBe(1);
+  });
+});
+
+describe('sheets', () => {
+  it('are added with a name of their own, joined by net name, and removed except the last', () => {
+    const p = produce(newProject(), (d) => {
+      d.sheets[0].name = 'Power';
+      expect(addSheet(d, 'Power').name).toBe('Power (2)');
+      expect(addSheet(d, 'Power').name).toBe('Power (3)');
+      const a = addComponent(d, d.sheets[0].id, { symbolId: 'R', x: 0, y: 0 });
+      const b = addComponent(d, d.sheets[1].id, { symbolId: 'R', x: 0, y: 0 });
+      connectPinToNet(d, d.sheets[0].id, a.id, '1', 'LINK');
+      connectPinToNet(d, d.sheets[1].id, b.id, '1', 'LINK');
+    });
+    expect(p.sheets.map(sheetIsEmpty)).toEqual([false, false, true]);
+    expect(p.sheets[1].components[0].ref).toBe('R2');
+    expect(buildNetlist(p).netlist.nets.find((n) => n.name === 'LINK')!.pins.map((q) => q.ref)).toEqual(['R1', 'R2']);
+    const one = produce(p, (d) => {
+      for (const s of [...d.sheets]) removeSheet(d, s.id);
+    });
+    expect(one.sheets.map((s) => s.name)).toEqual(['Power (3)']);
   });
 });
 

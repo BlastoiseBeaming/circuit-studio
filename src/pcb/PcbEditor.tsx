@@ -9,15 +9,19 @@ import {
 import { analyzeConnectivity, courtyardBBox, syncBoard, type CopperItem } from '../core/board';
 import { copperLayers, footprintBBox, primContains, primGap, trackPrim, viaPrim } from '../core/shapes';
 import { uid } from '../core/ids';
+import { applyLabels, labelAt, placedLabel, tidyLabels } from '../core/labels';
 import { fillSvgPath, zoneFills } from '../core/zones';
 import { findFootprint } from '../library';
 import { clickCount, useViewport } from '../ui/viewport';
-import { askText, isTyping, toast } from '../ui/dialogs';
+import { askConfirm, askText, isTyping, toast } from '../ui/dialogs';
 import { Icon } from '../ui/icons';
 import { FootprintView } from './render';
 import { copperDrawOrder, LAYER_COLORS } from './layers';
 import { importDxfOutline } from './importOutline';
-import { autoroute } from './autoroute';
+import { applyPlacement, isOnBoard, opensOntoBoard, suggestBoardSize } from './autoplace';
+import { FINE_PITCH_RULES, tooFineForRules } from './autoroute';
+import { applyLayout } from './autolayout';
+import { layoutInBackground, placeInBackground, routeInBackground } from './background';
 
 interface RouteState {
   net: string;
@@ -48,6 +52,15 @@ interface HandleDrag {
   path: number;
   vertex: number;
   mid: boolean;
+}
+
+/** A part's label being dragged: where on it the pointer took hold. */
+interface LabelDrag {
+  id: string;
+  dx: number;
+  dy: number;
+  rot: number;
+  moved: boolean;
 }
 
 const TOOLS: { id: PcbTool; icon: string; label: string; key: string }[] = [
@@ -101,6 +114,10 @@ export function PcbEditor() {
   const [zoneDraft, setZoneDraft] = useState<number[] | null>(null);
   const drag = useRef<DragState | null>(null);
   const handle = useRef<HandleDrag | null>(null);
+  const labelDrag = useRef<LabelDrag | null>(null);
+  /** Corner of the selected pour being dragged, and the one Del would remove. */
+  const zoneHandle = useRef<{ id: string; vertex: number } | null>(null);
+  const [selCorner, setSelCorner] = useState<{ id: string; vertex: number } | null>(null);
   const spaceDown = useRef(false);
 
   const hidden = useMemo(() => new Set<BoardLayer>(hiddenLayers), [hiddenLayers]);
@@ -240,34 +257,121 @@ export function PcbEditor() {
     if (report.added.length) setTimeout(fitAll, 50);
   };
 
-  const [routing, setRouting] = useState(false);
-  /** Let the autorouter finish the missing connections. One undo step. */
-  const runAutoroute = () => {
+  const [routing, setRouting] = useState<AbortController | null>(null);
+  /** Let the autorouter finish the missing connections, in the background. One undo step. */
+  const runAutoroute = async () => {
     if (routing) return;
-    setRouting(true);
-    setStatus('Autorouting…');
-    // Give the button a moment to show it is busy before the router takes the thread.
-    setTimeout(() => {
-      try {
-        const only = highlightNet && conn.ratsnest.some((r) => r.net === highlightNet) && selection.length > 0 ? [highlightNet] : undefined;
-        const r = autoroute(doc.get(), { nets: only });
-        if (r.tracks.length || r.vias.length) {
-          doc.update((d) => {
-            d.board.tracks.push(...r.tracks);
-            d.board.vias.push(...r.vias);
-          });
-        }
-        const left = r.failed.length;
-        if (!r.routed && !left) toast('Nothing to route: every connection is already made.', 'ok');
-        else if (!left) toast(`Autorouted ${r.routed} connection${r.routed === 1 ? '' : 's'}. Check the result, then Ctrl+Z undoes it in one step.`, 'ok');
-        else toast(`Autorouted ${r.routed} connection${r.routed === 1 ? '' : 's'}; ${left} could not be routed cleanly and ${left === 1 ? 'is' : 'are'} left for you${r.timedOut ? ' (time limit reached)' : ''}.`, 'info');
-      } catch (err) {
-        toast(`Autorouter failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
-      } finally {
-        setRouting(false);
-        setStatus('');
+    const stop = new AbortController();
+    setRouting(stop);
+    setStatus('Autorouting… You can stop it and keep what it has so far.');
+    try {
+      const before = doc.get().board;
+      const only = highlightNet && conn.ratsnest.some((r) => r.net === highlightNet) && selection.length > 0 ? [highlightNet] : undefined;
+      const r = await routeInBackground(doc.get(), { nets: only, timeBudgetMs: 45_000 }, stop.signal);
+      if (doc.get().board !== before) {
+        toast('The board was changed while the autorouter was working, so its result no longer fits. Run it again.', 'info');
+        return;
       }
-    }, 30);
+      if (r.tracks.length || r.vias.length) {
+        doc.update((d) => {
+          d.board.tracks.push(...r.tracks);
+          d.board.vias.push(...r.vias);
+        });
+      }
+      const left = r.failed.length;
+      const done = `Autorouted ${r.routed} connection${r.routed === 1 ? '' : 's'}`;
+      if (!r.routed && !left) toast(stop.signal.aborted ? 'Stopped before anything was routed.' : 'Nothing to route: every connection is already made.', 'info');
+      else if (!left) toast(`${done}. Check the result, then Ctrl+Z undoes it in one step.`, 'ok');
+      else {
+        toast(`${done}; ${left} could not be routed cleanly and ${left === 1 ? 'is' : 'are'} left for you.`, 'info');
+        const fine = tooFineForRules(doc.get());
+        if (fine.length) toast(`${fine.slice(0, 4).join(', ')} has pads only 0.4 mm apart. In the board properties set Clearance to ${FINE_PITCH_RULES.clearance} and Track width to ${FINE_PITCH_RULES.trackWidth}, undo this and route again: that leaves more room between them.`, 'info');
+      }
+    } catch (err) {
+      toast(`Autorouter failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setRouting(null);
+      setStatus('');
+    }
+  };
+
+  const selectedParts = board.components.filter((c) => selection.includes(c.id)).map((c) => c.ref);
+  const parkedParts = useMemo(() => board.components.filter((c) => !isOnBoard(doc.get(), c)).length, [board.components, board.outline]);
+  const [placing, setPlacing] = useState(false);
+  /** Place the selected parts, or else every part still parked beside the board. One undo step. */
+  const runAutoplace = async () => {
+    if (placing) return;
+    setPlacing(true);
+    setStatus('Placing parts…');
+    try {
+      const p = doc.get();
+      const r = await placeInBackground(p, { refs: selectedParts.length ? selectedParts : undefined });
+      if (doc.get().board !== p.board) {
+        toast('The board was changed while parts were being placed, so the result no longer fits. Run it again.', 'info');
+        return;
+      }
+      if (r.placed.length) {
+        const moved = new Set(r.placed.map((m) => m.ref));
+        const nets = new Set(p.board.components.filter((c) => moved.has(c.ref)).flatMap((c) => Object.values(c.padNets)));
+        const stale = p.board.tracks.some((t) => nets.has(t.net));
+        doc.update((d) => {
+          applyPlacement(d, r.placed);
+          applyLabels(d, tidyLabels(d, r.placed.map((m) => m.ref)));
+        });
+        const now = doc.get();
+        const facing = now.board.components.filter((c) => moved.has(c.ref) && opensOntoBoard(now, c)).map((c) => c.ref);
+        if (facing.length) toast(`No free board edge for ${facing.join(', ')}: move ${facing.length === 1 ? 'it' : 'them'} so a plug can reach.`, 'error');
+        if (stale) toast('Some moved parts already had tracks. Delete those tracks and route them again.', 'info');
+      }
+      if (r.unplaced.length) {
+        const s = suggestBoardSize(p);
+        toast(`No room for ${r.unplaced.slice(0, 6).join(', ')}${r.unplaced.length > 6 ? ` and ${r.unplaced.length - 6} more` : ''}. A board of about ${s.width} × ${s.height} mm would hold everything.`, 'error');
+      } else {
+        toast(`Placed ${r.placed.length} part${r.placed.length === 1 ? '' : 's'}. Move anything that should sit elsewhere, or undo with Ctrl+Z.`, 'ok');
+      }
+    } catch (err) {
+      toast(`Auto-place failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setPlacing(false);
+      setStatus('');
+    }
+  };
+
+  const [laying, setLaying] = useState<AbortController | null>(null);
+  /** Place and route together: several arrangements, the best one kept. One undo step. */
+  const runAutolayout = async () => {
+    if (laying) return;
+    const p = doc.get();
+    if (p.board.tracks.length && !(await askConfirm({ title: 'Lay out the board again?', message: 'This deletes every track and via on the board, places the parts and routes everything from scratch. You can undo it with Ctrl+Z.', okLabel: 'Lay out' }))) return;
+    const stop = new AbortController();
+    setLaying(stop);
+    setStatus('Trying arrangements… This can take up to two minutes. You can stop it and keep the best so far.');
+    try {
+      const r = await layoutInBackground(p, { refs: selectedParts.length ? selectedParts : undefined }, stop.signal, (tried, best) => {
+        const open = best.route.failed.length;
+        setStatus(`Tried ${tried} arrangement${tried === 1 ? '' : 's'}. Best so far leaves ${open} connection${open === 1 ? '' : 's'} open.`);
+      });
+      if (!r) return toast('Stopped before the first arrangement was finished. Nothing was changed.', 'info');
+      if (doc.get().board !== p.board) return toast('The board was changed while the layout was being worked out, so the result no longer fits. Run it again.', 'info');
+      doc.update((d) => {
+        applyLayout(d, r);
+        applyLabels(d, tidyLabels(d));
+      });
+      const now = doc.get();
+      const open = r.route.failed.length;
+      const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => c.ref);
+      if (facing.length) toast(`No free board edge for ${facing.join(', ')}: move ${facing.length === 1 ? 'it' : 'them'} so a plug can reach.`, 'error');
+      if (r.place.unplaced.length) toast(`No room for ${r.place.unplaced.slice(0, 6).join(', ')}. Make the board larger and try again.`, 'error');
+      if (open) {
+        const fine = tooFineForRules(now);
+        toast(`Laid out with ${open} connection${open === 1 ? '' : 's'} left open. ${fine.length ? `${fine.slice(0, 3).join(', ')} has pads only 0.4 mm apart: set Clearance to ${FINE_PITCH_RULES.clearance} and Track width to ${FINE_PITCH_RULES.trackWidth} in the board properties and try again.` : 'Route what is left by hand, or try again on a slightly larger board.'}`, 'info');
+      } else toast('Placed and routed everything. Look it over: it knows nothing about heat or noise.', 'ok');
+    } catch (err) {
+      toast(`Auto-layout failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setLaying(null);
+      setStatus('');
+    }
   };
 
   const trackWidthFor = (net: string): number => board.rules.netWidths?.[net] ?? board.rules.trackWidth;
@@ -354,6 +458,16 @@ export function PcbEditor() {
       return;
     }
     if (!ids.size) return;
+    if (selCorner && ids.size === 1 && ids.has(selCorner.id)) {
+      const z = board.zones.find((k) => k.id === selCorner.id);
+      if (z && z.pts.length > 6) {
+        doc.update((d) => {
+          d.board.zones.find((k) => k.id === selCorner.id)!.pts.splice(selCorner.vertex * 2, 2);
+        });
+        setSelCorner(null);
+        return;
+      }
+    }
     const compCount = board.components.filter((c) => ids.has(c.id)).length;
     doc.update((d) => {
       d.board.tracks = d.board.tracks.filter((t) => !ids.has(t.id));
@@ -407,6 +521,36 @@ export function PcbEditor() {
       for (const v of vias) Object.assign(v, map(v.x, v.y));
     });
   };
+
+  // ------------------------------------------------- labels and pour corners
+  const labelHit = (x: number, y: number): { id: string; x: number; y: number; rot: number } | null => {
+    for (const c of board.components) {
+      if (hidden.has(c.side === 'bottom' ? 'B.SilkS' : 'F.SilkS')) continue;
+      const fp = findFootprint(project, c.footprintId);
+      const l = placedLabel(c, fp);
+      if (!l || x < l.bbox.x1 || x > l.bbox.x2 || y < l.bbox.y1 || y > l.bbox.y2 || !primContains(l.prim, x, y, 0)) continue;
+      // A label printed on its own part must not get in the way of picking the part up.
+      const b = courtyardBBox(c, fp);
+      if (!selSet.has(c.id) && x > b.x1 && x < b.x2 && y > b.y1 && y < b.y2) continue;
+      return { id: c.id, x: l.x, y: l.y, rot: l.rot };
+    }
+    return null;
+  };
+  const moveLabel = (g: LabelDrag, x: number, y: number) => {
+    doc.update((d) => {
+      const c = d.board.components.find((k) => k.id === g.id);
+      if (c) c.label = { ...labelAt(c, snap(x - g.dx, 0.05), snap(y - g.dy, 0.05), g.rot, c.label?.size), fixed: true };
+    }, { transient: true });
+  };
+  const runTidyLabels = () => {
+    const only = board.components.filter((c) => selSet.has(c.id)).map((c) => c.ref);
+    const r = tidyLabels(doc.get(), only.length ? only : undefined);
+    if (!r.labels.size) return toast('No labels to tidy: the others were placed by hand.', 'info');
+    doc.update((d) => applyLabels(d, r));
+    if (r.hidden.length) toast(`Tidied ${r.labels.size - r.hidden.length} labels. No room for ${r.hidden.slice(0, 8).join(', ')}${r.hidden.length > 8 ? ` and ${r.hidden.length - 8} more` : ''}, so ${r.hidden.length === 1 ? 'it is' : 'they are'} hidden; the part's properties show it again.`, 'info');
+    else toast(`Tidied ${r.labels.size} label${r.labels.size === 1 ? '' : 's'}. Labels you placed by hand stay where they are.`, 'ok');
+  };
+  const pickedZone = tool === 'select' && selection.length === 1 ? board.zones.find((z) => z.id === selection[0]) : undefined;
 
   const flipSelection = () => {
     const ids = new Set(ui.get().selection);
@@ -525,8 +669,42 @@ export function PcbEditor() {
       } else setSelVertex(null);
       return;
     }
-    // Select tool.
-    const hit = hitBoard(w.x, w.y, tol);
+    // Select tool. The corners of a selected pour come first, then labels, then everything else.
+    // The edge of a selected pour also wins over the parts lying on it, so that it can be double-clicked.
+    let onPickedEdge = false;
+    if (pickedZone) {
+      const r = 8 / view.k;
+      const n = pickedZone.pts.length / 2;
+      for (let i = 0; i < n; i++) {
+        if (Math.hypot(pickedZone.pts[i * 2] - w.x, pickedZone.pts[i * 2 + 1] - w.y) > r) continue;
+        zoneHandle.current = { id: pickedZone.id, vertex: i };
+        setSelCorner({ id: pickedZone.id, vertex: i });
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        const [ax, ay, bx, by] = [pickedZone.pts[i * 2], pickedZone.pts[i * 2 + 1], pickedZone.pts[j * 2], pickedZone.pts[j * 2 + 1]];
+        if (pointSegDist(w.x, w.y, ax, ay, bx, by) > 6 / view.k) continue;
+        onPickedEdge = true;
+        if (clicks < 2) break;
+        const c = closestOnSeg(w.x, w.y, ax, ay, bx, by);
+        doc.update((d) => {
+          d.board.zones.find((z) => z.id === pickedZone.id)!.pts.splice((i + 1) * 2, 0, snap(c.x, grid), snap(c.y, grid));
+        });
+        setSelCorner({ id: pickedZone.id, vertex: i + 1 });
+        return;
+      }
+    }
+    setSelCorner(null);
+    const label = onPickedEdge || e.shiftKey || e.ctrlKey || e.metaKey ? null : labelHit(w.x, w.y);
+    if (label) {
+      labelDrag.current = { id: label.id, dx: w.x - label.x, dy: w.y - label.y, rot: label.rot, moved: false };
+      ui.patch({ selection: [label.id] });
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+    const hit = onPickedEdge ? { kind: 'zone' as const, id: pickedZone!.id } : hitBoard(w.x, w.y, tol);
     const additive = e.shiftKey || e.ctrlKey || e.metaKey;
     e.currentTarget.setPointerCapture(e.pointerId);
     if (hit) {
@@ -550,6 +728,21 @@ export function PcbEditor() {
     const p = route ? snapCopper(w.x, w.y, route.net, route.layer) : { x: snap(w.x, grid), y: snap(w.y, grid) };
     if (p.x !== cursor.x || p.y !== cursor.y) setCursor({ x: p.x, y: p.y });
     if (tool === 'measure' && measure && !measure.done) setMeasure({ ...measure, x2: p.x, y2: p.y });
+
+    const l = labelDrag.current;
+    if (l) {
+      l.moved = true;
+      moveLabel(l, w.x, w.y);
+      return;
+    }
+    const zh = zoneHandle.current;
+    if (zh) {
+      doc.update((d) => {
+        const z = d.board.zones.find((k) => k.id === zh.id);
+        if (z) z.pts.splice(zh.vertex * 2, 2, snap(w.x, grid), snap(w.y, grid));
+      }, { transient: true });
+      return;
+    }
 
     const h = handle.current;
     if (h) {
@@ -633,8 +826,10 @@ export function PcbEditor() {
       }
       return;
     }
-    if (handle.current) {
+    if (handle.current || labelDrag.current || zoneHandle.current) {
       handle.current = null;
+      labelDrag.current = null;
+      zoneHandle.current = null;
       doc.commit();
       e.currentTarget.releasePointerCapture?.(e.pointerId);
       return;
@@ -693,7 +888,11 @@ export function PcbEditor() {
       else if (e.key === 'Enter' && zoneDraft) finishZone();
       else if (k === 'o') setTool('outline');
       else if (k === 'm') setTool('measure');
-      else if (k === 'r') rotateSelection(e.shiftKey ? -90 : 90);
+      else if (k === 'r' && labelDrag.current) {
+        const g = labelDrag.current;
+        g.rot = (g.rot + 90) % 360;
+        moveLabel(g, cursor.x, cursor.y);
+      } else if (k === 'r') rotateSelection(e.shiftKey ? -90 : 90);
       else if (k === 'f') flipSelection();
       else if (e.key === 'Home') fitAll();
       else if (k === '/' && route) setRoute({ ...route, diagFirst: !route.diagFirst });
@@ -746,7 +945,8 @@ export function PcbEditor() {
     : tool === 'zone' ? (zoneDraft ? 'Click to add corners; double-click, Enter or click the first corner to finish' : `Click the corners of the area to pour copper on ${activeLayer}, or use Cover whole board`)
     : tool === 'outline' ? 'Drag corners to reshape, drag the small diamonds to bend an edge into an arc, double-click an edge to add a corner, Del removes one'
     : tool === 'measure' ? 'Click two points to measure'
-    : 'Drag to move, R rotates, F flips to the other side, X routes';
+    : pickedZone ? 'Drag the corners to reshape the pour, double-click an edge to add a corner, Del removes the marked corner'
+    : 'Drag to move parts or their labels, R rotates, F flips to the other side, X routes';
 
   return (
     <div className="editor">
@@ -760,6 +960,7 @@ export function PcbEditor() {
         <button className="tool" title="Rotate (R)" onClick={() => rotateSelection(90)}><Icon name="rotate" /></button>
         <button className="tool" title="Flip to other side (F)" onClick={flipSelection}><Icon name="flip" /></button>
         <button className="tool" title="Delete (Del)" onClick={removeSelection}><Icon name="trash" /></button>
+        <button className="tool" title="Tidy the part labels: move them off pads, parts and each other" onClick={runTidyLabels}><Icon name="text" /></button>
         <div className="tool-sep" />
         <button className="tool" title="Fit to window (Home)" onClick={fitAll}><Icon name="fit" /></button>
       </div>
@@ -768,9 +969,19 @@ export function PcbEditor() {
           <button className="btn primary small" onClick={doSync} title="Bring parts and connections over from the schematic">
             <Icon name="sync" size={14} /> Update from schematic
           </button>
+          {(parkedParts > 0 || selectedParts.length > 1 || laying) && tool === 'select' && (
+            <button className="btn small" onClick={() => (laying ? laying.abort() : void runAutolayout())} disabled={placing || !!routing} title={laying ? 'Stop and keep the best arrangement so far' : `Place ${selectedParts.length ? 'the selected parts' : 'the parts beside the board'} and route everything: tries several arrangements and keeps the best`}>
+              <Icon name="sync" size={14} /> {laying ? 'Laying out… Stop' : 'Auto-layout'}
+            </button>
+          )}
+          {(parkedParts > 0 || selectedParts.length > 1) && tool === 'select' && (
+            <button className="btn small" onClick={() => void runAutoplace()} disabled={placing || !!routing || !!laying} title={selectedParts.length ? 'Find a good spot for the selected parts. The others stay where they are.' : 'Put the parts beside the board onto it: connected parts close together, connectors at the edges. Parts already on the board stay where they are.'}>
+              <Icon name="autoplace" size={14} /> {placing ? 'Placing…' : selectedParts.length ? `Auto-place ${selectedParts.length} selected` : 'Auto-place'}
+            </button>
+          )}
           {unrouted > 0 && tool === 'select' && (
-            <button className="btn small" onClick={runAutoroute} disabled={routing} title="Route the remaining connections automatically. It keeps the clearance rules and leaves what it cannot do cleanly.">
-              <Icon name="route" size={14} /> {routing ? 'Routing…' : 'Autoroute'}
+            <button className="btn small" onClick={() => (routing ? routing.abort() : void runAutoroute())} disabled={placing || !!laying} title={routing ? 'Stop and keep the best result so far' : 'Route the remaining connections automatically. It keeps the clearance rules and leaves what it cannot do cleanly.'}>
+              <Icon name="route" size={14} /> {routing ? 'Routing… Stop' : 'Autoroute'}
             </button>
           )}
           {tool === 'zone' && <button className="btn small" onClick={coverBoard}>Cover whole board</button>}
@@ -859,6 +1070,9 @@ export function PcbEditor() {
                 ? <rect key={i} className="handle mid" x={h.x - hs * 0.7} y={h.y - hs * 0.7} width={hs * 1.4} height={hs * 1.4} transform={`rotate(45 ${h.x} ${h.y})`} />
                 : <rect key={i} className={`handle${on ? ' on' : ''}`} x={h.x - hs} y={h.y - hs} width={hs * 2} height={hs * 2} />;
             })}
+            {pickedZone && Array.from({ length: pickedZone.pts.length / 2 }, (_, i) => (
+              <rect key={`z${i}`} className={`handle${selCorner?.id === pickedZone.id && selCorner.vertex === i ? ' on' : ''}`} x={pickedZone.pts[i * 2] - hs} y={pickedZone.pts[i * 2 + 1] - hs} width={hs * 2} height={hs * 2} />
+            ))}
             {measure && (
               <g className="pcb-measure">
                 <line x1={measure.x1} y1={measure.y1} x2={measure.x2} y2={measure.y2} />

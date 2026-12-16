@@ -60,7 +60,8 @@ export function isLcscSku(supplier: string, sku: string): boolean {
 export function generateBom(project: Project): BomRow[] {
   const groups = new Map<string, BomRow>();
   for (const c of project.board.components) {
-    if (c.dnp) continue;
+    // A bare hole in the board is nothing to buy.
+    if (c.dnp || /^MountingHole/.test(c.footprintId)) continue;
     const supplier = clean(c.part?.supplier);
     const sku = clean(c.part?.sku);
     const key = JSON.stringify([c.value, c.footprintId, supplier.toLowerCase(), sku]);

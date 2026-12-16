@@ -4,6 +4,7 @@
 import type { BoardComponent, FootprintDef, FpGraphic, Project, Side } from '../core/types';
 import { outlineBBox, rotatePt } from '../core/geom';
 import { padPrim, primOutline, trackPrim, viaPrim } from '../core/shapes';
+import { placedGraphics } from '../core/labels';
 import { strokeWidth, textStrokes } from '../core/strokeFont';
 import { findFootprint } from '../library';
 
@@ -170,7 +171,7 @@ export function paintBoardFace(project: Project, side: Side, style: MaskStyle, m
     ctx.translate(c.x, c.y);
     ctx.rotate((-c.rot * Math.PI) / 180);
     if (c.side === 'bottom') ctx.scale(-1, 1);
-    for (const g of fp.graphics) if (g.layer === 'silk') drawGraphic(ctx, g, c);
+    for (const g of placedGraphics(c, fp)) if (g.layer === 'silk') drawGraphic(ctx, g, c);
     ctx.restore();
   }
   const silkLayer = side === 'top' ? 'F.SilkS' : 'B.SilkS';

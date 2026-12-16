@@ -1,7 +1,8 @@
 // Copper pours. A zone is an outline the user draws on one copper layer for
 // one net; the fill is what is left of it after keeping clear of the board
 // edge, of every pad, track, via and hole that is not on that net, and of
-// smaller pours on other nets that overlap it on the same layer.
+// smaller pours on other nets that overlap it on the same layer. Pads on its
+// own net are joined solidly or by thermal relief spokes (Zone.relief).
 //
 // Fills are never stored in the project. They are derived from the board, so
 // they cannot go stale when a part or track moves: everything that needs them
@@ -9,8 +10,8 @@
 // asks for them here, and the result is cached per board state.
 import ClipperLib, { type ExPolygon, type Path, type Paths } from 'clipper-lib';
 import type { Board, FootprintDef, Project, Zone } from './types';
-import { outlineToPoly, pointInPoly } from './geom';
-import { type Prim, padHole, padLayers, padPrim, primOutline, trackPrim, viaPrim } from './shapes';
+import { fpRot, outlineToPoly, pointInPoly } from './geom';
+import { type Prim, padHole, padLayers, padPrim, primOutline, primPointGap, trackPrim, viaPrim } from './shapes';
 import { findFootprint } from '../library';
 
 /** Fill of one zone: polygons, each [outer, hole, hole...] as flat x,y arrays. */
@@ -72,10 +73,95 @@ interface Obstacle {
   /** Point that must lie in copper for the item to count as joined to a fill. */
   x: number;
   y: number;
+  /** Pads only: how the pad is turned, for its relief spokes, and whether it has a plated hole. */
+  pad?: { rot: number; thru: boolean; narrow: number };
 }
 
 /** Narrowest copper a fill is allowed to leave (thin slivers peel off in etching). */
 export const zoneMinWidth = (board: Board): number => Math.max(board.rules.minTrackWidth, 0.15);
+
+const reliefGap = (clearance: number): number => Math.max(clearance, 0.25);
+/** A surface-mount pad at least this wide both ways is there to carry heat or current: it stays solid. */
+const HEAT_PAD = 1.8;
+
+function wantsRelief(zone: Zone, it: Obstacle): boolean {
+  if (!it.pad || !it.net || zone.relief === 'none') return false;
+  return it.pad.thru || (zone.relief === 'all' && it.pad.narrow < HEAT_PAD);
+}
+
+/** Spoke width: wide enough together to carry what the pad carries, narrow enough to solder. */
+const spokeWidth = (narrow: number, min: number): number => Math.max(min, Math.min(1.2, Math.max(0.3 * narrow, Math.min(0.3, narrow))));
+
+/** Shrink then grow back: necks and slivers thinner than the minimum width vanish. */
+const withoutSlivers = (paths: Paths, w: number): Paths => offset(offset(paths, -w / 2), w / 2);
+
+/** A quick "is there copper here?" for many points: rings whose extent misses the point are skipped. */
+function copperTest(paths: Paths): (x: number, y: number) => boolean {
+  const regions = toExPolygons(paths).map((ex) => [ex.outer, ...ex.holes].map((ring) => {
+    const pts = fromPath(ring);
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (let i = 0; i < pts.length; i += 2) {
+      x1 = Math.min(x1, pts[i]);
+      x2 = Math.max(x2, pts[i]);
+      y1 = Math.min(y1, pts[i + 1]);
+      y2 = Math.max(y2, pts[i + 1]);
+    }
+    return { pts, x1, y1, x2, y2 };
+  }));
+  return (x, y) => regions.some((rings) => rings.every((r, i) => (x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2 && pointInPoly(x, y, r.pts)) === (i === 0)));
+}
+
+/**
+ * Open a gap round each pad and bridge it with up to four spokes, and clear
+ * the result of slivers. `area` is where copper may go. A spoke is used only
+ * where it runs through clear copper all the way; a pad left with fewer than two
+ * stays solid, so relief never cuts a pad off.
+ */
+function relieve(area: Paths, pads: Obstacle[], gap: number, minWidth: number): Paths {
+  const ring = (it: Obstacle, by: number): Path => toPath(primOutline({ pts: it.prim.pts, r: it.prim.r + by }, 8));
+  const open = withoutSlivers(clip(ClipperLib.ClipType.ctDifference, area, pads.map((it) => ring(it, gap))), minWidth);
+  const solid = copperTest(area), main = copperTest(open);
+  const OVERLAP = 0.06;
+  const add: Paths = [];
+  for (const it of pads) {
+    const near = pads.filter((o) => o !== it && Math.hypot(o.x - it.x, o.y - it.y) < 12);
+    const w = spokeWidth(it.pad!.narrow, minWidth);
+    const spokes = (turn: number): Path[] => {
+      const out: Path[] = [];
+      for (let k = 0; k < 4; k++) {
+        const a = ((it.pad!.rot + turn + k * 90) * Math.PI) / 180;
+        const dx = Math.cos(a), dy = -Math.sin(a);
+        // How far along this direction the gap ends.
+        let lo = 0, hi = 40;
+        for (let n = 0; n < 24; n++) {
+          const mid = (lo + hi) / 2;
+          if (primPointGap(it.prim, it.x + dx * mid, it.y + dy * mid) < gap) lo = mid;
+          else hi = mid;
+        }
+        const at = (along: number, across: number): [number, number] => [it.x + dx * along - dy * across, it.y + dy * along + dx * across];
+        const clear = [-0.45, 0, 0.45].every((s) => {
+          const [ex, ey] = at(hi + OVERLAP, s * w);
+          if (!main(ex, ey)) return false;
+          for (let t = 1; t <= 4; t++) {
+            const [bx, by] = at(hi - gap + (gap * t) / 4, s * w);
+            if (!solid(bx, by) || near.some((o) => primPointGap(o.prim, bx, by) < gap * 0.5)) return false;
+          }
+          return true;
+        });
+        if (!clear) continue;
+        // Start behind the pad's centre, so that the spokes meet there.
+        out.push(toPath([at(-w / 2, -w / 2), at(hi + OVERLAP, -w / 2), at(hi + OVERLAP, w / 2), at(-w / 2, w / 2)].flat()));
+      }
+      return out;
+    };
+    const straight = spokes(0);
+    const diagonal = straight.length < 4 ? spokes(45) : [];
+    const best = diagonal.length > straight.length ? diagonal : straight;
+    if (best.length >= 2) add.push(...best);
+    else add.push(...withoutSlivers(clip(ClipperLib.ClipType.ctIntersection, [ring(it, gap + OVERLAP + minWidth)], area), minWidth));
+  }
+  return clip(ClipperLib.ClipType.ctUnion, [...open, ...add], []);
+}
 
 function fillOne(project: Project, zone: Zone, boardArea: Paths, items: Obstacle[], holes: Prim[], otherPours: Paths): ZoneFill {
   if (zone.pts.length < 6) return [];
@@ -94,10 +180,10 @@ function fillOne(project: Project, zone: Zone, boardArea: Paths, items: Obstacle
   if (keepOut.length) area = clip(ClipperLib.ClipType.ctDifference, area, keepOut);
   // And of the copper of pours on other nets that take priority on this layer.
   if (otherPours.length) area = clip(ClipperLib.ClipType.ctDifference, area, offset(otherPours, clearance));
-  // Shrink then grow back: necks and slivers thinner than the minimum width vanish.
   const w = zoneMinWidth(project.board);
-  area = offset(offset(area, -w / 2), w / 2);
   const mine = items.filter((it) => it.net === zone.net);
+  const relieved = mine.filter((it) => wantsRelief(zone, it));
+  area = relieved.length ? relieve(area, relieved, reliefGap(clearance), w) : withoutSlivers(area, w);
   const out: ZoneFill = [];
   for (const ex of toExPolygons(area)) {
     const outer = fromPath(ex.outer);
@@ -151,7 +237,7 @@ export function zoneFills(project: Project): Map<string, ZoneFill> {
             x += prim.pts[i] / n;
             y += prim.pts[i + 1] / n;
           }
-          items.push({ net: c.padNets[pad.number] ?? '', prim, x, y });
+          items.push({ net: c.padNets[pad.number] ?? '', prim, x, y, pad: { rot: fpRot(c, pad.rot ?? 0), thru: pad.type === 'thru', narrow: Math.min(pad.w, pad.h) } });
         }
       }
       for (const t of board.tracks) if (t.layer === zone.layer) items.push({ net: t.net, prim: trackPrim(t), x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2 });

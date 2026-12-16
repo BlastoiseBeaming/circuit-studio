@@ -1,0 +1,594 @@
+// The assistant's tools for the PCB: board outline, placement, pours, routing
+// and the board check. Like the schematic tools they go through the helpers the
+// editor itself uses.
+import type Anthropic from '@anthropic-ai/sdk';
+import type { BoardComponent, CopperLayer, OutlinePath, Project, Zone } from '../core/types';
+import { copperItems, analyzeConnectivity, courtyardBBox, runDrc, syncBoard } from '../core/board';
+import { copperLayers, primBBox } from '../core/shapes';
+import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, pointInPoly, rectOutline, rotatePt } from '../core/geom';
+import { buildNetlist } from '../core/netlist';
+import { strokeWidth, textWidth } from '../core/strokeFont';
+import { applyLabels, tidyLabels } from '../core/labels';
+import { zoneFills } from '../core/zones';
+import { doc } from '../core/store';
+import { uid } from '../core/ids';
+import { findFootprint } from '../library';
+import { applyPlacement, type Edge, edgeSpots, isOnBoard, opensOntoBoard, suggestBoardSize } from '../pcb/autoplace';
+import { FINE_PITCH_RULES, tooFineForRules } from '../pcb/autoroute';
+import { applyLayout } from '../pcb/autolayout';
+import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
+import { edit, type Handler, num, obj, str, ToolError } from './toolkit';
+
+export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
+  {
+    name: 'update_board',
+    description: 'Bring the PCB in line with the schematic: adds footprints for new components (parked to the right of the board until they are placed), updates nets, removes deleted parts. Call it after any schematic change and before laying out. Returns what changed, parts that could not be carried over because they have no footprint, and a board size that would fit everything.',
+    input_schema: obj({}),
+  },
+  {
+    name: 'get_board',
+    description: 'Read the PCB: outline and size, design rules, every part with its position, rotation, side and the box it occupies, which parts are still parked off the board, copper pours, net track widths and the number of unrouted connections. Board coordinates are millimetres with X to the right and Y DOWN; a rectangular board has its top-left corner at 0,0.',
+    input_schema: obj({}),
+  },
+  {
+    name: 'set_board_outline',
+    description: 'Set the shape and size of the board. The top-left corner of the shape\'s extent is at 0,0. Parts already placed stay where they are, so set this before placing parts.',
+    input_schema: obj({
+      shape: { type: 'string', enum: ['rectangle', 'circle', 'polygon'] },
+      width: num('rectangle: width in mm'),
+      height: num('rectangle: height in mm'),
+      corner_radius: num('rectangle: corner radius in mm, default 0'),
+      diameter: num('circle: diameter in mm'),
+      points: { type: 'array', items: { type: 'number' }, description: 'polygon: corner coordinates in order as a flat list x1, y1, x2, y2, ... in mm' },
+    }, ['shape']),
+  },
+  {
+    name: 'place_part',
+    description: 'Put one part at a chosen place on the board. Either give x and y (the part\'s own origin, normally its centre), or give edge to set it against a board edge: a connector is turned so its opening faces outward and sits flush with the edge, and the nearest free spot to `along` is used. Use this for parts whose position matters (connectors, buttons, displays, mounting holes), then auto_place for the rest. Returns where it ended up and any problem it causes.',
+    input_schema: obj({
+      ref: str('Reference designator, e.g. "J1"'),
+      x: num('X of the part origin in mm'),
+      y: num('Y of the part origin in mm (down is positive)'),
+      edge: { type: 'string', enum: ['left', 'right', 'top', 'bottom'], description: 'Board edge to set the part against, instead of x and y' },
+      along: num('With edge: position along that edge in mm (Y for left and right, X for top and bottom). Default: the middle'),
+      rotation: num('Rotation in degrees, counter-clockwise. Default: unchanged, or chosen automatically with edge'),
+      side: { type: 'string', enum: ['top', 'bottom'], description: 'Side of the board, default unchanged' },
+    }, ['ref']),
+  },
+  {
+    name: 'auto_place',
+    description: 'Place parts automatically: keeps connected parts close, puts each bypass capacitor beside the chip supply pin it serves, sends mounting holes to the corners and connectors to the edges, with no overlaps. By default it places only the parts still parked off the board and leaves placed ones alone. Returns the positions and any part that did not fit.',
+    input_schema: obj({
+      refs: { type: 'array', items: { type: 'string' }, description: 'Place only these parts (they are moved even if already on the board)' },
+      rearrange: { type: 'boolean', description: 'Move every part, including placed ones, except those in keep' },
+      keep: { type: 'array', items: { type: 'string' }, description: 'With rearrange: parts that must not move' },
+      spacing: num('Minimum gap between parts in mm. Default: chosen from the room available (0.4 to 1.2)'),
+      seed: num('Any whole number; a different one gives a different arrangement, useful when routing the first one left connections open'),
+    }),
+  },
+  {
+    name: 'auto_layout',
+    description: 'Place the parts and route the board in one go, trying several arrangements and keeping the one with the fewest open connections. This is the best way to finish a board: whether everything can be routed depends on the arrangement. It deletes all existing tracks. By default it moves only the parts still parked off the board. Set the outline, the design rules, net widths and copper pours first, and put connectors where they belong with place_part. Takes up to two minutes.',
+    input_schema: obj({
+      rearrange: { type: 'boolean', description: 'Move every part, including placed ones, except those in keep' },
+      keep: { type: 'array', items: { type: 'string' }, description: 'With rearrange: parts that must not move' },
+      spacing: num('Minimum gap between parts in mm. Default: chosen from the room available'),
+      seed: num('Any whole number; a different one tries a different set of arrangements'),
+    }),
+  },
+  {
+    name: 'set_design_rules',
+    description: 'Change the board-wide design rules: clearance between copper of different nets, default track width, via size. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Set the rules before routing.',
+    input_schema: obj({
+      clearance: num('Minimum gap between copper of different nets, mm'),
+      track_width: num('Default track width, mm'),
+      via_diameter: num('Via pad diameter, mm'),
+      via_drill: num('Via hole diameter, mm'),
+    }),
+  },
+  {
+    name: 'set_net_width',
+    description: 'Set the track width the router uses for given nets, for example wider tracks for supply nets that carry current (calculate track_width gives the width for a current). Set it before autoroute: tracks already laid keep their width. The router narrows a wide track by itself for the last stretch to a pad that is too small for it; where that stretch would carry high current, use a copper pour instead.',
+    input_schema: obj({
+      nets: { type: 'array', items: { type: 'string' }, description: 'Net names, e.g. ["VBUS", "+5V"]' },
+      width: num('Track width in mm'),
+    }, ['nets', 'width']),
+  },
+  {
+    name: 'add_copper_pour',
+    description: 'Add a copper pour (plane) covering the whole board on one copper layer, connected to one net, typically GND on the bottom layer. The pour keeps clear of other nets automatically and connects every pad and via of its net that it reaches, which removes most ground routing. Run update_board first so the parts are on the board.',
+    input_schema: obj({
+      net: str('Net the pour connects to, e.g. "GND"'),
+      layer: { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'], description: 'Copper layer, default B.Cu' },
+      relief: { type: 'string', enum: ['through-hole', 'all', 'none'], description: 'Which pads get thermal relief spokes, so they can be soldered without the pour drawing the heat away. Default through-hole. Use none for a pour that carries high current into through-hole terminals or cools a part.' },
+    }, ['net']),
+  },
+  {
+    name: 'remove_copper_pour',
+    description: 'Remove the copper pours of a net, on one layer or on all.',
+    input_schema: obj({ net: str('Net of the pour'), layer: { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'], description: 'Only this layer (optional)' } }, ['net']),
+  },
+  {
+    name: 'autoroute',
+    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain.',
+    input_schema: obj({ nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' } }),
+  },
+  {
+    name: 'clear_routing',
+    description: 'Delete tracks and vias, for all nets or only the given ones. Use it before routing again after parts were moved. It also deletes tracks the person drew, so ask first if the board had routing you did not make.',
+    input_schema: obj({ nets: { type: 'array', items: { type: 'string' }, description: 'Only these nets (optional)' } }),
+  },
+  {
+    name: 'tidy_labels',
+    description: 'Move the printed part references (R1, C3...) clear of pads, parts, vias and each other, reading upright. auto_place and auto_layout already do this; run it again after moving parts by hand or routing. Returns any label there was no room for, which is then not printed.',
+    input_schema: obj({}),
+  },
+  {
+    name: 'add_board_text',
+    description: 'Print text on the silkscreen, for example connector labels, polarity or the board name. If the same text is already on that side it is moved instead. Returns the area it covers and what it runs into.',
+    input_schema: obj({
+      text: str('The text, plain ASCII'),
+      x: num('X of the text centre in mm'),
+      y: num('Y of the text centre in mm'),
+      size: num('Letter height in mm, default 1, at least 0.8 to print legibly'),
+      rotation: num('Rotation in degrees, counter-clockwise, default 0'),
+      side: { type: 'string', enum: ['top', 'bottom'], description: 'Default top' },
+      remove: { type: 'boolean', description: 'Remove this text instead of placing it; x and y are then not needed' },
+    }, ['text']),
+  },
+  {
+    name: 'check_board',
+    description: 'Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports.',
+    input_schema: obj({}),
+  },
+];
+
+// --------------------------------------------------------------- helpers
+
+const mm = (v: number): number => Math.round(v * 100) / 100;
+const boxText = (b: BBox): [number, number, number, number] => [mm(b.x1), mm(b.y1), mm(b.x2), mm(b.y2)];
+const boxOf = (p: Project, c: BoardComponent): BBox => courtyardBBox(c, findFootprint(p, c.footprintId));
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? (v as string[]).map((s) => s.trim()).filter(Boolean) : []);
+
+function boardPart(p: Project, ref: string): BoardComponent {
+  const c = p.board.components.find((k) => k.ref === ref);
+  if (c) return c;
+  const drawn = p.sheets.some((s) => s.components.some((k) => k.ref === ref));
+  throw new ToolError(drawn ? `${ref} is on the schematic but not on the board. Run update_board first; a part without a footprint needs one first (edit_component).` : `There is no part ${ref} on the board.`);
+}
+
+function needParts(p: Project): void {
+  if (!p.board.components.length) throw new ToolError('The board has no parts yet. Run update_board first.');
+}
+
+const boardNets = (p: Project): Set<string> => new Set(p.board.components.flatMap((c) => Object.values(c.padNets)).filter(Boolean));
+
+function knownNets(p: Project, names: string[]): void {
+  const nets = boardNets(p);
+  const bad = names.filter((n) => !nets.has(n));
+  if (bad.length) throw new ToolError(`No pad on the board is on net ${bad.map((n) => `"${n}"`).join(', ')}. Run update_board first, or check the net names with get_design.`);
+}
+
+/** Schematic parts that never made it to the board. Power symbols are not parts. */
+function missingParts(p: Project): string[] {
+  const on = new Set(p.board.components.map((c) => c.ref));
+  return buildNetlist(p).netlist.components.filter((c) => !on.has(c.ref)).map((c) => (c.footprintId ? `${c.ref} (run update_board)` : `${c.ref} ${c.value}: no footprint chosen yet`));
+}
+
+/** Placing and routing run in the background; the person may have edited the board meanwhile. */
+function unchangedSince(p: Project): void {
+  if (doc.get().board !== p.board) throw new ToolError('The person changed the board while this was running, so the result was dropped. Read the board again with get_board before going on.');
+}
+
+const parkedParts = (p: Project): string[] => p.board.components.filter((c) => !isOnBoard(p, c)).map((c) => c.ref);
+
+/** Tracks that were laid for a part's nets before it moved no longer meet its pads. */
+function staleRouting(p: Project, refs: Iterable<string>): string | null {
+  const moved = new Set(refs);
+  const nets = new Set(p.board.components.filter((c) => moved.has(c.ref)).flatMap((c) => Object.values(c.padNets)).filter(Boolean));
+  const hit = new Set([...p.board.tracks, ...p.board.vias].filter((t) => nets.has(t.net)).map((t) => t.net));
+  return hit.size ? `Tracks already laid for ${[...hit].join(', ')} may no longer fit the moved parts: run clear_routing for those nets and autoroute again.` : null;
+}
+
+const inward = (ref: string): string => `${ref} opens onto the board, not over an edge, so nothing can be plugged in: use place_part with edge`;
+
+/** What is wrong with where this part sits, in words. */
+function placementProblems(p: Project, ref: string): string[] {
+  const c = boardPart(p, ref);
+  const out = runDrc(p).filter((v) => v.code !== 'unrouted' && v.ids?.includes(c.id)).map((v) => v.message);
+  if (!isOnBoard(p, c)) out.unshift(`${ref} is outside the board outline`);
+  if (opensOntoBoard(p, c)) out.unshift(inward(ref));
+  return [...new Set(out)].slice(0, 12);
+}
+
+const coversBoard = (pts: number[]): number[] => {
+  const xs = pts.filter((_, i) => i % 2 === 0), ys = pts.filter((_, i) => i % 2 === 1);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+};
+const wholeBoard = (b: BBox): number[] => [b.x1 - 1, b.y1 - 1, b.x2 + 1, b.y1 - 1, b.x2 + 1, b.y2 + 1, b.x1 - 1, b.y2 + 1];
+
+/** True when two edges of a closed polygon cross, which would make it no shape at all. */
+function selfCrossing(pts: number[]): boolean {
+  const n = pts.length / 2;
+  const at = (i: number): [number, number] => [pts[(i % n) * 2], pts[(i % n) * 2 + 1]];
+  const side = (a: [number, number], b: [number, number], c: [number, number]) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const a = at(i), b = at(i + 1), c = at(j), d = at(j + 1);
+      if (side(a, b, c) !== side(a, b, d) && side(c, d, a) !== side(c, d, b)) return true;
+    }
+  }
+  return false;
+}
+
+// -------------------------------------------------------------- handlers
+
+export const boardHandlers: Record<string, Handler> = {
+  update_board(_input, ctx) {
+    let report = { added: [] as string[], updated: [] as string[], removed: [] as string[], warnings: [] as string[] };
+    edit(ctx, (d) => {
+      report = syncBoard(d);
+    });
+    const p = doc.get();
+    const size = suggestBoardSize(p);
+    const bb = outlineBBox(p.board.outline);
+    return {
+      ...report,
+      board_size_mm: [mm(bb.x2 - bb.x1), mm(bb.y2 - bb.y1)],
+      size_that_fits_everything_mm: [size.width, size.height],
+      parked_off_board: parkedParts(p),
+      unrouted_connections: analyzeConnectivity(p).ratsnest.length,
+      note: 'Parked parts sit to the right of the outline until place_part or auto_place puts them on the board.',
+    };
+  },
+
+  get_board() {
+    const p = doc.get();
+    const b = p.board;
+    const bb = outlineBBox(b.outline);
+    const fills = zoneFills(p);
+    const missing = missingParts(p);
+    return {
+      outline: { extent: boxText(bb), width: mm(bb.x2 - bb.x1), height: mm(bb.y2 - bb.y1), corners: b.outline.pts.length, cutouts: b.cutouts.map((c) => boxText(outlineBBox(c))) },
+      copper_layers: b.copperLayers,
+      rules: { clearance: b.rules.clearance, track_width: b.rules.trackWidth, edge_clearance: b.rules.edgeClearance, via: `${b.rules.viaDia}/${b.rules.viaDrill}`, net_widths: b.rules.netWidths ?? {} },
+      parts: b.components.map((c) => ({
+        ref: c.ref, value: c.value, footprint: c.footprintId, x: mm(c.x), y: mm(c.y), rotation: c.rot, ...(c.side === 'bottom' ? { side: 'bottom' } : {}), box: boxText(boxOf(p, c)),
+        ...(isOnBoard(p, c) ? {} : { parked: true }),
+      })),
+      ...(missing.length ? { missing_from_board: missing } : {}),
+      pours: b.zones.map((z) => ({ net: z.net, layer: z.layer, has_copper: (fills.get(z.id) ?? []).length > 0 })),
+      tracks: b.tracks.length,
+      vias: b.vias.length,
+      unrouted_connections: analyzeConnectivity(p).ratsnest.length,
+      key: 'box is [x1, y1, x2, y2], the space the part needs, in mm; Y points down',
+    };
+  },
+
+  set_board_outline(input, ctx) {
+    const need = (k: string, min: number, max: number): number => {
+      const v = Number(input[k]);
+      if (!Number.isFinite(v) || v < min || v > max) throw new ToolError(`A ${input.shape} needs ${k} between ${min} and ${max} mm.`);
+      return v;
+    };
+    let outline: OutlinePath;
+    if (input.shape === 'rectangle') {
+      const w = need('width', 3, 500), h = need('height', 3, 500);
+      const r = input.corner_radius === undefined ? 0 : need('corner_radius', 0, Math.min(w, h) / 2);
+      outline = rectOutline(0, 0, w, h, r);
+    } else if (input.shape === 'circle') {
+      const r = need('diameter', 5, 500) / 2;
+      outline = circleOutline(r, r, r);
+    } else {
+      const pts = Array.isArray(input.points) ? (input.points as number[]) : [];
+      if (pts.length < 6 || pts.length % 2 || pts.some((v) => !Number.isFinite(v))) throw new ToolError('A polygon needs points: at least three corners as x1, y1, x2, y2, ...');
+      if (selfCrossing(pts)) throw new ToolError('The edges of that polygon cross each other. Give the corners in order round the outline.');
+      const x0 = Math.min(...pts.filter((_, i) => i % 2 === 0)), y0 = Math.min(...pts.filter((_, i) => i % 2 === 1));
+      const ext = [Math.max(...pts.filter((_, i) => i % 2 === 0)) - x0, Math.max(...pts.filter((_, i) => i % 2 === 1)) - y0];
+      if (Math.min(...ext) < 3 || Math.max(...ext) > 500) throw new ToolError('The polygon must be between 3 and 500 mm in each direction.');
+      outline = { pts: Array.from({ length: pts.length / 2 }, (_, i) => ({ x: pts[i * 2] - x0, y: pts[i * 2 + 1] - y0 })) };
+    }
+    const before = doc.get();
+    const old = outlineBBox(before.board.outline), next = outlineBBox(outline);
+    const wasOn = new Set(before.board.components.filter((c) => isOnBoard(before, c)).map((c) => c.ref));
+    edit(ctx, (d) => {
+      d.board.outline = outline;
+      // Pours drawn over the whole board go on covering it.
+      for (const z of d.board.zones) {
+        const [x1, y1, x2, y2] = coversBoard(z.pts);
+        if (z.pts.length === 8 && x1 <= old.x1 && y1 <= old.y1 && x2 >= old.x2 && y2 >= old.y2) z.pts = wholeBoard(next);
+      }
+      // Parts still parked keep clear of a board that grew towards them.
+      const parked = d.board.components.filter((c) => !wasOn.has(c.ref));
+      if (parked.length) {
+        const left = Math.min(...parked.map((c) => boxOf(before, before.board.components.find((k) => k.ref === c.ref)!).x1));
+        const shift = next.x2 + 6 - left;
+        if (shift > 0) for (const c of parked) c.x = Math.round((c.x + shift) * 20) / 20;
+      }
+    });
+    const p = doc.get();
+    const off = p.board.components.filter((c) => wasOn.has(c.ref) && !isOnBoard(p, c)).map((c) => c.ref);
+    return {
+      extent: boxText(next), width: mm(next.x2 - next.x1), height: mm(next.y2 - next.y1),
+      ...(off.length ? { now_outside_the_board: off, note: 'These parts were placed for the old outline: place them again.' } : {}),
+    };
+  },
+
+  place_part(input, ctx) {
+    const p = doc.get();
+    const ref = String(input.ref).trim();
+    const c = boardPart(p, ref);
+    if (!findFootprint(p, c.footprintId)) throw new ToolError(`${ref} has no usable footprint, so it cannot be placed.`);
+    const side = (input.side as 'top' | 'bottom' | undefined) ?? c.side;
+    const rotation = input.rotation === undefined ? undefined : (((Number(input.rotation) % 360) + 360) % 360);
+    const moved: BoardComponent = { ...c, side };
+    let spot: { x: number; y: number; rot: number } | null = null;
+    if (input.edge !== undefined) {
+      if (input.x !== undefined || input.y !== undefined) throw new ToolError('Give either edge (with along) or x and y, not both.');
+      const edge = input.edge as Edge;
+      const bb = outlineBBox(p.board.outline);
+      const upright = edge === 'left' || edge === 'right';
+      const along = input.along === undefined ? (upright ? (bb.y1 + bb.y2) / 2 : (bb.x1 + bb.x2) / 2) : Number(input.along);
+      const smd = (k: BoardComponent): boolean => findFootprint(p, k.footprintId)?.pads.every((q) => q.type === 'smd') ?? false;
+      const others = p.board.components.filter((k) => k.ref !== ref && isOnBoard(p, k) && !(k.side !== side && smd(k) && smd(c))).map((k) => boxOf(p, k));
+      for (const s of edgeSpots(p, moved, edge, along, 0.6, rotation)) {
+        const b = boxOf(p, { ...moved, ...s });
+        if (others.some((o) => bboxOverlap(o, b, 0.2))) continue;
+        spot = s;
+        break;
+      }
+      if (!spot) throw new ToolError(`${ref} does not fit anywhere along the ${edge} edge. Use another edge, a larger board, or move what is there.`);
+    } else {
+      if (input.x === undefined || input.y === undefined) throw new ToolError('Give x and y, or an edge.');
+      spot = { x: Number(input.x), y: Number(input.y), rot: rotation ?? c.rot };
+    }
+    const at = spot;
+    edit(ctx, (d) => {
+      Object.assign(d.board.components.find((k) => k.ref === ref)!, { x: at.x, y: at.y, rot: at.rot, side });
+    });
+    const now = doc.get();
+    const problems = placementProblems(now, ref);
+    const stale = staleRouting(now, [ref]);
+    return { ref, x: mm(at.x), y: mm(at.y), rotation: at.rot, side, box: boxText(boxOf(now, boardPart(now, ref))), ...(problems.length ? { problems } : {}), ...(stale ? { routing: stale } : {}) };
+  },
+
+  async auto_place(input, ctx) {
+    const p = doc.get();
+    needParts(p);
+    const keep = strings(input.keep), only = strings(input.refs);
+    for (const r of [...keep, ...only]) boardPart(p, r);
+    if (only.length && input.rearrange) throw new ToolError('Give either refs or rearrange, not both.');
+    if (keep.length && !input.rearrange) throw new ToolError('keep only makes sense with rearrange: without it, parts already on the board are never moved.');
+    const spacing = input.spacing === undefined ? undefined : Number(input.spacing);
+    if (spacing !== undefined && !(spacing >= 0 && spacing <= 20)) throw new ToolError('spacing must be between 0 and 20 mm.');
+    const refs = only.length ? only : input.rearrange ? p.board.components.map((c) => c.ref).filter((r) => !keep.includes(r)) : undefined;
+    const r = await placeInBackground(p, { refs, spacing, seed: input.seed === undefined ? undefined : Math.round(Number(input.seed)) });
+    unchangedSince(p);
+    if (!r.placed.length && !r.unplaced.length) return { placed: [], note: 'Every part is already on the board. Use rearrange or refs to move parts.' };
+    if (r.placed.length) {
+      edit(ctx, (d) => {
+        applyPlacement(d, r.placed);
+        applyLabels(d, tidyLabels(d, r.placed.map((m) => m.ref)));
+      });
+    }
+    const now = doc.get();
+    const size = suggestBoardSize(now);
+    const stale = staleRouting(now, r.placed.map((m) => m.ref));
+    const missing = missingParts(now);
+    const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => inward(c.ref));
+    return {
+      placed: r.placed.map((m) => ({ ref: m.ref, x: mm(m.x), y: mm(m.y), rotation: m.rot })),
+      ...(r.unplaced.length ? { did_not_fit: r.unplaced, hint: `The board has no free spot left for these. About ${size.width} x ${size.height} mm would hold everything; set_board_outline changes the size.` } : {}),
+      ...(facing.length ? { problems: facing } : {}),
+      ...(missing.length ? { missing_from_board: missing } : {}),
+      ...(stale ? { routing: stale } : {}),
+      unrouted_connections: analyzeConnectivity(now).ratsnest.length,
+      next: 'Add the ground pour if there is none, then autoroute.',
+    };
+  },
+
+  async auto_layout(input, ctx) {
+    const p = doc.get();
+    needParts(p);
+    const keep = strings(input.keep);
+    for (const r of keep) boardPart(p, r);
+    if (keep.length && !input.rearrange) throw new ToolError('keep only makes sense with rearrange: without it, parts already on the board are never moved.');
+    const spacing = input.spacing === undefined ? undefined : Number(input.spacing);
+    if (spacing !== undefined && !(spacing >= 0 && spacing <= 20)) throw new ToolError('spacing must be between 0 and 20 mm.');
+    const refs = input.rearrange ? p.board.components.map((c) => c.ref).filter((r) => !keep.includes(r)) : undefined;
+    const r = await layoutInBackground(p, { refs, spacing, seed: input.seed === undefined ? undefined : Math.round(Number(input.seed)) });
+    unchangedSince(p);
+    if (!r) throw new ToolError('No arrangement was finished in time. Try a larger board, or auto_place and autoroute separately.');
+    edit(ctx, (d) => {
+      applyLayout(d, r);
+      applyLabels(d, tidyLabels(d));
+    });
+    const now = doc.get();
+    const fine = r.route.failed.length ? tooFineForRules(now) : [];
+    const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => inward(c.ref));
+    const missing = missingParts(now);
+    const size = suggestBoardSize(now);
+    return {
+      placed: r.place.placed.map((m) => ({ ref: m.ref, x: mm(m.x), y: mm(m.y), rotation: m.rot })),
+      ...(r.place.unplaced.length ? { did_not_fit: r.place.unplaced, hint: `About ${size.width} x ${size.height} mm would hold everything; set_board_outline changes the size.` } : {}),
+      routed_connections: r.route.routed, vias: r.route.vias.length,
+      still_unrouted: r.route.failed.slice(0, 40).map((f) => `${f.net}: ${f.from} to ${f.to}`),
+      ...(fine.length ? { rules_too_coarse: `${fine.join(', ')} has pads at 0.4 mm pitch or finer. set_design_rules { clearance: ${FINE_PITCH_RULES.clearance}, track_width: ${FINE_PITCH_RULES.trackWidth} } and run this again.` } : {}),
+      ...(facing.length ? { problems: facing } : {}),
+      ...(missing.length ? { missing_from_board: missing } : {}),
+      next: 'check_board, then look at get_board for anything that ought to sit elsewhere.',
+    };
+  },
+
+  set_design_rules(input, ctx) {
+    const rules = doc.get().board.rules;
+    const pick = (k: string, now: number): number => (input[k] === undefined ? now : Number(input[k]));
+    const next = { clearance: pick('clearance', rules.clearance), trackWidth: pick('track_width', rules.trackWidth), viaDia: pick('via_diameter', rules.viaDia), viaDrill: pick('via_drill', rules.viaDrill) };
+    if (!(next.clearance >= 0.1 && next.clearance <= 5)) throw new ToolError('clearance must be between 0.1 and 5 mm.');
+    if (!(next.trackWidth >= rules.minTrackWidth && next.trackWidth <= 10)) throw new ToolError(`track_width must be between ${rules.minTrackWidth} mm (the minimum in the design rules) and 10 mm.`);
+    if (!(next.viaDrill >= rules.minDrill && next.viaDrill <= 3)) throw new ToolError(`via_drill must be between ${rules.minDrill} and 3 mm.`);
+    if (!((next.viaDia - next.viaDrill) / 2 >= rules.minAnnular - 1e-9)) throw new ToolError(`That via leaves a copper ring of ${mm((next.viaDia - next.viaDrill) / 2)} mm; it needs at least ${rules.minAnnular} mm, so via_diameter of ${mm(next.viaDrill + 2 * rules.minAnnular)} or more.`);
+    edit(ctx, (d) => {
+      Object.assign(d.board.rules, next);
+    });
+    const laid = doc.get().board.tracks.length;
+    return { clearance: next.clearance, track_width: next.trackWidth, via: `${next.viaDia}/${next.viaDrill}`, ...(laid ? { note: 'Tracks already laid are unchanged. clear_routing and autoroute to redo them with the new rules.' } : {}) };
+  },
+
+  set_net_width(input, ctx) {
+    const p = doc.get();
+    const nets = strings(input.nets);
+    const width = Number(input.width);
+    if (!nets.length) throw new ToolError('Give at least one net.');
+    knownNets(p, nets);
+    if (!(width >= p.board.rules.minTrackWidth) || width > 10) throw new ToolError(`The width must be between ${p.board.rules.minTrackWidth} mm (the minimum in the design rules) and 10 mm.`);
+    edit(ctx, (d) => {
+      d.board.rules.netWidths = { ...d.board.rules.netWidths, ...Object.fromEntries(nets.map((n) => [n, width])) };
+    });
+    const laid = nets.filter((n) => p.board.tracks.some((t) => t.net === n));
+    return { net_widths: doc.get().board.rules.netWidths, ...(laid.length ? { note: `Tracks already laid on ${laid.join(', ')} keep their old width. clear_routing and autoroute to redo them.` } : {}) };
+  },
+
+  add_copper_pour(input, ctx) {
+    const p = doc.get();
+    const net = String(input.net).trim();
+    const layer = (typeof input.layer === 'string' ? input.layer : 'B.Cu') as CopperLayer;
+    if (!copperLayers(p.board.copperLayers).includes(layer)) throw new ToolError(`The board has ${p.board.copperLayers} copper layers, so there is no ${layer}.`);
+    knownNets(p, [net]);
+    if (p.board.zones.some((z) => z.net === net && z.layer === layer)) throw new ToolError(`There is already a ${net} pour on ${layer}.`);
+    const id = uid('z');
+    edit(ctx, (d) => {
+      d.board.zones.push({ id, net, layer, pts: wholeBoard(outlineBBox(p.board.outline)), ...(input.relief && input.relief !== 'through-hole' ? { relief: input.relief as Zone['relief'] } : {}) });
+    });
+    const now = doc.get();
+    const islands = (zoneFills(now).get(id) ?? []).length;
+    return {
+      net, layer, copper_areas: islands, unrouted_connections: analyzeConnectivity(now).ratsnest.length,
+      note: islands
+        ? 'Surface-mount pads on the other side still need a via down to the pour; autoroute adds them.'
+        : parkedParts(now).length
+          ? 'The pour has no copper yet: no pad of this net is on this layer inside the board outline. Place the parts on the board first.'
+          : 'The pour has no copper yet because no pad of this net is on this layer. autoroute connects to it with vias where it needs them.',
+    };
+  },
+
+  remove_copper_pour(input, ctx) {
+    const p = doc.get();
+    const net = String(input.net).trim();
+    const hit = p.board.zones.filter((z) => z.net === net && (input.layer === undefined || z.layer === input.layer));
+    if (!hit.length) throw new ToolError(`There is no ${net} pour${input.layer ? ` on ${input.layer}` : ''}.`);
+    const ids = new Set(hit.map((z) => z.id));
+    edit(ctx, (d) => {
+      d.board.zones = d.board.zones.filter((z) => !ids.has(z.id));
+    });
+    return { removed: hit.map((z) => `${z.net} on ${z.layer}`), unrouted_connections: analyzeConnectivity(doc.get()).ratsnest.length };
+  },
+
+  async autoroute(input, ctx) {
+    const p = doc.get();
+    needParts(p);
+    const parked = parkedParts(p);
+    if (parked.length === p.board.components.length) throw new ToolError('No part is on the board yet, so there is nothing to route. Use place_part and auto_place first.');
+    const nets = strings(input.nets);
+    if (nets.length) knownNets(p, nets);
+    const r = await routeInBackground(p, { nets: nets.length ? nets : undefined, timeBudgetMs: 45_000 });
+    unchangedSince(p);
+    const fine = r.failed.length ? tooFineForRules(p) : [];
+    if (r.tracks.length || r.vias.length) {
+      edit(ctx, (d) => {
+        d.board.tracks.push(...r.tracks);
+        d.board.vias.push(...r.vias);
+      });
+    }
+    return {
+      routed_connections: r.routed, vias_added: r.vias.length,
+      still_unrouted: r.failed.slice(0, 40).map((f) => `${f.net}: ${f.from} to ${f.to}`),
+      ...(parked.length ? { parked_parts_cannot_be_routed: parked } : {}),
+      ...(fine.length ? { rules_too_coarse: `${fine.join(', ')} has pads at 0.4 mm pitch or finer. clear_routing, then set_design_rules { clearance: ${FINE_PITCH_RULES.clearance}, track_width: ${FINE_PITCH_RULES.trackWidth} } and autoroute again.` } : {}),
+      ...(r.failed.length ? { hint: 'Ways to get the rest through: move the parts involved further apart, or clear_routing and auto_place with rearrange and another seed, then route again. What is still left the person routes by hand.' } : {}),
+    };
+  },
+
+  clear_routing(input, ctx) {
+    const p = doc.get();
+    const nets = strings(input.nets);
+    const gone = (net: string): boolean => !nets.length || nets.includes(net);
+    const tracks = p.board.tracks.filter((t) => gone(t.net)).length, vias = p.board.vias.filter((v) => gone(v.net)).length;
+    if (tracks + vias) {
+      edit(ctx, (d) => {
+        d.board.tracks = d.board.tracks.filter((t) => !gone(t.net));
+        d.board.vias = d.board.vias.filter((v) => !gone(v.net));
+      });
+    }
+    return { tracks_removed: tracks, vias_removed: vias, unrouted_connections: analyzeConnectivity(doc.get()).ratsnest.length };
+  },
+
+  tidy_labels(_input, ctx) {
+    needParts(doc.get());
+    const r = tidyLabels(doc.get());
+    edit(ctx, (d) => applyLabels(d, r));
+    return { tidied: r.labels.size - r.hidden.length, ...(r.hidden.length ? { not_printed_for_lack_of_room: r.hidden } : {}) };
+  },
+
+  add_board_text(input, ctx) {
+    const p = doc.get();
+    const text = String(input.text).trim();
+    if (!text) throw new ToolError('The text is empty.');
+    const layer = input.side === 'bottom' ? 'B.SilkS' as const : 'F.SilkS' as const;
+    const same = p.board.graphics.find((g) => g.kind === 'text' && g.text === text && g.layer === layer);
+    if (input.remove) {
+      if (!same) throw new ToolError(`"${text}" is not printed on that side.`);
+      edit(ctx, (d) => {
+        d.board.graphics = d.board.graphics.filter((g) => g.id !== same.id);
+      });
+      return { removed: text };
+    }
+    if (input.x === undefined || input.y === undefined) throw new ToolError('Give x and y for the centre of the text.');
+    const size = input.size === undefined ? 1 : Number(input.size);
+    if (!(size >= 0.5 && size <= 20)) throw new ToolError('size must be between 0.5 and 20 mm.');
+    const x = Number(input.x), y = Number(input.y), rot = ((Number(input.rotation ?? 0) % 360) + 360) % 360;
+    edit(ctx, (d) => {
+      const g = { id: same?.id ?? uid('g'), layer, kind: 'text' as const, text, x, y, size, rot };
+      const at = d.board.graphics.findIndex((k) => k.id === g.id);
+      if (at >= 0) d.board.graphics[at] = g;
+      else d.board.graphics.push(g);
+    });
+    // The box the letters cover, and what lies under it.
+    const hw = textWidth(text, size) / 2 + strokeWidth(size) / 2, hh = size / 2 + strokeWidth(size) / 2;
+    const corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([cx, cy]) => rotatePt(cx, cy, rot)).map((q) => ({ x: x + q.x, y: y + q.y }));
+    const box: BBox = { x1: Math.min(...corners.map((q) => q.x)), y1: Math.min(...corners.map((q) => q.y)), x2: Math.max(...corners.map((q) => q.x)), y2: Math.max(...corners.map((q) => q.y)) };
+    const poly = outlineToPoly(p.board.outline, 0.05);
+    const copper: CopperLayer = layer === 'F.SilkS' ? 'F.Cu' : 'B.Cu';
+    const pads = copperItems(p).filter((it) => it.kind === 'pad' && it.layers.includes(copper) && bboxOverlap(primBBox(it.prim), box, 0)).map((it) => it.label);
+    const problems = [
+      ...(corners.some((q) => !pointInPoly(q.x, q.y, poly)) ? ['runs over the board edge'] : []),
+      ...(pads.length ? [`prints over pads ${[...new Set(pads)].slice(0, 8).join(', ')}: ink on a pad is removed, so part of the text would be missing`] : []),
+      ...(size < 0.8 ? ['letters under 0.8 mm may not print legibly'] : []),
+    ];
+    return { text, box: boxText(box), ...(problems.length ? { problems } : {}) };
+  },
+
+  check_board() {
+    const p = doc.get();
+    needParts(p);
+    const v = runDrc(p);
+    const parked = parkedParts(p), missing = missingParts(p);
+    // A part still parked beside the board fails every edge test; say it once instead.
+    const ids = new Set(p.board.components.filter((c) => parked.includes(c.ref)).map((c) => c.id));
+    const real = v.filter((x) => x.code !== 'unrouted' && !x.ids?.some((id) => ids.has(id)));
+    const facing = p.board.components.filter((c) => opensOntoBoard(p, c)).map((c) => inward(c.ref));
+    const unrouted = v.filter((x) => x.code === 'unrouted').map((x) => x.message.replace(/^Unrouted: /, ''));
+    const at = (x: (typeof v)[number]): string => (x.x === undefined ? x.message : `${x.message} (near ${mm(x.x)}, ${mm(x.y ?? 0)})`);
+    return {
+      ready: !real.length && !facing.length && !unrouted.length && !parked.length && !missing.length,
+      errors: real.filter((x) => x.severity === 'error').slice(0, 40).map(at),
+      warnings: [...facing, ...real.filter((x) => x.severity === 'warning').slice(0, 40).map(at)],
+      unrouted: unrouted.slice(0, 40),
+      ...(unrouted.length > 40 ? { unrouted_total: unrouted.length } : {}),
+      ...(parked.length ? { parked_off_board: parked } : {}),
+      ...(missing.length ? { missing_from_board: missing } : {}),
+    };
+  },
+};

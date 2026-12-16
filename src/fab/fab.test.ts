@@ -1176,7 +1176,8 @@ describe('BOM and CPL', () => {
     // Bottom side: same position, rotation as seen from the bottom = (360 - rot) mod 360.
     expect(rows.find((r) => r.designator === 'R1')).toMatchObject({ x: 18, y: 30, rotation: 315, layer: 'bottom' });
     expect(rows.find((r) => r.designator === 'C2')).toMatchObject({ x: 14, y: 20, rotation: 90, layer: 'bottom' });
-    expect(rows.find((r) => r.designator === 'U1')).toMatchObject({ x: 40, y: 20, rotation: 30, layer: 'bottom' });
+    // A SOIC is also a quarter-turn from the way JLCPCB's library draws it: 30 - 90 = 300.
+    expect(rows.find((r) => r.designator === 'U1')).toMatchObject({ x: 40, y: 20, rotation: 300, layer: 'bottom' });
   });
 
   it('keeps the CPL origin on the component origin for any rotation and normalises angles', () => {
@@ -1217,7 +1218,7 @@ describe('BOM and CPL', () => {
     expect(csv).toContain('R10,10k,R_0603_1608Metric,10.0000,30.0000,0,Top\r\n');
     expect(csv).toContain('R1,10k,R_0603_1608Metric,18.0000,30.0000,315,Bottom\r\n');
     expect(csv).toContain('C1,"100n, 50V ""X7R""",C_0603_1608Metric,10.0000,20.0000,180,Top\r\n');
-    expect(table.find((row) => row[0] === 'U1')).toEqual(['U1', ' NE555\nSMD', 'SOIC-8', '40.0000', '20.0000', '30', 'Bottom']);
+    expect(table.find((row) => row[0] === 'U1')).toEqual(['U1', ' NE555\nSMD', 'SOIC-8', '40.0000', '20.0000', '300', 'Bottom']);
   });
 
   it('puts both files in the package and flags what the user should know', async () => {

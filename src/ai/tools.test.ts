@@ -499,6 +499,33 @@ describe('priority power multiplexer (TPS2121)', () => {
   });
 });
 
+describe('several sheets', () => {
+  it('places parts on the sheet in use and joins nets by name across sheets', async () => {
+    await call('use_sheet', { name: 'Power' });
+    // The blank sheet of a new project is named, not left behind empty.
+    expect(doc.get().sheets.map((s) => s.name)).toEqual(['Power']);
+    await call('place_block', { block: 'ldo_ams1117' });
+    const made = await call<{ created: boolean; sheets: { name: string; parts: number }[] }>('use_sheet', { name: 'Lights' });
+    expect(made.created).toBe(true);
+    const led = await call<{ components: string[] }>('place_block', { block: 'led_indicator', params: { from_net: '+3V3', voltage: '3.3' } });
+    const [power, lights] = doc.get().sheets;
+    expect(lights.components.filter((c) => led.components.includes(c.ref))).toHaveLength(2);
+    expect(power.components.some((c) => led.components.includes(c.ref))).toBe(false);
+    const rail = netPins('+3V3');
+    expect(rail).toContain('U1.2');
+    expect(rail.some((q) => q.startsWith('R'))).toBe(true);
+    // Back to the first one, whatever the case of the letters; new parts land there, clear of the old.
+    expect(await call('use_sheet', { name: 'power' })).toMatchObject({ created: false });
+    const r = await call<{ ref: string }>('add_component', { device: 'R' });
+    expect(doc.get().sheets[0].components.some((c) => c.ref === r.ref)).toBe(true);
+    expect(await call('get_design')).toMatchObject({ sheets: ['Power', 'Lights'], current_sheet: 'Power' });
+    // Parts from both sheets reach the board.
+    await call('remove_component', { ref: r.ref });
+    const up = await call<{ added: string[] }>('update_board');
+    expect(up.added).toHaveLength(5);
+  });
+});
+
 describe('calculators', () => {
   it('finds preferred values', () => {
     expect(nearestStandard(4800, 'E24').nearest).toBe(4700);
@@ -521,7 +548,8 @@ describe('calculators', () => {
 describe('board hand-off', () => {
   it('carries the schematic to the board', async () => {
     await call('place_block', { block: 'ldo_ams1117' });
-    const out = await call<{ added: string[]; unrouted_connections: number }>('update_board', { width: 30, height: 20, corner_radius: 1 });
+    const out = await call<{ added: string[]; unrouted_connections: number }>('update_board');
+    await call('set_board_outline', { shape: 'rectangle', width: 30, height: 20, corner_radius: 1 });
     expect(out.added.length).toBe(3);
     expect(out.unrouted_connections).toBeGreaterThan(0);
     expect(doc.get().board.components.length).toBe(3);

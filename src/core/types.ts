@@ -284,6 +284,19 @@ export interface BoardComponent {
   rot: number;
   side: Side;
   locked?: boolean;
+  /**
+   * This part's own reference label, where it differs from the footprint's: position and angle
+   * in the footprint's frame, so the label travels with the part. See core/labels.ts.
+   */
+  label?: {
+    x?: number;
+    y?: number;
+    rot?: number;
+    size?: number;
+    hidden?: boolean;
+    /** Placed by hand: tidying the labels leaves it alone. */
+    fixed?: boolean;
+  };
   /** Pad number -> net name. Pads missing here are unconnected. */
   padNets: Record<string, string>;
   part?: PartInfo;
@@ -319,6 +332,12 @@ export interface Zone {
   /** Outline polygon, x,y pairs. */
   pts: number[];
   clearance?: number;
+  /**
+   * Which pads of the pour's own net are joined by thin spokes (thermal relief)
+   * instead of solid copper, so the pour does not draw the soldering heat away:
+   * through-hole pads (the default), all pads but large heat pads, or none.
+   */
+  relief?: 'through-hole' | 'all' | 'none';
   /** Computed fill: list of polygons, each [outer, hole, hole...] as x,y pair arrays. */
   filled?: number[][][];
 }

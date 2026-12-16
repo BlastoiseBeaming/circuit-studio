@@ -40,7 +40,7 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-14. `npm test`: 363 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-15. `npm test`: 428 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - Built-in library: ~65 symbols, ~90 parametric footprints with 3D solids (`src/library`). The RP2040
   pinout and the QFN-56 / SOIC-8 / SOT-23 / SOT-223 / 0603 / header footprints were cross-checked
@@ -51,15 +51,17 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-14. `n
   drawn with the same stroke font as the Gerbers (`src/core/strokeFont.ts`)
 - Copper pours (`src/core/zones.ts`, clipper-lib): fills are DERIVED, never stored. Use
   `zoneFills(project)` / `withZoneFills(project)`; connectivity, DRC, Gerber and 3D all go through them.
-  Solid pad connections only (no thermal relief spokes yet). Pours of different nets may overlap on a
+  Thermal relief: `Zone.relief`. Pours of different nets may overlap on a
   layer: the smaller outline wins and the larger keeps the rule clearance from its copper.
-- Autorouter (`src/pcb/autoroute.ts`): grid maze router with vias, up to three passes, keeps only
-  routes that pass the DRC clearance test. One obstacle map per track width (a wide supply net no
-  longer blocks signals at fine-pitch pads), rip-up and reroute of its own tracks when a connection is
-  boxed in, vias kept off SMD pads, a cheap via straight into the net's own pour, pours re-read after
-  every route. `autoroute(p, { trace })` logs one line per decision. Routes the demo board and the
-  dual USB-C example (0.5 mm pitch QFN and USB-C pads) fully. It cannot neck a wide track down at a
-  narrow pad, and 0.4 mm pitch needs thinner tracks than the default rules.
+- Autorouter (`src/pcb/autoroute.ts`): grid maze router with vias, rip-up and reroute, several rounds
+  with a shuffled order, keeps only routes that pass the DRC clearance test. Details in item 5 of the
+  work queue below. `autoroute(p, { trace })` logs one line per decision. Crossing a pour that covers
+  only part of the board is expensive (`SUPPLY_POUR_COST`): it was drawn to carry current.
+- Auto-layout (`src/pcb/autolayout.ts`): the RP2040 board (USB-C, regulator, flash, crystal, buttons,
+  SWD header; 32 parts, 51 x 34 mm, two layers, clearance 0.15) comes out placed and fully routed in
+  about 7 s in the browser. One arrangement in three to four is complete, so it tries up to 16, six at a
+  time. Tuning was measured over six arrangements per setting; parts of it that did NOT help: ground
+  pins first, +3V3 pour on top, higher rip-up limits. Do not retry those without a new idea.
 - Slotted holes: `Pad.slotLength` + `shapes.padHole`; drill file writes G85, 3D/STEP cut real slots
 - Imported parts show the supplier's detailed 3D model (`src/view3d/easyedaMesh.ts`): OBJ fetched per
   model id, centred on the footprint and turned to the quarter-turn where its leads cover the most
@@ -90,16 +92,47 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-14. `n
   not part of the software and stay out of the repository). Open the project with `File > Open`.
   Its passives are generic values with no LCSC part numbers yet, so the BOM is not order-ready.
 
+Done on 2026-12-15 (work queue agreed with the user; item 6 is still partly open):
+1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
+   are tied to the chip supply pin they serve, read from schematic proximity; connectors with a front
+   go flush to an edge, `edgeSpots`; `opensOntoBoard` catches ones nobody could plug into). Board
+   tools in `src/ai/boardTools.ts` (shared plumbing in `toolkit.ts`), layout section in the system
+   prompt, Auto-place button. `boardTools.test.ts` takes an empty project to a finished board through
+   tools only. New ERC rule `no-supply`: a rail that powers a chip but that nothing feeds
+   (`unsuppliedNets`), because blocks joined by non-matching net names used to pass silently.
+2. [x] JLCPCB placement rotation (`src/fab/orientation.ts`): each part's footprint is compared with
+   the supplier's own drawing of that LCSC number (`supplierTurn`), looked up when the Fabrication
+   page opens. Measured on ~90 live parts: SOT-23-5, SOT-223, QFN, LEDs and diodes differ from part
+   to part within one family, so no table can be right; those are flagged until a part number is set.
+3. [x] Thermal reliefs (`Zone.relief`: through-hole pads by default, `all`, `none`). A pad with room
+   for fewer than two spokes stays solid, so relief never disconnects anything.
+4. [x] Real parts for generic values (`src/parts/autopick.ts`): chip resistors (1%), ceramic
+   capacitors (rating from the value, else twice the rail voltage read from the net name) and chip
+   LEDs, basic parts first. Button on the Fabrication page, assistant tool `choose_parts`. Checked
+   live: the dual USB-C board went from 17 of 19 open BOM lines to the terminal and the 220u.
+5. [x] Autorouter at fine pitch (`autoroute.ts`): pads narrower than 0.45 mm are left through
+   `escapes` (an off-grid stub along the pad's own axis), tracks neck down near them (`NECK_WIDTH`),
+   contested cells get dearer (`CONTEST_COST`), up to 12 rounds, pours left out until a poured net's
+   turn. A 0.4 mm pitch chip needs clearance 0.15 / track 0.2 (`FINE_PITCH_RULES`, tool
+   `set_design_rules`). `autolayout.ts` = place + route over several seeds, best kept; `background.ts`
+   runs placing, routing and layout in web workers (several arrangements at once) with a Stop button.
+6. [~] Editor: movable / hideable part labels and `tidyLabels` (`src/core/labels.ts`; everything that
+   draws a footprint goes through `placedGraphics`), pour corners, sheet tabs + `use_sheet` tool.
+   NOT done: assistant schematics drawn with wires instead of net labels.
+Skipped because they need the user: first live assistant run (API key), opening exports in KiCad
+or a manufacturer's viewer, Digi-Key / Mouser keys.
+
 Known gaps / next:
-- The assistant has no tool to place parts on the board (the example does it in code)
-- Thermal reliefs on pours; zone vertex editing (delete and redraw for now)
+- The assistant draws schematics with net labels, not wires
+- Auto-layout knows nothing about heat, noise or current paths; differential pairs (USB D+/D-) are not
+  matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`
   for double-clicks. Dialogs opened from a canvas press must focus on a timer (see `ui/dialogs.tsx`).
 - Browser checks: `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from
   the console only shares module instances with the app right after a page reload.
-- KiCad schematic export and KiCad import; multi-unit symbols; multi-sheet UI
-- JLCPCB placement rotation: built-in footprints use the pin-1-top-left convention, imported ones use
-  EasyEDA's own zero orientation; no per-footprint rotation correction is applied in the CPL yet
+- KiCad schematic export and KiCad import; multi-unit symbols
+- JLCPCB placement: rotations are checked against EasyEDA drawings but no assembly order has been placed
+- EasyEDA throttles bursts (403) after some tens of requests; the app then uses the jlcsearch cache
 - Digi-Key / Mouser providers (need the user's API keys); circuit simulation; desktop packaging
 - Decided by the user on 2026-12-06: this software is for their OWN USE ONLY, not to be shared or
   published. That is why the EasyEDA-based part import and the verbatim fixtures in

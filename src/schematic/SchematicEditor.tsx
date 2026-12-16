@@ -11,6 +11,7 @@ import { clickCount, useViewport } from '../ui/viewport';
 import { askText, isTyping, toast } from '../ui/dialogs';
 import { applyMove, componentBBox, hitTest, itemsInBox, planMove, sheetBBox, tidyWires, type MovePlan } from './schgeom';
 import { ComponentView, LabelView } from './render';
+import { SheetTabs } from './SheetTabs';
 import { Icon } from '../ui/icons';
 
 interface WireDraft {
@@ -676,6 +677,7 @@ export function SchematicEditor() {
             {box && <rect className="rubber" x={box.x1} y={box.y1} width={box.x2 - box.x1} height={box.y2 - box.y1} />}
           </g>
         </svg>
+        <SheetTabs />
         <div className="canvas-hint">
           <span>{hint}</span>
           <span className="coords">

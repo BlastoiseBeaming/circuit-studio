@@ -8,6 +8,7 @@
 // local geometry already mirrored in X and its layers swapped to the back.
 import type { BoardComponent, FootprintDef, FpGraphic, OutlinePath, Pad, Project } from '../core/types';
 import { arcFromBulge, normDeg, rotatePt } from '../core/geom';
+import { placedGraphics } from '../core/labels';
 import { copperLayers, isSlot } from '../core/shapes';
 import { findFootprint } from '../library';
 
@@ -96,7 +97,7 @@ function footprintBlock(c: BoardComponent, fp: FootprintDef, netCode: Map<string
   out.push(`    (attr ${fp.smd ? 'smd' : 'through_hole'}${c.dnp ? ' dnp' : ''})`);
 
   let hasRef = false, hasVal = false;
-  for (const g of fp.graphics) {
+  for (const g of placedGraphics(c, fp)) {
     const layer = layerOf(g.layer);
     if (g.kind === 'text') {
       const isRef: boolean = g.text.includes('%R') && !hasRef;
@@ -228,10 +229,11 @@ export function exportKicadPcb(project: Project): KicadExport {
     for (let i = 0; i < z.pts.length; i += 2) xy.push(`(xy ${n(z.pts[i])} ${n(z.pts[i + 1])})`);
     const clearance = z.clearance ?? board.rules.clearance;
     out.push(`  (zone (net ${netCode.get(z.net) ?? 0}) (net_name ${q(z.net)}) (layer "${z.layer}") (tstamp ${uuid()}) (hatch edge 0.5)`);
-    // "connect_pads yes" is a solid connection, matching how pours are filled here.
-    out.push(`    (connect_pads yes (clearance ${n(clearance)}))`);
+    // "yes" is a solid connection; without a word KiCad gives every pad relief spokes.
+    const join = z.relief === 'none' ? ' yes' : z.relief === 'all' ? '' : ' thru_hole_only';
+    out.push(`    (connect_pads${join} (clearance ${n(clearance)}))`);
     out.push(`    (min_thickness ${n(Math.max(board.rules.minTrackWidth, 0.15))}) (filled_areas_thickness no)`);
-    out.push('    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))');
+    out.push('    (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.5))');
     out.push(`    (polygon (pts ${xy.join(' ')}))`);
     out.push('  )');
   }

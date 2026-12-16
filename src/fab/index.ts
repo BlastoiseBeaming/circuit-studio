@@ -10,6 +10,7 @@ import { type BomRow, bomCsv, generateBom, isLcscSku, naturalCompare } from './b
 import { fabFrame, outlineUsable } from './coords';
 import { cplCsv, generateCpl } from './cpl';
 import { drillHoles, excellon } from './drill';
+import type { Turns } from './orientation';
 import { type FabContext, type Placed, layerSpecs, plotLayer } from './gerber';
 
 export interface FabFile {
@@ -27,6 +28,7 @@ export interface FabPackage {
 export { type BomRow, generateBom, bomCsv } from './bom';
 export { type CplRow, generateCpl, cplCsv, placementRotation } from './cpl';
 export { type FabFrame, fabFrame } from './coords';
+export { lookUpTurns, turnsNeeded, type Turns } from './orientation';
 export { type TextStrokes, footprintTextStrokes, boardTextStrokes, footprintText, MASK_EXPANSION, NPTH_MASK_OVERSIZE, EDGE_WIDTH } from './gerber';
 
 /** Project name made safe for a file name. */
@@ -92,8 +94,12 @@ function designWarnings(ctx: FabContext, bom: BomRow[]): void {
   if (noSku) warnings.push(`${noSku} of ${bom.length} BOM line(s) have no LCSC part number; JLCPCB assembly needs one for every part it places.`);
 }
 
-/** Every Gerber, drill, BOM and placement file for the board. */
-export function generateFab(project: Project): FabPackage {
+/**
+ * Every Gerber, drill, BOM and placement file for the board. `turns` is what
+ * lookUpTurns found; without it, parts whose rotation depends on the exact part
+ * number are listed in the warnings.
+ */
+export function generateFab(project: Project, turns?: Turns): FabPackage {
   const warnings: string[] = [];
   const board = project.board;
   const base = fileBase(project.name);
@@ -141,11 +147,15 @@ export function generateFab(project: Project): FabPackage {
 
   // Assembly files.
   const bom = generateBom(project);
-  const cpl = generateCpl(project);
+  const cpl = generateCpl(project, turns);
   files.push({ name: `${base}-BOM.csv`, content: bomCsv(bom), description: `Bill of materials, ${bom.length} line(s) (JLCPCB format)` });
   files.push({ name: `${base}-CPL.csv`, content: cplCsv(cpl), description: `Component placement, ${cpl.length} SMD part(s) (JLCPCB format)` });
 
   designWarnings(ctx, bom);
+  const unsure = cpl.filter((r) => r.unconfirmed).map((r) => r.designator);
+  if (unsure.length) {
+    warnings.push(`Rotation not confirmed for ${list(unsure, 20)}: there is no supplier part number to check it against, or the supplier draws it too differently to compare. If JLCPCB assembles the board, compare pin 1 and polarity of these parts in its placement preview before paying.`);
+  }
   return { files, warnings };
 }
 
