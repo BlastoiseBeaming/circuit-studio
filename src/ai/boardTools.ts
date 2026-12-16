@@ -3,7 +3,8 @@
 // editor itself uses.
 import type Anthropic from '@anthropic-ai/sdk';
 import type { BoardComponent, CopperLayer, OutlinePath, Project, Zone } from '../core/types';
-import { copperItems, analyzeConnectivity, courtyardBBox, runDrc, syncBoard } from '../core/board';
+import { copperItems, analyzeConnectivity, courtyardBBox, syncBoard } from '../core/board';
+import { DRIFT_CODES, runDrc } from '../core/drc';
 import { copperLayers, primBBox } from '../core/shapes';
 import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, pointInPoly, rectOutline, rotatePt } from '../core/geom';
 import { buildNetlist } from '../core/netlist';
@@ -196,7 +197,7 @@ const inward = (ref: string): string => `${ref} opens onto the board, not over a
 /** What is wrong with where this part sits, in words. */
 function placementProblems(p: Project, ref: string): string[] {
   const c = boardPart(p, ref);
-  const out = runDrc(p).filter((v) => v.code !== 'unrouted' && v.ids?.includes(c.id)).map((v) => v.message);
+  const out = runDrc(p).filter((v) => v.code !== 'unrouted' && !DRIFT_CODES.has(v.code) && v.ids?.includes(c.id)).map((v) => v.message);
   if (!isOnBoard(p, c)) out.unshift(`${ref} is outside the board outline`);
   if (opensOntoBoard(p, c)) out.unshift(inward(ref));
   return [...new Set(out)].slice(0, 12);
@@ -577,7 +578,7 @@ export const boardHandlers: Record<string, Handler> = {
     const parked = parkedParts(p), missing = missingParts(p);
     // A part still parked beside the board fails every edge test; say it once instead.
     const ids = new Set(p.board.components.filter((c) => parked.includes(c.ref)).map((c) => c.id));
-    const real = v.filter((x) => x.code !== 'unrouted' && !x.ids?.some((id) => ids.has(id)));
+    const real = v.filter((x) => x.code !== 'unrouted' && x.code !== 'not-on-board' && (DRIFT_CODES.has(x.code) || !x.ids?.some((id) => ids.has(id))));
     const facing = p.board.components.filter((c) => opensOntoBoard(p, c)).map((c) => inward(c.ref));
     const unrouted = v.filter((x) => x.code === 'unrouted').map((x) => x.message.replace(/^Unrouted: /, ''));
     const at = (x: (typeof v)[number]): string => (x.x === undefined ? x.message : `${x.message} (near ${mm(x.x)}, ${mm(x.y ?? 0)})`);

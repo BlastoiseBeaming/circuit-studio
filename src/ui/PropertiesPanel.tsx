@@ -345,6 +345,7 @@ function BoardSettings() {
         <Field label="Via drill"><NumInput value={board.rules.viaDrill} min={0.1} step={0.05} onCommit={(v) => rule('viaDrill', v)} /></Field>
         <Field label="Min drill"><NumInput value={board.rules.minDrill} min={0.1} step={0.05} onCommit={(v) => rule('minDrill', v)} /></Field>
         <Field label="Min ring" hint="Minimum copper ring around a hole"><NumInput value={board.rules.minAnnular} min={0.05} step={0.01} onCommit={(v) => rule('minAnnular', v)} /></Field>
+        <Field label="Hole spacing" hint="Minimum distance between the edges of two drilled holes"><NumInput value={board.rules.minHoleGap} min={0.1} step={0.05} onCommit={(v) => rule('minHoleGap', v)} /></Field>
       </div>
       <p className="muted small">Defaults suit JLCPCB and PCBWay standard 2-layer service.</p>
     </div>

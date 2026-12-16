@@ -5,7 +5,8 @@ import { sampleProject } from '../core/sample';
 import { newProject } from '../core/project';
 import { rectOutline } from '../core/geom';
 import { primGap, viaPrim } from '../core/shapes';
-import { analyzeConnectivity, copperItems, runDrc } from '../core/board';
+import { analyzeConnectivity, copperItems } from '../core/board';
+import { runDrc } from '../core/drc';
 import { autoroute } from './autoroute';
 
 const bare = (): Project =>

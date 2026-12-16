@@ -1,9 +1,10 @@
 // Tiny state containers. `doc` holds the project with undo/redo; `ui` holds
-// view state that is not part of the saved file.
+// view state that is not part of the saved file. Storing projects is the job of
+// vault.ts, which watches `doc`.
 import { useSyncExternalStore } from 'react';
 import { produce } from 'immer';
 import type { BoardLayer, CopperLayer, PartInfo, Project, Rot, Violation } from './types';
-import { newProject, normalizeProject } from './project';
+import { newProject } from './project';
 
 type Listener = () => void;
 
@@ -37,16 +38,16 @@ export function useStore<T, S>(store: Store<T>, selector: (s: T) => S): S {
 // ------------------------------------------------------------- document
 
 const HISTORY_LIMIT = 200;
-const STORAGE_KEY = 'circuit-studio.project';
 
 export class DocStore extends Store<Project> {
   private undoStack: Project[] = [];
   private redoStack: Project[] = [];
   /** Project as it was before the current drag / transient edit began. */
   private pending: Project | null = null;
-  private saveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Bumped whenever history depth changes, so toolbars can re-render. */
   historyVersion = 0;
+  /** Bumped when another project takes this one's place, so that long-running work can tell. */
+  generation = 0;
 
   /**
    * Apply an edit. A normal edit is one undo step. A `transient` edit (used
@@ -63,7 +64,6 @@ export class DocStore extends Store<Project> {
       this.pending = null;
     }
     this.state = after;
-    this.scheduleSave();
     this.emit();
   }
 
@@ -100,7 +100,6 @@ export class DocStore extends Store<Project> {
     this.redoStack.push(this.state);
     this.state = prev;
     this.historyVersion++;
-    this.scheduleSave();
     this.emit();
   }
 
@@ -111,7 +110,6 @@ export class DocStore extends Store<Project> {
     this.undoStack.push(this.state);
     this.state = next;
     this.historyVersion++;
-    this.scheduleSave();
     this.emit();
   }
 
@@ -121,37 +119,13 @@ export class DocStore extends Store<Project> {
     this.redoStack = [];
     this.pending = null;
     this.historyVersion++;
+    this.generation++;
     this.state = p;
-    this.scheduleSave();
     this.emit();
   }
-
-  private scheduleSave(): void {
-    if (typeof localStorage === 'undefined') return;
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
-      } catch {
-        // Storage full or unavailable: the explicit Save still works.
-      }
-    }, 400);
-  }
 }
 
-function loadSaved(): Project {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) return normalizeProject(JSON.parse(raw));
-    }
-  } catch {
-    // Corrupt autosave: start fresh rather than fail to open.
-  }
-  return newProject();
-}
-
-export const doc = new DocStore(loadSaved());
+export const doc = new DocStore(newProject());
 
 // ------------------------------------------------------------------- ui
 

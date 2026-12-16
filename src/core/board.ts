@@ -1,10 +1,10 @@
 // Board-side logic: syncing from the schematic, copper connectivity,
-// the ratsnest (connections still to route) and the design rule check.
-import type { Board, BoardComponent, CopperLayer, FootprintDef, Project, Violation } from './types';
+// the ratsnest (connections still to route). The design rule check is in drc.ts.
+import type { Board, BoardComponent, CopperLayer, FootprintDef, Project } from './types';
 import {
-  type BBox, bboxOverlap, fpToWorld, outlineBBox, outlineToPoly, pointInPoly, pointSegDist,
+  type BBox, bboxOverlap, fpToWorld, outlineBBox, outlineToPoly, pointSegDist,
 } from './geom';
-import { type Prim, copperLayers, footprintBBox, placedPads, primBBox, primGap, primSegGap, trackPrim, viaPrim } from './shapes';
+import { type Prim, copperLayers, footprintBBox, placedPads, primBBox, primGap, trackPrim, viaPrim } from './shapes';
 import { buildNetlist } from './netlist';
 import { pointInFill, zoneFills } from './zones';
 import { findFootprint } from '../library';
@@ -160,10 +160,10 @@ export function copperItems(project: Project): CopperItem[] {
   return items;
 }
 
-const sharesLayer = (a: CopperItem, b: CopperItem): boolean => a.layers.some((l) => b.layers.includes(l));
+export const sharesLayer = (a: CopperItem, b: CopperItem): boolean => a.layers.some((l) => b.layers.includes(l));
 
 /** Uniform grid over item bounding boxes, to find nearby pairs quickly. */
-function candidatePairs(items: CopperItem[], pad: number, visit: (a: CopperItem, b: CopperItem) => void): void {
+export function candidatePairs<T extends { bbox: BBox }>(items: T[], pad: number, visit: (a: T, b: T) => void): void {
   if (items.length < 2) return;
   const cell = 2.5;
   const grid = new Map<string, number[]>();
@@ -303,148 +303,11 @@ export function analyzeConnectivity(project: Project, prebuilt?: CopperItem[]): 
   return { items, ratsnest, cluster };
 }
 
-// --------------------------------------------------------------------- DRC
+// -------------------------------------------------------------- extents
 
 /** Board outline and cutouts as polygons. */
 export function boardPolygons(board: Board): { outline: number[]; cutouts: number[][] } {
   return { outline: outlineToPoly(board.outline, 0.02), cutouts: board.cutouts.map((c) => outlineToPoly(c, 0.02)) };
-}
-
-function gapToPolyEdges(prim: Prim, poly: number[]): number {
-  let best = Infinity;
-  const n = poly.length;
-  for (let i = 0; i < n; i += 2) {
-    const j = (i + 2) % n;
-    best = Math.min(best, primSegGap(prim, poly[i], poly[i + 1], poly[j], poly[j + 1]));
-  }
-  return best;
-}
-
-/**
- * Slack allowed before a rule counts as broken: half a micron. Imported
- * footprints carry coordinates rounded to 0.1 um, so an exact "0.200 mm gap"
- * can measure a hair under, and no fabricator works to that precision.
- */
-const TOL = 5e-4;
-
-export function runDrc(project: Project): Violation[] {
-  const out: Violation[] = [];
-  const board = project.board;
-  const rules = board.rules;
-  const items = copperItems(project);
-  const mm = (v: number) => `${Math.max(0, v).toFixed(3)} mm`;
-
-  // Copper to copper clearance, and shorts.
-  candidatePairs(items, rules.clearance, (a, b) => {
-    if (!sharesLayer(a, b)) return;
-    if (a.net && a.net === b.net) return;
-    if (a.kind === 'pad' && b.kind === 'pad' && a.id === b.id && a.key.split(':')[1] === b.key.split(':')[1]) return;
-    const gap = primGap(a.prim, b.prim);
-    if (gap >= rules.clearance - TOL) return;
-    const layer = a.layers.find((l) => b.layers.includes(l));
-    const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
-    if (gap <= 0.001) {
-      out.push({ severity: 'error', code: 'short', message: `Short: ${a.label} (${a.net || 'no net'}) touches ${b.label} (${b.net || 'no net'})`, x, y, layer, ids: [a.id, b.id] });
-    } else {
-      out.push({ severity: 'error', code: 'clearance', message: `Clearance ${mm(gap)} between ${a.label} and ${b.label} is below ${mm(rules.clearance)}`, x, y, layer, ids: [a.id, b.id] });
-    }
-  });
-
-  // Sizes.
-  for (const t of board.tracks) {
-    if (t.width < rules.minTrackWidth - TOL) {
-      out.push({ severity: 'error', code: 'track-width', message: `Track width ${mm(t.width)} on ${t.net || 'no net'} is below the ${mm(rules.minTrackWidth)} minimum`, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, layer: t.layer, ids: [t.id] });
-    }
-  }
-  for (const v of board.vias) {
-    if (v.drill < rules.minDrill - TOL) out.push({ severity: 'error', code: 'drill', message: `Via drill ${mm(v.drill)} is below the ${mm(rules.minDrill)} minimum`, x: v.x, y: v.y, ids: [v.id] });
-    const ring = (v.dia - v.drill) / 2;
-    if (ring < rules.minAnnular - TOL) out.push({ severity: 'error', code: 'annular', message: `Via annular ring ${mm(ring)} is below the ${mm(rules.minAnnular)} minimum`, x: v.x, y: v.y, ids: [v.id] });
-  }
-  for (const it of items) {
-    if (it.kind === 'pad' && it.drill !== undefined && it.drill < rules.minDrill - TOL) {
-      out.push({ severity: 'error', code: 'drill', message: `${it.label} drill ${mm(it.drill)} is below the ${mm(rules.minDrill)} minimum`, x: it.x, y: it.y, ids: [it.id] });
-    }
-  }
-  // Copper ring left around each plated pad hole (slots are checked along both axes).
-  for (const c of board.components) {
-    const fp = findFootprint(project, c.footprintId);
-    for (const pad of fp?.pads ?? []) {
-      if (pad.type !== 'thru' || !pad.drill) continue;
-      const long = Math.max(pad.w, pad.h), short = Math.min(pad.w, pad.h);
-      const ring = Math.min((short - pad.drill) / 2, (long - (pad.slotLength && pad.slotLength > pad.drill ? pad.slotLength : pad.drill)) / 2);
-      if (ring < rules.minAnnular - TOL) {
-        const p = fpToWorld(c, pad.x, pad.y);
-        out.push({ severity: 'error', code: 'annular', message: `${c.ref} pad ${pad.number} has a ${mm(ring)} copper ring around its hole, below the ${mm(rules.minAnnular)} minimum`, x: p.x, y: p.y, ids: [c.id] });
-      }
-    }
-  }
-
-  // A via on a solder pad drains the solder away down its hole. Large heat pads are the
-  // exception: vias belong there. The 0.05 mm lets a via touch the rim of its own pad.
-  const smdPads = items.filter((it) => it.kind === 'pad' && it.layers.length === 1 && Math.min(it.bbox.x2 - it.bbox.x1, it.bbox.y2 - it.bbox.y1) < 1.8);
-  for (const v of items) {
-    if (v.kind !== 'via') continue;
-    const pad = smdPads.find((it) => bboxOverlap(it.bbox, v.bbox, 0) && primGap(it.prim, { ...v.prim, r: (v.drill ?? 0) / 2 }) < -0.05);
-    if (pad) out.push({ severity: 'warning', code: 'via-in-pad', message: `Via in pad ${pad.label}: solder can run down the hole and leave a weak joint. Move it off the pad, or have the via filled`, x: v.x, y: v.y, ids: [v.id, pad.id] });
-  }
-
-  // Board edge.
-  const { outline, cutouts } = boardPolygons(board);
-  if (outline.length >= 6) {
-    for (const it of items) {
-      const inside = pointInPoly(it.x, it.y, outline) && !cutouts.some((c) => pointInPoly(it.x, it.y, c));
-      if (!inside) {
-        out.push({ severity: 'error', code: 'outside-board', message: `${it.label} is outside the board outline`, x: it.x, y: it.y, layer: it.layers[0], ids: [it.id] });
-        continue;
-      }
-      let gap = gapToPolyEdges(it.prim, outline);
-      for (const c of cutouts) gap = Math.min(gap, gapToPolyEdges(it.prim, c));
-      if (gap < rules.edgeClearance - TOL) {
-        out.push({ severity: 'error', code: 'edge-clearance', message: `${it.label} is ${mm(gap)} from the board edge, below ${mm(rules.edgeClearance)}`, x: it.x, y: it.y, layer: it.layers[0], ids: [it.id] });
-      }
-    }
-  }
-
-  // Overlapping parts on the same side.
-  const boxes = board.components.map((c) => ({ c, b: courtyardBBox(c, findFootprint(project, c.footprintId)) }));
-  for (let i = 0; i < boxes.length; i++) {
-    for (let j = i + 1; j < boxes.length; j++) {
-      const A = boxes[i], B = boxes[j];
-      if (A.c.side !== B.c.side) continue;
-      const ox = Math.min(A.b.x2, B.b.x2) - Math.max(A.b.x1, B.b.x1);
-      const oy = Math.min(A.b.y2, B.b.y2) - Math.max(A.b.y1, B.b.y1);
-      if (ox > 0.01 && oy > 0.01) {
-        out.push({ severity: 'warning', code: 'courtyard', message: `${A.c.ref} and ${B.c.ref} overlap`, x: (Math.max(A.b.x1, B.b.x1) + Math.min(A.b.x2, B.b.x2)) / 2, y: (Math.max(A.b.y1, B.b.y1) + Math.min(A.b.y2, B.b.y2)) / 2, ids: [A.c.id, B.c.id] });
-      }
-    }
-  }
-
-  // Unrouted connections.
-  const conn = analyzeConnectivity(project, items);
-  for (const r of conn.ratsnest) {
-    out.push({ severity: 'error', code: 'unrouted', message: `Unrouted: ${r.net} between ${r.from} and ${r.to}`, x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 });
-  }
-
-  // Pours that ended up with no copper at all.
-  if (board.zones.length) {
-    const fills = zoneFills(project);
-    for (const z of board.zones) {
-      if ((fills.get(z.id) ?? []).length) continue;
-      out.push({
-        severity: 'warning', code: 'zone-empty',
-        message: `Copper zone on ${z.layer} for net ${z.net || '(none)'} has no copper: nothing on that net lies inside it`,
-        x: z.pts[0], y: z.pts[1], layer: z.layer, ids: [z.id],
-      });
-    }
-  }
-
-  // Copper whose net no longer exists on any pad.
-  const padNets = new Set(items.filter((i) => i.kind === 'pad' && i.net).map((i) => i.net));
-  for (const t of board.tracks) {
-    if (t.net && !padNets.has(t.net)) out.push({ severity: 'warning', code: 'stale-net', message: `Track belongs to net ${t.net}, which no longer has any pads`, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, layer: t.layer, ids: [t.id] });
-  }
-  return out;
 }
 
 /** Courtyard extent of a placed part; falls back to pads + drawings. */

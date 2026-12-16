@@ -1,13 +1,18 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { doc, ui, useDoc, useStore, useUi, type SidePanel, type View } from './core/store';
 import { runErc } from './core/netlist';
-import { runDrc } from './core/board';
+import { runDrc } from './core/drc';
 import { newProject, normalizeProject, serializeProject } from './core/project';
+import { vault } from './core/browserVault';
+import { isBlank } from './core/vault';
+import type { Project } from './core/types';
 import { sampleProject } from './core/sample';
 import { SchematicEditor } from './schematic/SchematicEditor';
 import { LibraryPanel } from './ui/LibraryPanel';
 import { PropertiesPanel } from './ui/PropertiesPanel';
 import { ChecksPanel } from './ui/ChecksPanel';
+import { ProjectsDialog } from './ui/ProjectsDialog';
+import { SaveStatus } from './ui/SaveStatus';
 import { askConfirm, DialogHost, downloadBlob, isTyping, pickFile, safeFileName, toast } from './ui/dialogs';
 import { Icon } from './ui/icons';
 
@@ -46,17 +51,51 @@ function useChecks(): void {
   }, [project, view]);
 }
 
+/** Nothing is lost by leaving this project, or the person accepts that. */
+async function mayLeave(): Promise<boolean> {
+  await vault.flush();
+  if (!vault.unsaved || isBlank(doc.get())) return true;
+  return askConfirm({
+    title: 'This project is not saved', danger: true, okLabel: 'Leave it',
+    message: `"${doc.get().name}" could not be stored in this browser (${vault.state.get().problem ?? 'unknown reason'}). If you go on, the latest changes are lost. Cancel and use File > Save to file to keep them.`,
+  });
+}
+
+/** Show another project. The one that was open stays in the browser, and the message says so. */
+async function show(p: Project, said: string): Promise<void> {
+  if (!(await mayLeave())) return;
+  const before = doc.get(), kept = !isBlank(before) && !vault.unsaved;
+  await vault.open(p);
+  ui.patch({ ...FRESH_VIEW, sheetId: doc.get().sheets[0].id });
+  toast(kept ? `${said} "${before.name}" is kept under File > Projects.` : said, 'ok');
+}
+
+const FRESH_VIEW = { selection: [], highlightNet: null, schTool: 'select', placing: null, pcbTool: 'select', drc: [] } as const satisfies Partial<ReturnType<typeof ui.get>>;
+
 async function openProject(): Promise<void> {
   const file = await pickFile('.json,.circuit,application/json');
   if (!file) return;
+  let p: Project;
   try {
-    const p = normalizeProject(JSON.parse(await file.text()));
-    doc.load(p);
-    ui.patch({ sheetId: p.sheets[0].id, selection: [], highlightNet: null });
-    toast(`Opened ${p.name}`, 'ok');
+    p = normalizeProject(JSON.parse(await file.text()));
   } catch (err) {
     toast(`Could not open that file: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    return;
   }
+  await show(p, `Opened ${p.name}.`);
+}
+
+/** Open a project that is kept in this browser. */
+async function openStored(id: string, name: string): Promise<boolean> {
+  if (!(await mayLeave())) return false;
+  const r = await vault.openStored(id);
+  if (!r.ok) {
+    toast(r.reason === 'in-use' ? `"${name}" is open in another tab. Use that tab, or close it first.` : r.reason === 'damaged' ? `"${name}" could not be read. Save it to a file to keep what is there.` : `"${name}" is no longer stored in this browser.`, 'error');
+    return false;
+  }
+  ui.patch({ ...FRESH_VIEW, sheetId: doc.get().sheets[0].id });
+  toast(`Opened ${name}.`, 'ok');
+  return true;
 }
 
 function saveProject(): void {
@@ -64,17 +103,9 @@ function saveProject(): void {
   downloadBlob(`${safeFileName(p.name)}.circuit.json`, serializeProject(p), 'application/json');
 }
 
-async function replaceProject(make: () => ReturnType<typeof newProject>, what: string): Promise<void> {
-  const cur = doc.get();
-  const hasWork = cur.sheets.some((s) => s.components.length > 0) || cur.board.tracks.length > 0;
-  if (hasWork && !(await askConfirm({ title: what, message: 'This replaces the project that is open now. Save it first if you want to keep it.', okLabel: what, danger: true }))) return;
-  const p = make();
-  doc.load(p);
-  ui.patch({ sheetId: p.sheets[0].id, selection: [], highlightNet: null, view: 'schematic' });
-}
-
 function FileMenu() {
   const [open, setOpen] = useState(false);
+  const [projects, setProjects] = useState(false);
   useEffect(() => {
     if (!open) return;
     const close = () => setOpen(false);
@@ -91,13 +122,16 @@ function FileMenu() {
       <button className="btn ghost" onPointerDown={(e) => e.stopPropagation()} onClick={() => setOpen((o) => !o)}>File</button>
       {open && (
         <div className="menu">
-          {item('New project', 'file', () => void replaceProject(() => newProject(), 'New project'))}
-          {item('Open…', 'folder', () => void openProject(), 'Ctrl+O')}
+          {item('New project', 'file', () => void show(newProject(), 'Started a new project.').then(() => ui.patch({ view: 'schematic' })))}
+          {item('Projects…', 'list', () => setProjects(true))}
+          <div className="menu-sep" />
+          {item('Open file…', 'folder', () => void openProject(), 'Ctrl+O')}
           {item('Save to file', 'save', saveProject, 'Ctrl+S')}
           <div className="menu-sep" />
-          {item('Load demo: 555 blinker', 'play', () => void replaceProject(sampleProject, 'Load demo'))}
+          {item('Load demo: 555 blinker', 'play', () => void show(sampleProject(), 'Loaded the demo.').then(() => ui.patch({ view: 'schematic' })))}
         </div>
       )}
+      {projects && <ProjectsDialog onOpen={openStored} onClose={() => setProjects(false)} />}
     </div>
   );
 }
@@ -198,7 +232,7 @@ export function App() {
       <footer className="statusbar">
         <span>{status || 'Ready'}</span>
         <span className="spacer" />
-        <span className="muted">Saved automatically in this browser. Use File → Save to keep a copy.</span>
+        <SaveStatus onSaveFile={saveProject} />
       </footer>
       <DialogHost />
     </div>

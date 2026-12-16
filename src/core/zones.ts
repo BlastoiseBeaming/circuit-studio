@@ -190,7 +190,9 @@ function fillOne(project: Project, zone: Zone, boardArea: Paths, items: Obstacle
     if (outer.length < 6) continue;
     const holesOut = ex.holes.map(fromPath).filter((h) => h.length >= 6);
     // An island touching nothing on its own net is dead copper: drop it.
-    const live = mine.some((it) => pointInPoly(it.x, it.y, outer) && !holesOut.some((h) => pointInPoly(it.x, it.y, h)));
+    const inside = (x: number, y: number) => pointInPoly(x, y, outer) && !holesOut.some((h) => pointInPoly(x, y, h));
+    // A track feeds the pour if its middle or either end is in it.
+    const live = mine.some((it) => inside(it.x, it.y) || (!it.pad && it.prim.pts.length === 4 && (inside(it.prim.pts[0], it.prim.pts[1]) || inside(it.prim.pts[2], it.prim.pts[3]))));
     if (live) out.push([outer, ...holesOut]);
   }
   return out;

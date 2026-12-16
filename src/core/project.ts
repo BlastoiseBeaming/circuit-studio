@@ -11,6 +11,7 @@ export const DEFAULT_RULES: DesignRules = {
   viaDrill: 0.3,
   minDrill: 0.2,
   minAnnular: 0.13,
+  minHoleGap: 0.25,
   edgeClearance: 0.3,
   netWidths: {},
 };

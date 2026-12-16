@@ -2,7 +2,7 @@
 // bill of materials.
 import { useEffect, useMemo, useState } from 'react';
 import { doc, ui, useDoc, useUi } from '../core/store';
-import { runDrc } from '../core/board';
+import { DRIFT_CODES, runDrc } from '../core/drc';
 import { runErc } from '../core/netlist';
 import { withZoneFills } from '../core/zones';
 import { downloadBlob, toast } from '../ui/dialogs';
@@ -58,7 +58,8 @@ export function FabView() {
 
   const ercErrors = erc.filter((v) => v.severity === 'error').length;
   const unrouted = drc.filter((v) => v.code === 'unrouted').length;
-  const drcErrors = drc.filter((v) => v.severity === 'error' && v.code !== 'unrouted').length;
+  const drift = drc.filter((v) => v.severity === 'error' && DRIFT_CODES.has(v.code)).length;
+  const drcErrors = drc.filter((v) => v.severity === 'error' && v.code !== 'unrouted' && !DRIFT_CODES.has(v.code)).length;
   const hasParts = project.board.components.length > 0;
   const base = fileBase(project.name);
   const priced = bom.filter((r) => r.sku).length;
@@ -71,7 +72,9 @@ export function FabView() {
     if (picking) return;
     setPicking(true);
     try {
+      const project = doc.generation;
       const r = await pickParts(doc.get(), jlcProvider.search);
+      if (doc.generation !== project) return;
       let n = 0;
       if (r.picked.length) doc.update((d) => { n = applyPicks(d, r.picked); });
       setReport(r);
@@ -121,6 +124,7 @@ export function FabView() {
           <h3>Ready to order?</h3>
           <Ready ok={hasParts} label="Board has parts" detail={hasParts ? `${project.board.components.length} placed` : 'Open the PCB tab and update it from the schematic.'} onFix={() => ui.patch({ view: 'pcb' })} />
           <Ready ok={ercErrors === 0} label="Schematic check" detail={ercErrors ? `${ercErrors} error${ercErrors === 1 ? '' : 's'} in the schematic` : 'no errors'} onFix={() => ui.patch({ view: 'schematic', panel: 'checks' })} />
+          {hasParts && <Ready ok={drift === 0} label="Board matches the schematic" detail={drift ? `${drift} difference${drift === 1 ? '' : 's'}: the schematic was changed after the board. Open the PCB tab and use Update from schematic` : 'every part and connection agrees'} onFix={() => ui.patch({ view: 'pcb', panel: 'checks' })} />}
           <Ready ok={unrouted === 0} label="Routing" detail={unrouted ? `${unrouted} connection${unrouted === 1 ? '' : 's'} still not routed` : 'every connection is routed'} onFix={() => ui.patch({ view: 'pcb', panel: 'checks' })} />
           <Ready ok={drcErrors === 0} label="Design rules" detail={drcErrors ? `${drcErrors} clearance or size error${drcErrors === 1 ? '' : 's'}` : 'no errors'} onFix={() => ui.patch({ view: 'pcb', panel: 'checks' })} />
           {pkg.warnings.map((w, i) => (

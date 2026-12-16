@@ -24,6 +24,7 @@ import type { CopperLayer, Project, Track, Via } from '../core/types';
 import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyArea } from '../core/geom';
 import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trackPrim, viaPrim } from '../core/shapes';
 import { analyzeConnectivity, copperItems, type CopperItem, type RatLine } from '../core/board';
+import { boardHoles } from '../core/drc';
 import { pointInFill, zoneFills } from '../core/zones';
 import { findFootprint } from '../library';
 
@@ -265,6 +266,21 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const owners = new Map<number, Int32Array>(widths.map((w) => [w, new Int32Array(plane * L)]));
   // viaOwner[cell]: the same, for the larger footprint of a via through every layer.
   const viaOwner = new Int32Array(plane);
+  // holeNear[cell]: 1 where the hole of a new via would come too close to one already there, be it
+  // of the same net. The router's own vias are marked 2 so that they can be taken off again.
+  const holeNear = new Uint8Array(plane);
+  const keepHoleGap = (hole: Prim, as: 1 | 2) => {
+    const reach = rules.minHoleGap + rules.viaDrill / 2;
+    const b = primBBox(hole);
+    const i0 = Math.max(0, Math.ceil((b.x1 - reach - x0) / g)), i1 = Math.min(W - 1, Math.floor((b.x2 + reach - x0) / g));
+    const j0 = Math.max(0, Math.ceil((b.y1 - reach - y0) / g)), j1 = Math.min(H - 1, Math.floor((b.y2 + reach - y0) / g));
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const at = j * W + i;
+        if (holeNear[at] === 0 && primPointGap(hole, cx(i), cy(j)) < reach - 5e-4) holeNear[at] = as;
+      }
+    }
+  };
   const claim = (arr: Int32Array, at: number, id: number) => {
     const cur = arr[at];
     if (cur === 0) arr[at] = id;
@@ -315,6 +331,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     }
   }
 
+  for (const h of boardHoles(project)) keepHoleGap(h.prim, 1);
+
   // Pours are refilled after every route. Relief spokes make no difference to what is connected
   // and take time to work out, so the working copy has solid ones.
   let work: Project = { ...project, board: { ...board, zones: board.zones.map((z) => ({ ...z, relief: 'none' as const })) } };
@@ -334,9 +352,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const relay = () => {
     for (const [w, o] of owners) o.set(fixedOwners.get(w)!);
     viaOwner.set(fixedViaOwner);
+    for (let c = 0; c < plane; c++) if (holeNear[c] === 2) holeNear[c] = 0;
     for (const rt of routes) {
       for (const t of rt.tracks) addObstacle(trackPrim(t), t.net, [t.layer]);
-      for (const v of rt.vias) addObstacle(viaPrim(v), v.net, layers);
+      for (const v of rt.vias) {
+        addObstacle(viaPrim(v), v.net, layers);
+        keepHoleGap({ pts: [v.x, v.y], r: v.drill / 2 }, 2);
+      }
     }
     work = { ...project, board: { ...board, tracks: [...board.tracks, ...routes.flatMap((rt) => rt.tracks)], vias: [...board.vias, ...routes.flatMap((rt) => rt.vias)] } };
     items = copperItems(work);
@@ -605,8 +627,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const fixedNeckOwner = fixedOwners.get(nw)!;
     const open = (at: number) => self[at] !== 0 || passable(owner, at) || (inNeckZone[at % plane] === 1 && passable(neckOwner, at));
     const openFixed = (at: number) => self[at] !== 0 || passable(fixedOwner, at) || (inNeckZone[at % plane] === 1 && passable(fixedNeckOwner, at));
-    const viaOk = (c: number) => viaOwner[c] === 0 || viaOwner[c] === id;
-    const viaOkFixed = (c: number) => fixedViaOwner[c] === 0 || fixedViaOwner[c] === id;
+    const viaOk = (c: number) => (viaOwner[c] === 0 || viaOwner[c] === id) && holeNear[c] === 0;
+    // Only other nets are ripped up, so a hole of the same net in the way counts as fixed.
+    const viaOkFixed = (c: number) => (fixedViaOwner[c] === 0 || fixedViaOwner[c] === id) && (holeNear[c] === 0 || (holeNear[c] === 2 && viaOwner[c] !== 0 && viaOwner[c] !== id));
     const ti = (r.x2 - x0) / g, tj = (r.y2 - y0) / g;
     const h = (i: number, j: number) => {
       const dx = Math.abs(i - ti), dy = Math.abs(j - tj);
@@ -824,6 +847,15 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         opts.trace?.(`${r.net} ${r.from} > ${r.to}: dropped, the via at (${v.x},${v.y}) would be ${primGap(vp, hit.prim).toFixed(3)} mm from ${hit.label} (${hit.net || 'no net'})`);
       }
     }
+    // Two layer changes within one route can still land next to each other.
+    for (let a = 0; clean && a < newVias.length; a++) {
+      for (let b = a + 1; b < newVias.length; b++) {
+        if (Math.hypot(newVias[a].x - newVias[b].x, newVias[a].y - newVias[b].y) - rules.viaDrill >= rules.minHoleGap - tol) continue;
+        clean = false;
+        opts.trace?.(`${r.net} ${r.from} > ${r.to}: dropped, two of its vias would be too close together at (${newVias[a].x},${newVias[a].y})`);
+        break;
+      }
+    }
     if (!clean || (!newTracks.length && !newVias.length)) {
       result.failed.push({ net: r.net, from: r.from, to: r.to });
       continue;
@@ -835,7 +867,10 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     work = { ...work, board: { ...work.board, tracks: [...work.board.tracks, ...newTracks], vias: [...work.board.vias, ...newVias] } };
     items = copperItems(work);
     for (const t of newTracks) addObstacle(trackPrim(t), t.net, [t.layer]);
-    for (const v of newVias) addObstacle(viaPrim(v), v.net, layers);
+    for (const v of newVias) {
+      addObstacle(viaPrim(v), v.net, layers);
+      keepHoleGap({ pts: [v.x, v.y], r: v.drill / 2 }, 2);
+    }
     for (const q of [...newTracks, ...newVias]) laid.add(q.id);
     poursStale = board.zones.length > 0;
   }

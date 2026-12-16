@@ -2,6 +2,8 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { doc, ui } from './core/store';
+import { startVault } from './core/browserVault';
+import { toast } from './ui/dialogs';
 import './styles.css';
 
 // Development aid: lets the browser console (and automated checks) reach the
@@ -10,8 +12,12 @@ if (import.meta.env.DEV) {
   (window as unknown as { __circuit: unknown }).__circuit = { doc, ui };
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+// The project comes out of the browser's database first, so the app never shows an empty one by mistake.
+void startVault().then((note) => {
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+  if (note) toast(note, 'error');
+});

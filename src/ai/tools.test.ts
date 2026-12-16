@@ -562,3 +562,16 @@ describe('board hand-off', () => {
     expect((await executeTool('add_copper_pour', { net: 'GND', layer: 'In1.Cu' }, ctx)).content).toMatch(/no In1.Cu/);
   });
 });
+
+describe('when the person opens another project', () => {
+  it('writes nothing into it, not even from a tool that was already waiting', async () => {
+    await call('add_component', { device: 'R', value: '1k' });
+    doc.load(newProject('another'));
+    const out = await executeTool('add_component', { device: 'R', value: '2k' }, ctx);
+    expect(out.isError).toBe(true);
+    expect(out.content).toMatch(/opened another project/);
+    const block = await executeTool('place_block', { block: 'ldo_ams1117' }, ctx);
+    expect(block.isError).toBe(true);
+    expect(doc.get().sheets[0].components).toEqual([]);
+  });
+});

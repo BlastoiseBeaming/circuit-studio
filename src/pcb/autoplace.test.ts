@@ -4,7 +4,8 @@ import type { BoardComponent, OutlinePath, Project } from '../core/types';
 import { sampleProject } from '../core/sample';
 import { newProject } from '../core/project';
 import { circleOutline, fpToWorld, outlineBBox, outlineToPoly, pointInPoly, rectOutline } from '../core/geom';
-import { analyzeConnectivity, courtyardBBox, runDrc } from '../core/board';
+import { analyzeConnectivity, courtyardBBox } from '../core/board';
+import { DRIFT_CODES, runDrc } from '../core/drc';
 import { addComponent } from '../core/build';
 import { placedPads } from '../core/shapes';
 import { findFootprint } from '../library';
@@ -32,9 +33,9 @@ const place = (p: Project, opts = {}): { p: Project; r: ReturnType<typeof autopl
 const box = (p: Project, c: BoardComponent) => courtyardBBox(c, findFootprint(p, c.footprintId));
 const byRef = (p: Project, ref: string): BoardComponent => p.board.components.find((c) => c.ref === ref)!;
 
-/** DRC findings that are about where the parts are, not about missing tracks. */
+/** DRC findings that are about where the parts are, not about missing tracks, labels or how these boards were put together. */
 const placementFaults = (p: Project): string[] =>
-  runDrc(p).filter((v) => v.code !== 'unrouted').map((v) => v.message);
+  runDrc(p).filter((v) => v.code !== 'unrouted' && v.code !== 'silk-on-pad' && !DRIFT_CODES.has(v.code)).map((v) => v.message);
 
 /** Every point round the edge of the box, and its middle, is inside the outline. */
 function expectInside(p: Project, ref: string): void {

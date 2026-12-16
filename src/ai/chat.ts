@@ -4,6 +4,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { doc, Store } from '../core/store';
 import { describeCall, executeTool, newToolContext, TOOLS } from './tools';
+import { projectGone } from './toolkit';
 
 export const MODELS = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', note: 'Best balance for design work' },
@@ -174,6 +175,11 @@ export async function sendMessage(text: string, settings: AiSettings): Promise<v
   try {
     let jsonRetries = 0;
     for (let step = 0; step < MAX_STEPS; step++) {
+      // Another project on screen means this turn's work has lost its subject.
+      if (projectGone(ctx)) {
+        push({ role: 'notice', tone: 'info', text: 'Stopped, because another project was opened. What was done so far is in the project it was asked for.' });
+        break;
+      }
       const stream = client.beta.messages.stream(
         {
           model: settings.model,
@@ -256,8 +262,9 @@ export async function sendMessage(text: string, settings: AiSettings): Promise<v
     else if (history[history.length - 1]?.role === 'user' && history.length === historyMark) history.length = historyMark - 1;
   } finally {
     // Everything the assistant changed in this turn becomes one undo step.
-    doc.commit();
-    if (ctx.changed) patchItem(assistantId, (i) => ({ ...i, changed: true }));
+    const gone = projectGone(ctx);
+    if (!gone) doc.commit();
+    if (ctx.changed && !gone) patchItem(assistantId, (i) => ({ ...i, changed: true }));
     chat.set((s) => ({
       ...s,
       busy: false,

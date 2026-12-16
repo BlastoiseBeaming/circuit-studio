@@ -12,6 +12,8 @@ export const num = (description: string) => ({ type: 'number', description });
 export const obj = (properties: Record<string, unknown>, required: string[] = []): Schema => ({ type: 'object', properties, required, additionalProperties: false });
 
 export interface ToolContext {
+  /** Which project this turn works on (DocStore.generation). */
+  project: number;
   sheetId: string;
   /** Set once any tool has edited the design in this turn. */
   changed: boolean;
@@ -20,14 +22,18 @@ export interface ToolContext {
 }
 
 export function newToolContext(): ToolContext {
-  return { sheetId: ui.get().sheetId, changed: false, cursor: null };
+  return { project: doc.generation, sheetId: ui.get().sheetId, changed: false, cursor: null };
 }
 
 /** A problem the model can act on. Its message is passed on as it is. */
 export class ToolError extends Error {}
 
+/** The person opened another project since the turn began: nothing more may be written. */
+export const projectGone = (ctx: ToolContext): boolean => doc.generation !== ctx.project;
+
 /** Change the design. The chat loop commits everything from one turn as one undo step. */
 export function edit(ctx: ToolContext, fn: (d: Project) => void): void {
+  if (projectGone(ctx)) throw new ToolError('The person opened another project while this was running, so nothing was changed.');
   doc.update(fn, { transient: true });
   ctx.changed = true;
 }

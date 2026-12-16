@@ -97,7 +97,9 @@ export function PartsPanel() {
   const place = async (r: PartResult) => {
     setImporting(r.id);
     try {
+      const project = doc.generation;
       const cad = await fetchLcscPart(r.id);
+      if (doc.generation !== project) return;
       doc.update((d) => {
         d.symbols[cad.symbol.id] = cad.symbol;
         d.footprints[cad.footprint.id] = cad.footprint;

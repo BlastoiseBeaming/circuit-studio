@@ -3,7 +3,8 @@ import { produce } from 'immer';
 import type { Project } from '../core/types';
 import { sampleProject } from '../core/sample';
 import { rectOutline } from '../core/geom';
-import { analyzeConnectivity, runDrc } from '../core/board';
+import { analyzeConnectivity } from '../core/board';
+import { runDrc } from '../core/drc';
 import { applyLayout, autolayout, betterLayout, isComplete, layoutOnce, type LayoutResult } from './autolayout';
 import { layoutInBackground, placeInBackground, routeInBackground } from './background';
 

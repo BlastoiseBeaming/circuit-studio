@@ -7,6 +7,8 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 
 - `npm run dev` — dev server on http://127.0.0.1:5173 (also serves the `/api/fetch` proxy)
 - `npm test` — unit tests (vitest, node environment, `src/**/*.test.ts`)
+- `npm run test:ui` — click-through tests in the installed Edge (`e2e/`, Playwright; own server on port
+  5199, no outside network, the Anthropic API is played by a script). `UI_BROWSER=chrome` for Chrome.
 - `npm run typecheck` — `tsc --noEmit`
 
 ## Conventions (read `src/core/types.ts` first — it is the source of truth)
@@ -23,6 +25,11 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
   (point / segment / convex polygon inflated by a radius). Clearance, hit-testing and plotting use it.
 - The project is immutable plain JSON. Edit only through `doc.update(draft => ...)` in `src/core/store.ts`
   (immer); that is what gives undo/redo. Use `{ transient: true }` while dragging, then `doc.commit()`.
+- Projects are stored by `src/core/vault.ts` (rules, tested without a browser) and `browserVault.ts`
+  (IndexedDB, Web Locks, page events): one record per project, one tab per project. To show another
+  project go through `vault.open` / `vault.openStored`, never `doc.load`. Work that waits for something
+  (network, workers) must check `doc.generation` or the board before it writes: the person may have
+  opened another project meanwhile.
 - Build designs through `src/core/build.ts` (`addComponent`, `connectPinToNet`, ...) so hand-placed and
   AI-placed parts are made the same way.
 - Diodes and LEDs: pin / pad 1 is the **cathode** (KiCad convention).
@@ -30,18 +37,28 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 
 ## Layout
 
-- `src/core` — types, geometry, store, netlist + ERC, board sync + ratsnest + DRC, sample project
+- `src/core` — types, geometry, store, project storage, netlist + ERC, board sync + ratsnest, DRC
+  (`drc.ts`), sample project
 - `src/library` — built-in symbols, parametric footprints (with 3D solids), device catalog
 - `src/schematic`, `src/pcb`, `src/view3d` — the three editors / viewers
 - `src/fab` — Gerber, drill, BOM, pick-and-place
 - `src/parts` — supplier search and CAD import
 - `src/ai` — assistant chat and design tools
 - `src/ui` — shared widgets
+- `e2e` — click-through tests
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-15. `npm test`: 428 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-16. `npm test`: 465 passing,
+`npm run test:ui`: 15 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
+- DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
+  every connection, so a schematic edit used to leave a stale board that passed every check), hole to
+  hole spacing (`rules.minHoleGap`, kept by the router too), copper across unplated holes, loose track
+  ends and vias, printing over pads or under parts. A net that was only renamed is not a difference.
+- Project storage (2026-12-16): File > Projects lists everything kept in the browser; opening or
+  starting a project keeps the one that was open; a project is open in one tab at a time; a failed save
+  shows in the status bar and is retried; unsaved work is copied to localStorage as the page closes
 - Built-in library: ~65 symbols, ~90 parametric footprints with 3D solids (`src/library`). The RP2040
   pinout and the QFN-56 / SOIC-8 / SOT-23 / SOT-223 / 0603 / header footprints were cross-checked
   against supplier data (`parts.test.ts`, "built-in library cross-check").
@@ -81,7 +98,8 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-15. `n
   C485916; pinout, dividers, current limit and land pattern checked against TI datasheet SLVSEA3F),
   TPS54202 buck converter (imports C191884, values checked against the TI datasheet figures), two
   LDOs, indicator LED. Tools are tested offline
-  (`tools.test.ts`); the live API call path has NOT been exercised because that needs the user's key.
+  (`tools.test.ts`) and the chat loop against a scripted API (`e2e/assistant.spec.ts`); a live model has
+  NOT been tried because that needs the user's key.
 
 - End-to-end test case (`src/examples/dualUsbC.ts`): a 5 V supply with two power-only USB-C inputs
   and automatic failover. The schematic is drawn through the assistant's tools, the board is placed

@@ -376,6 +376,8 @@ export interface DesignRules {
   minDrill: number;
   /** Minimum copper ring around a plated hole. */
   minAnnular: number;
+  /** Minimum distance between the edges of two drilled holes. */
+  minHoleGap: number;
   /** Minimum copper distance from the board edge. */
   edgeClearance: number;
   /** Per-net default track widths, e.g. { GND: 0.5 }. */

@@ -15,6 +15,7 @@
 import type { CopperLayer, Project } from '../core/types';
 import { rectOutline } from '../core/geom';
 import { uid } from '../core/ids';
+import { applyLabels, tidyLabels } from '../core/labels';
 
 export type ToolCall = (name: string, input?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
@@ -158,4 +159,5 @@ export function layOutDualUsbCBoard(d: Project): void {
   text('+5V', 40.6, 22.0, 0.9);
   text('5V OUT 2A', 36.5, 26.4, 1.0);
   text('DUAL USB-C FAILOVER', 34.0, 29.6, 1.0);
+  applyLabels(d, tidyLabels(d));
 }
