@@ -19,6 +19,7 @@ import { FINE_PITCH_RULES, tooFineForRules } from '../pcb/autoroute';
 import { applyLayout } from '../pcb/autolayout';
 import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
 import { edit, type Handler, num, obj, str, ToolError } from './toolkit';
+import { arrangeLoose } from './draw';
 
 export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
@@ -227,7 +228,9 @@ function selfCrossing(pts: number[]): boolean {
 // -------------------------------------------------------------- handlers
 
 export const boardHandlers: Record<string, Handler> = {
-  update_board(_input, ctx) {
+  async update_board(_input, ctx) {
+    // The placer reads from the drawing which capacitor belongs to which chip, so that comes first.
+    await arrangeLoose(ctx);
     let report = { added: [] as string[], updated: [] as string[], removed: [] as string[], warnings: [] as string[] };
     edit(ctx, (d) => {
       report = syncBoard(d);

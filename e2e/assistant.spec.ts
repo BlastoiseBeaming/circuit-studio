@@ -54,17 +54,22 @@ const ask = async (page: Page, text: string) => {
 
 test('builds what it is asked for, shows it, and undoes it in one click', async ({ app }) => {
   const sent = await script(app, [
-    () => reply([{ type: 'text', text: 'I will add a regulator.' }, { type: 'tool_use', id: 'a', name: 'place_block', input: { block: 'ldo_ams1117', params: { vout: '3.3' } } }], 'tool_use'),
+    () => reply([{ type: 'text', text: 'I will add a regulator.' }, { type: 'tool_use', id: 'a', name: 'place_block', input: { block: 'ldo_ams1117', params: { vout: '3.3' } } }, { type: 'tool_use', id: 'a2', name: 'place_block', input: { block: 'led_indicator', params: { from_net: '+3V3' } } }], 'tool_use'),
     () => reply([{ type: 'tool_use', id: 'b', name: 'get_design', input: {} }, { type: 'tool_use', id: 'c', name: 'add_component', input: { device: 'no-such-part' } }], 'tool_use'),
     () => reply([{ type: 'text', text: '**Done.** Connect +5V and check the capacitor rating.' }], 'end_turn'),
   ]);
   await openChat(app);
   await ask(app, 'Give me 3.3 V from 5 V');
   await expect(app.locator('.chat-msg.assistant').last()).toContainText('Connect +5V and check the capacitor rating.');
-  await expect(app.locator('.chat-tool.ok')).toHaveCount(2);
+  await expect(app.locator('.chat-tool.ok')).toHaveCount(3);
   await expect(app.locator('.chat-tool.error')).toHaveCount(1);
-  expect((await project(app)).sheets[0].components.filter((c) => !c.ref.startsWith('#')).length).toBe(3);
+  expect((await project(app)).sheets[0].components.filter((c) => !c.ref.startsWith('#')).length).toBe(5);
   await expect(app.locator('.sch-ref', { hasText: 'U1' })).toBeVisible();
+  // It is drawn when the turn ends: resistor and LED meet in a wire instead of two tags of one name,
+  // and the regulator's output runs to the resistor.
+  await expect(app.getByRole('button', { name: /Undo/ }).last()).toBeVisible();
+  await expect(app.locator('.sch-label')).toHaveCount(1);
+  await expect(app.locator('.sch-power-val', { hasText: '+3V3' })).toHaveCount(1);
 
   // The results went back to the model, errors marked as such, and the history stayed in order.
   expect(sent).toHaveLength(3);

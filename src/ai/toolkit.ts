@@ -17,12 +17,16 @@ export interface ToolContext {
   sheetId: string;
   /** Set once any tool has edited the design in this turn. */
   changed: boolean;
+  /** References of the parts added in this turn, by sheet. */
+  made: Map<string, Set<string>>;
+  /** Sheets whose new parts still lie about unarranged, each pin with a name tag. */
+  loose: Set<string>;
   /** Where the next automatically placed part goes. */
   cursor: { x0: number; x: number; y: number; rowH: number } | null;
 }
 
 export function newToolContext(): ToolContext {
-  return { project: doc.generation, sheetId: ui.get().sheetId, changed: false, cursor: null };
+  return { project: doc.generation, sheetId: ui.get().sheetId, changed: false, made: new Map(), loose: new Set(), cursor: null };
 }
 
 /** A problem the model can act on. Its message is passed on as it is. */

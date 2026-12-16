@@ -4,7 +4,7 @@
 import { memo } from 'react';
 import type { NetLabel, Rot, SchComponent, SymbolDef, SymPin, SymShape } from '../core/types';
 import { rotatePt, schDir, schToWorld } from '../core/geom';
-import { dirText, dirVec, symbolBBox } from './schgeom';
+import { dirText, dirVec, fieldPositions, symbolBBox } from './schgeom';
 
 function arcPath(cx: number, cy: number, r: number, a0: number, a1: number): string {
   let sweep = (((a1 - a0) % 360) + 360) % 360;
@@ -101,59 +101,6 @@ function pinTexts(c: Pick<SchComponent, 'x' | 'y' | 'rot' | 'mirror'>, sym: Symb
   return out;
 }
 
-interface FieldPos {
-  x: number;
-  y: number;
-  anchor: 'start' | 'middle' | 'end';
-}
-
-/** Where the reference and value go: on a side of the body that has no pins. */
-function fieldPositions(c: Pick<SchComponent, 'x' | 'y' | 'rot' | 'mirror' | 'unit'>, sym: SymbolDef): { ref: FieldPos; value: FieldPos } {
-  const lb = symbolBBox(sym, c.unit ?? 1, false);
-  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
-  for (const [x, y] of [[lb.x1, lb.y1], [lb.x2, lb.y1], [lb.x2, lb.y2], [lb.x1, lb.y2]] as const) {
-    const p = schToWorld(c, x, y);
-    x1 = Math.min(x1, p.x);
-    y1 = Math.min(y1, p.y);
-    x2 = Math.max(x2, p.x);
-    y2 = Math.max(y2, p.y);
-  }
-  const sides = { top: false, bottom: false, left: false, right: false };
-  for (const p of sym.pins) {
-    const dir = schDir(c, p.dir);
-    // A pin pointing down toward the body sits on the top side, and so on.
-    if (dir === 270) sides.top = true;
-    else if (dir === 90) sides.bottom = true;
-    else if (dir === 0) sides.left = true;
-    else sides.right = true;
-  }
-  const cx = (x1 + x2) / 2;
-  const cy = (y1 + y2) / 2;
-  if (sym.power) {
-    // Power ports show only their net name, beyond the far end of the symbol.
-    const far = Math.abs(cy - c.y) >= Math.abs(cx - c.x);
-    if (far) {
-      const below = cy > c.y;
-      const pos: FieldPos = { x: c.x, y: below ? y2 + 1.1 : y1 - 1.0, anchor: 'middle' };
-      return { ref: pos, value: pos };
-    }
-    const right = cx > c.x;
-    const pos: FieldPos = { x: right ? x2 + 0.6 : x1 - 0.6, y: cy, anchor: right ? 'start' : 'end' };
-    return { ref: pos, value: pos };
-  }
-  if (!sides.top && !sides.bottom) {
-    return { ref: { x: cx, y: y1 - 1.0, anchor: 'middle' }, value: { x: cx, y: y2 + 1.2, anchor: 'middle' } };
-  }
-  if (!sides.right) {
-    return { ref: { x: x2 + 0.9, y: cy - 0.9, anchor: 'start' }, value: { x: x2 + 0.9, y: cy + 0.9, anchor: 'start' } };
-  }
-  if (!sides.left) {
-    return { ref: { x: x1 - 0.9, y: cy - 0.9, anchor: 'end' }, value: { x: x1 - 0.9, y: cy + 0.9, anchor: 'end' } };
-  }
-  // Pins all round: tuck the fields outside the top-left and bottom-left corners.
-  return { ref: { x: x1, y: y1 - 1.0, anchor: 'start' }, value: { x: x1, y: y2 + 1.2, anchor: 'start' } };
-}
-
 export interface ComponentViewProps {
   comp: SchComponent;
   symbol: SymbolDef | undefined;
@@ -213,11 +160,13 @@ export const ComponentView = memo(function ComponentView({ comp, symbol, selecte
 export const LabelView = memo(function LabelView({ label, selected, highlighted }: { label: NetLabel; selected?: boolean; highlighted?: boolean }) {
   const t = dirText(label.rot);
   const d = dirVec(label.rot);
-  const x = label.x + d.x * 0.7;
-  const y = label.y + d.y * 0.7;
+  // Written above the wire it names, or continuing from the end of one.
+  const over = label.over && label.rot === 0;
+  const x = over ? label.x + 0.2 : label.x + d.x * 0.7;
+  const y = over ? label.y - 0.95 : label.y + d.y * 0.7;
   return (
     <g className={`sch-label${selected ? ' selected' : ''}${highlighted ? ' hl' : ''}`}>
-      <circle cx={label.x} cy={label.y} r={0.22} />
+      {!over && <circle cx={label.x} cy={label.y} r={0.22} />}
       <text fontSize={1.3} textAnchor={t.anchor} dominantBaseline="central" transform={`translate(${x} ${y}) rotate(${t.rotate})`}>
         {label.name}
       </text>

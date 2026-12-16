@@ -6,6 +6,7 @@ import { autoplace, type AutoplaceOptions, type AutoplaceResult } from './autopl
 import { ARRANGEMENTS, autolayout, betterLayout, isComplete, LAYOUT_BUDGET, type LayoutOptions, type LayoutResult } from './autolayout';
 import { autoroute, type AutorouteOptions, type AutorouteResult } from './autoroute';
 import type { LayoutJob, LayoutReply } from './layoutWorker';
+import { arrangedSheet, type ArrangedSheet, type ArrangeOptions } from '../schematic/arrange';
 
 function inWorker<T>(job: LayoutJob, signal: AbortSignal | undefined, onBetter: (r: AutorouteResult) => void, stopped: () => T): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -36,6 +37,12 @@ export async function routeInBackground(project: Project, opts: Omit<AutorouteOp
   if (typeof Worker === 'undefined') return autoroute(project, opts);
   let best: AutorouteResult = { tracks: [], vias: [], routed: 0, failed: [], timedOut: true };
   return inWorker<AutorouteResult>({ kind: 'route', project, opts }, signal, (r) => { best = r; }, () => ({ ...best, timedOut: true }));
+}
+
+/** Arrange and wire a schematic sheet. Null when there is nothing to arrange. */
+export async function arrangeInBackground(project: Project, sheetId: string, opts: ArrangeOptions = {}): Promise<ArrangedSheet | null> {
+  if (typeof Worker === 'undefined') return arrangedSheet(project, sheetId, opts);
+  return inWorker<ArrangedSheet | null>({ kind: 'arrange', project, sheetId, opts }, undefined, () => undefined, () => null);
 }
 
 export async function placeInBackground(project: Project, opts: AutoplaceOptions = {}): Promise<AutoplaceResult> {

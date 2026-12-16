@@ -135,6 +135,8 @@ export interface NetLabel {
   y: number;
   name: string;
   rot: Rot;
+  /** Written above the horizontal wire it names instead of at the end of one (only with rot 0). */
+  over?: boolean;
 }
 
 /** Explicit connection dot where two wires cross. */

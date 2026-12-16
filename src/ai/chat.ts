@@ -2,7 +2,8 @@
 // browser. The key is read from this browser's storage and sent only to the
 // Anthropic API.
 import Anthropic from '@anthropic-ai/sdk';
-import { doc, Store } from '../core/store';
+import { doc, Store, ui } from '../core/store';
+import { arrangeLoose } from './draw';
 import { describeCall, executeTool, newToolContext, TOOLS } from './tools';
 import { projectGone } from './toolkit';
 
@@ -46,9 +47,9 @@ export function saveSettings(s: AiSettings): void {
 export const SYSTEM_PROMPT = `You are the design assistant inside Circuit Studio, an application for drawing circuit schematics and laying out printed circuit boards. You work for the person using the app: answer their electronics questions, and when they ask for circuitry or a board, build it on their schematic and lay out the PCB with the tools.
 
 How the schematic works here
-- Parts are connected by net name. Calling connect puts a short wire stub and a label on each pin; every pin and label with the same net name is one electrical net, and nets with different names are not connected, however alike they sound: a block that expects +5V gets nothing from a connector that delivers VBUS. Pass matching net names when placing blocks. Supply rails (GND, +3V3, +5V, VBUS and similar) are drawn as power symbols automatically.
+- You connect parts by net name; the drawing is done for you. While you work, every pin just carries a name tag, and when you finish, the parts you added are arranged and joined by wires (arrange_schematic does it earlier). So never tell the person that the circuit has only labels or that they must wire it. Every pin with the same net name is one electrical net, and nets with different names are not connected, however alike they sound: a block that expects +5V gets nothing from a connector that delivers VBUS. Pass matching net names when placing blocks. Supply rails (GND, +3V3, +5V, VBUS and similar) are drawn as power symbols automatically.
 - Pins are always addressed by pin NUMBER, as REF.PIN (for example U1.8), never by pin name.
-- New parts are placed in free space automatically; the person can rearrange them afterwards.
+- New parts are placed in free space automatically. Parts that were there before stay where they are, unless the person asks to have the whole sheet arranged.
 
 How to work
 - Start by calling get_design so you know what is already there, and reuse existing nets and parts where it makes sense.
@@ -250,6 +251,15 @@ export async function sendMessage(text: string, settings: AiSettings): Promise<v
       if (signal.aborted) break;
       chat.patch({ activity: 'Thinking…' });
       if (step === MAX_STEPS - 1) push({ role: 'notice', tone: 'info', text: 'Stopped after many steps. Say "continue" if there is more to do.' });
+    }
+    if (ctx.loose.size && !signal.aborted && !projectGone(ctx)) {
+      chat.patch({ activity: 'Arranging and wiring the schematic…' });
+      try {
+        await arrangeLoose(ctx);
+        ui.patch({ fit: Date.now() });
+      } catch {
+        // The circuit is complete without it, only less pretty.
+      }
     }
   } catch (err) {
     if (signal.aborted) {

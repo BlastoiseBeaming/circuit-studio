@@ -49,8 +49,8 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-16. `npm test`: 465 passing,
-`npm run test:ui`: 15 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-16. `npm test`: 509 passing,
+`npm run test:ui`: 16 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -63,6 +63,13 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   pinout and the QFN-56 / SOIC-8 / SOT-23 / SOT-223 / 0603 / header footprints were cross-checked
   against supplier data (`parts.test.ts`, "built-in library cross-check").
 - Schematic editor: place, wire, labels, power ports, drag with attached wires, copy/paste, undo
+- Schematic arranger (`src/schematic/arrange.ts`, 2026-12-16): places the parts of a sheet readably and
+  draws the wires, in a worker (`arrangeInBackground`). It returns nothing unless the netlist is the
+  same pin for pin and name for name. Grounds, supplies of big chips and links between blocks stay
+  names. Runs by itself when an assistant turn ends and before `update_board` (`src/ai/draw.ts`; only
+  parts added in that turn unless asked for everything), and from the "Arrange and wire" button.
+  `detach.ts` takes one pin off a drawn net. The board placer reads capacitor-to-chip ownership from
+  the drawing, edge to edge: after changing the arranger, re-measure layouts (4 of 16 seeds complete).
 - PCB editor: placement, 45-degree routing with vias, layers, outline editing with arcs and cutouts,
   DXF outline import (`src/pcb/dxf.ts`), measure, live clearance warning, DRC markers, silkscreen text
   drawn with the same stroke font as the Gerbers (`src/core/strokeFont.ts`)
@@ -98,8 +105,9 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   C485916; pinout, dividers, current limit and land pattern checked against TI datasheet SLVSEA3F),
   TPS54202 buck converter (imports C191884, values checked against the TI datasheet figures), two
   LDOs, indicator LED. Tools are tested offline
-  (`tools.test.ts`) and the chat loop against a scripted API (`e2e/assistant.spec.ts`); a live model has
-  NOT been tried because that needs the user's key.
+  (`tools.test.ts`) and the chat loop against a scripted API (`e2e/assistant.spec.ts`). First live run by the
+  user on 2026-12-16 (5 V to 3.3 V switching supply with LED and board): worked, they missed wires in
+  the schematic, which led to the arranger.
 
 - End-to-end test case (`src/examples/dualUsbC.ts`): a 5 V supply with two power-only USB-C inputs
   and automatic failover. The schematic is drawn through the assistant's tools, the board is placed
@@ -110,7 +118,7 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   not part of the software and stay out of the repository). Open the project with `File > Open`.
   Its passives are generic values with no LCSC part numbers yet, so the BOM is not order-ready.
 
-Done on 2026-12-15 (work queue agreed with the user; item 6 is still partly open):
+Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
    are tied to the chip supply pin they serve, read from schematic proximity; connectors with a front
    go flush to an edge, `edgeSpots`; `opensOntoBoard` catches ones nobody could plug into). Board
@@ -134,14 +142,13 @@ Done on 2026-12-15 (work queue agreed with the user; item 6 is still partly open
    turn. A 0.4 mm pitch chip needs clearance 0.15 / track 0.2 (`FINE_PITCH_RULES`, tool
    `set_design_rules`). `autolayout.ts` = place + route over several seeds, best kept; `background.ts`
    runs placing, routing and layout in web workers (several arrangements at once) with a Stop button.
-6. [~] Editor: movable / hideable part labels and `tidyLabels` (`src/core/labels.ts`; everything that
+6. [x] Editor: movable / hideable part labels and `tidyLabels` (`src/core/labels.ts`; everything that
    draws a footprint goes through `placedGraphics`), pour corners, sheet tabs + `use_sheet` tool.
-   NOT done: assistant schematics drawn with wires instead of net labels.
-Skipped because they need the user: first live assistant run (API key), opening exports in KiCad
+   Assistant schematics are drawn with wires since 2026-12-16.
+Skipped because they need the user: opening exports in KiCad
 or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
-- The assistant draws schematics with net labels, not wires
 - Auto-layout knows nothing about heat, noise or current paths; differential pairs (USB D+/D-) are not
   matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`

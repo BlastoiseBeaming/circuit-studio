@@ -1,7 +1,7 @@
 // Geometry for the schematic editor: bounding boxes, hit-testing, and the
 // plan for what moves along when the selection is dragged.
 import type { NetLabel, Project, Rot, SchComponent, Sheet, SymbolDef, SymShape } from '../core/types';
-import { type BBox, bboxValid, emptyBBox, growBBox, pointSegDist, ptKey, rotatePt, schToWorld } from '../core/geom';
+import { type BBox, bboxValid, emptyBBox, growBBox, pointOnSeg, pointSegDist, ptKey, rotatePt, samePt, schDir, schToWorld } from '../core/geom';
 import { componentPins } from '../core/netlist';
 import { findSymbol } from '../library';
 
@@ -31,7 +31,7 @@ export function symbolBBox(sym: SymbolDef, unit = 1, withPins = false): BBox {
   return b;
 }
 
-function toWorldBBox(c: SchComponent, b: BBox): BBox {
+export function toWorldBBox(c: SchComponent, b: BBox): BBox {
   const out = emptyBBox();
   for (const [x, y] of [[b.x1, b.y1], [b.x2, b.y1], [b.x2, b.y2], [b.x1, b.y2]] as const) {
     const p = schToWorld(c, x, y);
@@ -46,8 +46,79 @@ export function componentBBox(project: Pick<Project, 'symbols'>, c: SchComponent
   return toWorldBBox(c, symbolBBox(sym, c.unit ?? 1, withPins));
 }
 
+export interface FieldPos {
+  x: number;
+  y: number;
+  anchor: 'start' | 'middle' | 'end';
+}
+
+/** Where the reference and value go: on a side of the body that has no pins. */
+export function fieldPositions(c: Pick<SchComponent, 'x' | 'y' | 'rot' | 'mirror' | 'unit'>, sym: SymbolDef): { ref: FieldPos; value: FieldPos } {
+  const lb = symbolBBox(sym, c.unit ?? 1, false);
+  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+  for (const [x, y] of [[lb.x1, lb.y1], [lb.x2, lb.y1], [lb.x2, lb.y2], [lb.x1, lb.y2]] as const) {
+    const p = schToWorld(c, x, y);
+    x1 = Math.min(x1, p.x);
+    y1 = Math.min(y1, p.y);
+    x2 = Math.max(x2, p.x);
+    y2 = Math.max(y2, p.y);
+  }
+  const sides = { top: false, bottom: false, left: false, right: false };
+  for (const p of sym.pins) {
+    const dir = schDir(c, p.dir);
+    // A pin pointing down toward the body sits on the top side, and so on.
+    if (dir === 270) sides.top = true;
+    else if (dir === 90) sides.bottom = true;
+    else if (dir === 0) sides.left = true;
+    else sides.right = true;
+  }
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+  if (sym.power) {
+    // Power ports show only their net name, beyond the far end of the symbol.
+    const far = Math.abs(cy - c.y) >= Math.abs(cx - c.x);
+    if (far) {
+      const below = cy > c.y;
+      const pos: FieldPos = { x: c.x, y: below ? y2 + 1.1 : y1 - 1.0, anchor: 'middle' };
+      return { ref: pos, value: pos };
+    }
+    const right = cx > c.x;
+    const pos: FieldPos = { x: right ? x2 + 0.6 : x1 - 0.6, y: cy, anchor: right ? 'start' : 'end' };
+    return { ref: pos, value: pos };
+  }
+  if (!sides.top && !sides.bottom) {
+    return { ref: { x: cx, y: y1 - 1.0, anchor: 'middle' }, value: { x: cx, y: y2 + 1.2, anchor: 'middle' } };
+  }
+  if (!sides.right) {
+    return { ref: { x: x2 + 0.9, y: cy - 0.9, anchor: 'start' }, value: { x: x2 + 0.9, y: cy + 0.9, anchor: 'start' } };
+  }
+  if (!sides.left) {
+    return { ref: { x: x1 - 0.9, y: cy - 0.9, anchor: 'end' }, value: { x: x1 - 0.9, y: cy + 0.9, anchor: 'end' } };
+  }
+  // Pins all round: tuck the fields outside the top-left and bottom-left corners.
+  return { ref: { x: x1, y: y1 - 1.0, anchor: 'start' }, value: { x: x1, y: y2 + 1.2, anchor: 'start' } };
+}
+
+/** The room the reference and value take up (approximate: the font is the browser's). */
+export function fieldBoxes(c: SchComponent, sym: SymbolDef): BBox[] {
+  const f = fieldPositions(c, sym);
+  const box = (p: FieldPos, text: string, size: number): BBox => {
+    const w = text.length * size * 0.62, h = size * 0.55;
+    const x1 = p.anchor === 'start' ? p.x : p.anchor === 'end' ? p.x - w : p.x - w / 2;
+    return { x1, y1: p.y - h, x2: x1 + w, y2: p.y + h };
+  };
+  return sym.power ? [box(f.value, c.value, 1.2)] : [box(f.ref, c.ref, 1.3), box(f.value, c.value, 1.2)];
+}
+
 const LABEL_CHAR = 0.82;
+/** A label written above a horizontal wire, relative to its point (NetLabel.over). */
+export const overLabelBox = (name: string): BBox => ({ x1: 0, y1: -1.75, x2: Math.max(1, name.length * LABEL_CHAR) + 0.4, y2: -0.15 });
+
 export function labelBBox(l: NetLabel): BBox {
+  if (l.over && l.rot === 0) {
+    const b = overLabelBox(l.name);
+    return { x1: l.x, y1: l.y + b.y1, x2: l.x + b.x2, y2: l.y };
+  }
   const w = Math.max(1, l.name.length * LABEL_CHAR) + 1.0;
   const h = 0.9;
   switch (l.rot) {
@@ -64,6 +135,11 @@ export function sheetBBox(project: Pick<Project, 'symbols'>, sheet: Sheet): BBox
     const cb = componentBBox(project, c);
     growBBox(b, cb.x1, cb.y1);
     growBBox(b, cb.x2, cb.y2);
+    const sym = findSymbol(project, c.symbolId);
+    for (const t of sym ? fieldBoxes(c, sym) : []) {
+      growBBox(b, t.x1, t.y1);
+      growBBox(b, t.x2, t.y2);
+    }
   }
   for (const w of sheet.wires) {
     growBBox(b, w.x1, w.y1);
@@ -164,6 +240,13 @@ export function planMove(project: Pick<Project, 'symbols'>, sheet: Sheet, select
     use(w.x2, w.y2);
   }
   for (const c of sheet.components) if (!powerComp.get(c.id)) for (const p of pinsOf.get(c.id)!) use(p.x, p.y);
+
+  // A wire that ends partway along another one is held there as firmly as by a pin.
+  for (const w of sheet.wires) {
+    for (const [x, y] of [[w.x1, w.y1], [w.x2, w.y2]]) {
+      if (sheet.wires.some((o) => o !== w && !samePt(o.x1, o.y1, x, y) && !samePt(o.x2, o.y2, x, y) && pointOnSeg(x, y, o.x1, o.y1, o.x2, o.y2, 1e-3))) use(x, y);
+    }
+  }
 
   const addComp = (id: string) => {
     if (plan.comps.has(id)) return;

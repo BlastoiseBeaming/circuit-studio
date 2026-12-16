@@ -115,6 +115,24 @@ test('shows the board in 3D and exports a STEP file', async ({ app }) => {
   expect(readFileSync(await file.path(), 'utf8').slice(0, 13)).toBe('ISO-10303-21;');
 });
 
+test('arranges and wires a sheet at the press of a button, and undoes it in one step', async ({ app }) => {
+  await demo(app);
+  const before = await project(app);
+  const spots = (p: typeof before) => p.sheets[0].components.filter((c) => !c.ref.startsWith('#')).map((c) => `${c.ref} ${c.x},${c.y}`);
+  // Every pin has its own name tag at first.
+  await expect(app.locator('.sch-label', { hasText: 'TIMING' })).toHaveCount(4);
+  await app.getByRole('button', { name: 'Arrange and wire' }).click();
+  await expect(app.locator('.toast.ok', { hasText: 'Arranged and wired 9 parts' })).toBeVisible();
+  await expect(app.locator('.sch-label', { hasText: 'TIMING' })).toHaveCount(1);
+  await expect(app.locator('.checks-btn')).toHaveText(/No problems/);
+  expect(spots(await project(app))).not.toEqual(spots(before));
+  // The board knows nothing of it: same parts, same connections.
+  expect((await project(app)).board).toEqual(before.board);
+  await app.getByTitle('Undo (Ctrl+Z)').click();
+  expect(spots(await project(app))).toEqual(spots(before));
+  await expect(app.locator('.sch-label', { hasText: 'TIMING' })).toHaveCount(4);
+});
+
 test('opens every view and panel with an empty project', async ({ app }) => {
   for (const v of ['PCB', '3D', 'Fabrication', 'Schematic'] as const) {
     await tab(app, v);

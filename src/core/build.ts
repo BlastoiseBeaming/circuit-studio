@@ -83,8 +83,9 @@ export function connectPinToNet(
   if (!pin) throw new Error(`${comp.ref} has no pin ${pinNumber}`);
   const outward = ((pin.dir + 180) % 360) as Rot;
   const d = rotatePt(opts.stub ?? 2.54, 0, outward);
-  const ex = snap(pin.x + d.x, SCH_GRID / 2);
-  const ey = snap(pin.y + d.y, SCH_GRID / 2);
+  // Without a stub the name sits exactly on the pin.
+  const ex = opts.stub === 0 ? pin.x : snap(pin.x + d.x, SCH_GRID / 2);
+  const ey = opts.stub === 0 ? pin.y : snap(pin.y + d.y, SCH_GRID / 2);
   addWire(draft, sheet.id, pin.x, pin.y, ex, ey);
   const usePower = opts.style === 'power' || (opts.style !== 'label' && isPowerNetName(netName));
   if (usePower) {

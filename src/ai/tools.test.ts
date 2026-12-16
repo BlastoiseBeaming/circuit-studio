@@ -7,6 +7,7 @@ import { newProject } from '../core/project';
 import { buildNetlist, runErc } from '../core/netlist';
 import { findByRef } from '../core/build';
 import { findSymbol } from '../library';
+import { arrangeLoose } from './draw';
 import { executeTool, newToolContext, TOOLS, validateInput, type ToolContext } from './tools';
 import { BLOCKS, nearestStandard, tps2121Design, tps54202Design } from './blocks';
 
@@ -573,5 +574,65 @@ describe('when the person opens another project', () => {
     const block = await executeTool('place_block', { block: 'ldo_ams1117' }, ctx);
     expect(block.isError).toBe(true);
     expect(doc.get().sheets[0].components).toEqual([]);
+  });
+});
+
+describe('drawing the schematic', () => {
+  const drawn = () => {
+    const s = doc.get().sheets[0];
+    return { wires: s.wires.length, labels: s.labels.length };
+  };
+  const all = () => buildNetlist(doc.get()).netlist.nets.map((n) => `${n.name} ${n.pins.map((p) => `${p.ref}.${p.pin}`).join(' ')}`);
+
+  it('wires what was added when the turn ends, without changing a connection', async () => {
+    await call('place_block', { block: 'ldo_ams1117' });
+    await call('place_block', { block: 'led_indicator' });
+    expect(ctx.loose.size).toBe(1);
+    const before = all();
+    await arrangeLoose(ctx);
+    expect(ctx.loose.size).toBe(0);
+    expect(all()).toEqual(before);
+    // R and LED of the indicator meet in a wire now, not in two labels of the same name.
+    expect(doc.get().sheets[0].labels.filter((l) => l.name.endsWith('_LED'))).toHaveLength(1);
+    const now = doc.get();
+    await arrangeLoose(ctx);
+    expect(doc.get()).toBe(now);
+  });
+
+  it('goes on working on a drawn sheet: connect, disconnect, remove', async () => {
+    await call('place_block', { block: 'ldo_ams1117' });
+    await call('place_block', { block: 'led_indicator' });
+    const r = await call<{ arranged: number; joined_by_name: string[] }>('arrange_schematic');
+    expect(r.arranged).toBe(5);
+    const led = refOf('560');
+    const rail = netPins('+3V3');
+    expect(rail).toContain(`${led}.1`);
+    await call('disconnect', { pins: [`${led}.1`] });
+    expect(netPins('+3V3')).toEqual(rail.filter((x) => x !== `${led}.1`));
+    await call('connect', { net: '+5V', pins: [`${led}.1`] });
+    expect(netPins('+5V')).toContain(`${led}.1`);
+    const cap = netPins('+3V3').find((x) => x.startsWith('C'))!.split('.')[0];
+    await call('remove_component', { ref: cap });
+    expect(netPins('+3V3')).toEqual(rail.filter((x) => x !== `${led}.1` && !x.startsWith(`${cap}.`)));
+    expect(ctx.loose.size).toBe(1);
+    await arrangeLoose(ctx);
+    expect(netPins('+5V')).toContain(`${led}.1`);
+  });
+
+  it('leaves the person\'s own parts where they are unless told to arrange everything', async () => {
+    await call('place_block', { block: 'ldo_ams1117' });
+    doc.commit();
+    ctx = newToolContext();
+    expect((await executeTool('arrange_schematic', {}, ctx)).content).toMatch(/added no parts.*everything: true/);
+    const at = () => Object.fromEntries(doc.get().sheets[0].components.filter((c) => !c.ref.startsWith('#')).map((c) => [c.ref, [c.x, c.y]]));
+    const before = at();
+    await call('place_block', { block: 'led_indicator' });
+    await arrangeLoose(ctx);
+    expect(at()).toMatchObject(before);
+    const wires = drawn().wires;
+    const r = await call<{ arranged: number }>('arrange_schematic', { everything: true });
+    expect(r.arranged).toBe(5);
+    expect(at()).not.toMatchObject(before);
+    expect(wires).toBeGreaterThan(0);
   });
 });

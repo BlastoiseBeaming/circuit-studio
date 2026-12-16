@@ -11,7 +11,9 @@ import { analyzeConnectivity } from '../core/board';
 import { outlineBBox, pointOnSeg, ptKey, rotatePt, samePt, snap } from '../core/geom';
 import { uid } from '../core/ids';
 import { embedDefs, findFootprint, findSymbol, libraryDevices, searchDevices } from '../library';
-import { sheetBBox, symbolBBox, tidyWires } from '../schematic/schgeom';
+import { sheetBBox, symbolBBox } from '../schematic/schgeom';
+import { detachPin } from '../schematic/detach';
+import { addedParts, arrange, rewired } from './draw';
 import { applyPicks, pickParts } from '../parts/autopick';
 import { jlcProvider } from '../parts/jlcsearch';
 import { fetchLcscPart } from '../parts/easyeda';
@@ -134,6 +136,11 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
     }, ['kind']),
   },
   {
+    name: 'arrange_schematic',
+    description: 'Arrange the parts you added in this turn and draw the wires between them, so that the schematic reads like one drawn by hand: related parts together, supplies up, grounds down, neighbours joined by wires, and names kept for grounds, the supplies of big chips and connections between separate blocks. It changes no connection. This happens by itself when you finish, so call it only to see the result before going on, or with everything: true when the person asks to tidy, arrange or wire the whole sheet (that moves their own parts too).',
+    input_schema: obj({ everything: { type: 'boolean', description: 'Rearrange the whole sheet, including parts that were there before. Default false.' } }),
+  },
+  {
     name: 'run_checks',
     description: 'Run the electrical rule check on the schematic and return the problems found. Run this after making changes and fix what you caused.',
     input_schema: obj({}),
@@ -223,25 +230,6 @@ function locatePin(p: Project, text: string) {
 }
 
 const pinList = (sym: SymbolDef) => sym.pins.map((p) => ({ number: p.number, name: p.name === '~' ? '' : p.name, type: p.type }));
-
-/** Remove the stub wires, labels and power symbols hanging off one pin. */
-function clearPin(d: Project, sheet: Sheet, x: number, y: number): number {
-  let removed = 0;
-  const stubs = sheet.wires.filter((w) => samePt(w.x1, w.y1, x, y, 1e-3) || samePt(w.x2, w.y2, x, y, 1e-3));
-  for (const w of stubs) {
-    const fx = samePt(w.x1, w.y1, x, y, 1e-3) ? w.x2 : w.x1;
-    const fy = samePt(w.x1, w.y1, x, y, 1e-3) ? w.y2 : w.y1;
-    sheet.labels = sheet.labels.filter((l) => !samePt(l.x, l.y, fx, fy, 1e-3));
-    sheet.components = sheet.components.filter((c) => !(findSymbol(d, c.symbolId)?.power && samePt(c.x, c.y, fx, fy, 1e-3)));
-    sheet.wires = sheet.wires.filter((o) => o.id !== w.id);
-    removed++;
-  }
-  // A label or power symbol sitting directly on the pin.
-  sheet.labels = sheet.labels.filter((l) => !samePt(l.x, l.y, x, y, 1e-3));
-  sheet.components = sheet.components.filter((c) => !(findSymbol(d, c.symbolId)?.power && samePt(c.x, c.y, x, y, 1e-3)));
-  sheet.noConnects = sheet.noConnects.filter((n) => !samePt(n.x, n.y, x, y, 1e-3));
-  return removed;
-}
 
 function describeNets(p: Project, names: string[]): Record<string, string[]> {
   const { netlist } = buildNetlist(p);
@@ -367,6 +355,7 @@ const handlers: Record<string, Handler> = {
       });
       ref = c.ref;
     });
+    addedParts(ctx, [ref]);
     return { ref, value, footprint: footprintId ?? null, pins: pinList(sym), ...(warnings.length ? { import_warnings: warnings } : {}) };
   },
 
@@ -404,8 +393,9 @@ const handlers: Record<string, Handler> = {
           break;
         }
       }
-      if (!stub) throw new ToolError(`No clear space to attach a label to ${text}; the user will need to wire this pin by hand.`);
+      // With no room for a stub the name goes right on the pin.
       edit(ctx, (d) => connectPinToNet(d, sheet.id, comp.id, pin.pin.number, net, { stub }));
+      rewired(ctx, sheet.id, comp.ref);
       done.push(text);
     }
     return { net, connected: done, ...(skipped.length ? { skipped } : {}), net_now: describeNets(doc.get(), [net])[net], ...(isPowerNetName(net) ? {} : { note: 'Drawn as a net label.' }) };
@@ -417,9 +407,9 @@ const handlers: Record<string, Handler> = {
       const { comp, pin, sheet } = locatePin(doc.get(), text);
       edit(ctx, (d) => {
         const s = getSheet(d, sheet.id);
-        clearPin(d, s, pin.x, pin.y);
-        tidyWires(d, s);
+        detachPin(d, s, pin.x, pin.y);
       });
+      rewired(ctx, sheet.id, comp.ref);
       out.push(`${comp.ref}.${pin.pin.number}`);
     }
     return { disconnected: out };
@@ -436,6 +426,13 @@ const handlers: Record<string, Handler> = {
       out.push(text);
     }
     return { marked: out };
+  },
+
+  async arrange_schematic(input, ctx) {
+    const everything = input.everything === true;
+    if (!everything && !ctx.made.get(ctx.sheetId)?.size) throw new ToolError('You have added no parts to this sheet in this turn. Pass everything: true to rearrange the parts that were there before, if the person asked for that.');
+    const r = await arrange(ctx, ctx.sheetId, everything);
+    return r ?? { arranged: 0, note: 'There was nothing that could be rearranged without changing a connection.' };
   },
 
   use_sheet(input, ctx) {
@@ -484,10 +481,11 @@ const handlers: Record<string, Handler> = {
     const pins = componentPins(doc.get(), hit.comp);
     edit(ctx, (d) => {
       const s = getSheet(d, hit.sheet.id);
-      for (const p of pins) clearPin(d, s, p.x, p.y);
+      for (const p of pins) detachPin(d, s, p.x, p.y);
       s.components = s.components.filter((c) => c.id !== hit.comp.id);
-      tidyWires(d, s);
     });
+    rewired(ctx, hit.sheet.id, hit.comp.ref);
+    ctx.made.get(hit.sheet.id)?.delete(hit.comp.ref);
     return { removed: hit.comp.ref };
   },
 
@@ -537,6 +535,7 @@ const handlers: Record<string, Handler> = {
     }
     const r = result as unknown as ReturnType<typeof block.build>;
     if (ctx.cursor) ctx.cursor.y += snap(r.height + 16, 2.54);
+    addedParts(ctx, r.refs);
     const warnings = Object.values(parts).flatMap((p) => p.warnings ?? []);
     const now = doc.get();
     const hungry = unsuppliedNets(now).filter((e) => e.loads.some((q) => r.refs.includes(q.ref))).map((e) => e.net.name);
@@ -677,6 +676,7 @@ export function describeCall(name: string, input: unknown): string {
     case 'connect': return `Connecting ${Array.isArray(i.pins) ? i.pins.join(', ') : ''} to ${i.net ?? ''}`;
     case 'disconnect': return `Disconnecting ${Array.isArray(i.pins) ? i.pins.join(', ') : ''}`;
     case 'mark_no_connect': return `Marking ${Array.isArray(i.pins) ? i.pins.join(', ') : ''} as unused`;
+    case 'arrange_schematic': return 'Arranging and wiring the schematic';
     case 'use_sheet': return `Going to the sheet "${i.name ?? ''}"`;
     case 'edit_component': return `Editing ${i.ref ?? ''}`;
     case 'remove_component': return `Removing ${i.ref ?? ''}`;

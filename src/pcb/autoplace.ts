@@ -32,6 +32,7 @@ import { placedPads, primBBox } from '../core/shapes';
 import { isGroundNetName, isPowerNetName } from '../core/build';
 import { parsePassiveQuery } from '../parts/passives';
 import { findFootprint } from '../library';
+import { componentBBox } from '../schematic/schgeom';
 
 export interface AutoplaceOptions {
   /** Parts to place. Default: every part whose centre is outside the board outline. */
@@ -143,11 +144,13 @@ const SUPPLY_RE = /^(\+|V(BUS|CC|DD|IN|OUT|BAT|SYS|REF|PP))/i;
  * capacitor goes to follows the schematic, nearest first.
  */
 function assignBypass(project: Project, parts: Part[], netPads: { part: number; pad: number }[][], ground: boolean[], supply: boolean[]): void {
-  const drawn = new Map<string, { s: number; x: number; y: number }>();
-  project.sheets.forEach((sheet, s) => sheet.components.forEach((c) => drawn.set(c.ref, { s, x: c.x, y: c.y })));
+  const drawn = new Map<string, { s: number; b: BBox }>();
+  project.sheets.forEach((sheet, s) => sheet.components.forEach((c) => drawn.set(c.ref, { s, b: componentBBox(project, c) })));
+  // From edge to edge: the symbol of a big chip reaches far out from its centre.
   const apart = (a: string, b: string): number => {
     const p = drawn.get(a), q = drawn.get(b);
-    return !p || !q || p.s !== q.s ? 1e4 : Math.hypot(p.x - q.x, p.y - q.y);
+    if (!p || !q || p.s !== q.s) return 1e4;
+    return Math.hypot(Math.max(0, p.b.x1 - q.b.x2, q.b.x1 - p.b.x2), Math.max(0, p.b.y1 - q.b.y2, q.b.y1 - p.b.y2));
   };
   const caps: { i: number; pad: number; net: number; farads: number }[] = [];
   parts.forEach((p, i) => {
