@@ -11,7 +11,6 @@ import { findFootprint } from '../library';
 import { zoneFills } from '../core/zones';
 import { describeCall, executeTool, newToolContext, TOOLS, type ToolContext } from './tools';
 import { BOARD_TOOLS } from './boardTools';
-import { powerInductor } from '../examples/supplies';
 
 beforeAll(() => {
   vi.stubGlobal('fetch', async (input: string) => {
@@ -167,12 +166,6 @@ describe('a switching supply', () => {
       await call('connect', { net, pins: [`${j.ref}.1`] });
       await call('connect', { net: 'GND', pins: [`${j.ref}.2`] });
     }
-    // The block leaves the inductor open; the assistant would import a real one here.
-    const coil = buck.components.find((r) => /^L/.test(r))!;
-    doc.update((d) => {
-      d.footprints.L_4x4 = powerInductor(4);
-      d.sheets[0].components.find((c) => c.ref === coil)!.footprintId = 'L_4x4';
-    });
     const up = await call<{ size_that_fits_everything_mm: [number, number] }>('update_board');
     const [width, height] = up.size_that_fits_everything_mm;
     await call('set_board_outline', { shape: 'rectangle', width, height });
@@ -311,13 +304,19 @@ describe('board tools', () => {
     expect(moved.placed.map((m) => m.ref)).toEqual(['R2']);
   });
 
-  it('warn about tracks left behind by a moved part, and clear them', async () => {
+  it('take the tracks along when a part is moved, warn about those left behind otherwise, and clear them', async () => {
     await smallCircuit();
     await call('auto_place');
     await call('autoroute');
-    expect(doc.get().board.tracks.length).toBeGreaterThan(0);
-    const r = await call<{ routing?: string }>('place_part', { ref: 'R2', x: part('R2').x + 0.5, y: part('R2').y });
-    expect(r.routing).toMatch(/clear_routing/);
+    expect(analyzeConnectivity(doc.get()).ratsnest).toEqual([]);
+    const at = { x: part('R2').x, y: part('R2').y };
+    const r = await call<{ routing?: string }>('place_part', { ref: 'R2', x: at.x + 0.5, y: at.y });
+    expect(r.routing).toBeUndefined();
+    expect(part('R2').x).toBeCloseTo(at.x + 0.5, 3);
+    expect(analyzeConnectivity(doc.get()).ratsnest).toEqual([]);
+    // On the other side of the board its tracks no longer reach it.
+    const under = await call<{ routing?: string }>('place_part', { ref: 'R2', ...at, side: 'bottom' });
+    expect(under.routing).toMatch(/clear_routing/);
     const nets = [...new Set(Object.values(part('R2').padNets))];
     const others = doc.get().board.tracks.filter((t) => !nets.includes(t.net)).length;
     const c = await call<{ tracks_removed: number }>('clear_routing', { nets });

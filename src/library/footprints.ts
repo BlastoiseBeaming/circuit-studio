@@ -144,6 +144,61 @@ export function chip(kind: ChipKind, size: string): FootprintDef {
   };
 }
 
+/**
+ * Power inductors for switching supplies. The pads are what the makers of the common series in each
+ * size have in common (Sunlord SWPA / SMNR, cjiang FNR, Abracon-style ANR, TDK VLS; moulded: FXL, APH, FAUL):
+ * see "power inductors" in parts.test.ts for the parts they were measured against.
+ */
+interface CoilDim { w: number; l: number; h: number; padX: number; padW: number; padH: number; moulded?: boolean;
+  /** Saturation current at 10 uH a middling part of this size reaches, A (from catalogue parts; it goes with 1 / sqrt(L)). */
+  sat: number;
+}
+const COILS: Record<string, CoilDim> = {
+  'L_Power_2.5x2.0': { w: 2.5, l: 2.0, h: 1.2, padX: 1.03, padW: 1.2, padH: 2.2, sat: 0.9 },
+  'L_Power_3.0x3.0': { w: 3, l: 3, h: 1.5, padX: 1.2, padW: 1.2, padH: 3.0, sat: 0.95 },
+  'L_Power_4.0x4.0': { w: 4, l: 4, h: 3, padX: 1.55, padW: 1.6, padH: 3.8, sat: 2 },
+  'L_Power_5.0x5.0': { w: 5, l: 5, h: 4, padX: 1.95, padW: 1.8, padH: 4.5, sat: 2.8 },
+  'L_Power_6.0x6.0': { w: 6, l: 6, h: 4.5, padX: 2.5, padW: 2.2, padH: 5.7, sat: 3.7 },
+  'L_Power_8.0x8.0': { w: 8, l: 8, h: 4, padX: 3.3, padW: 3.0, padH: 7.5, sat: 4.4 },
+  'L_Molded_4.4x4.2': { w: 4.4, l: 4.2, h: 2, padX: 2.03, padW: 1.4, padH: 2.1, moulded: true, sat: 2.3 },
+  'L_Molded_5.4x5.2': { w: 5.4, l: 5.2, h: 3, padX: 2.05, padW: 1.9, padH: 2.5, moulded: true, sat: 3.4 },
+  'L_Molded_7.0x6.6': { w: 7, l: 6.6, h: 3, padX: 3.0, padW: 2.4, padH: 3.4, moulded: true, sat: 4.7 },
+  'L_Molded_11.5x10.0': { w: 11.5, l: 10, h: 4, padX: 5.0, padW: 3.0, padH: 3.5, moulded: true, sat: 8 },
+};
+
+/** The smallest of these sizes in which a coil of this inductance (uH) that takes this peak current is made, or null. */
+export function coilFootprint(uh: number, amps: number): string | null {
+  const fit = Object.entries(COILS).filter(([, d]) => d.sat * Math.sqrt(10 / uh) >= amps).sort(([, a], [, b]) => a.w * a.l - b.w * b.l);
+  return fit[0]?.[0] ?? null;
+}
+
+function coil(id: string, d: CoilDim): FootprintDef {
+  const pads = [smd('1', -d.padX, 0, d.padW, d.padH, 'rect'), smd('2', d.padX, 0, d.padW, d.padH, 'rect')];
+  const hw = d.w / 2, hl = d.l / 2, sy = Math.max(hl, d.padH / 2) + 0.15;
+  const edge = Math.max(hw, d.padX + d.padW / 2), gap = d.padX - d.padW / 2 - 0.2;
+  // The silkscreen runs where no pad is: between the pads, or along the whole body when they are shorter than it.
+  const reach = d.padH < d.l - 0.6 ? hw + 0.1 : Math.max(gap, 0.15);
+  const g: FpGraphic[] = [
+    { kind: 'line', layer: 'silk', x1: -reach, y1: -sy, x2: reach, y2: -sy, width: SILK_W },
+    { kind: 'line', layer: 'silk', x1: -reach, y1: sy, x2: reach, y2: sy, width: SILK_W },
+    ...rectGfx('fab', -hw, -hl, hw, hl, FAB_W),
+    ...courtyard(pads, d.w, d.l),
+    refText(-(sy + 0.7)), valText(),
+  ];
+  const solids: Solid[] = d.moulded
+    ? [box(0, 0, 0.1, d.w - 0.3, d.l, d.h - 0.1, COLORS.inductor), ...[-1, 1].flatMap((s) => [box(s * (hw - 0.55), 0, 0, 0.9, d.padH * 0.8, 0.12, COLORS.lead), box(s * (hw - 0.08), 0, 0, 0.16, d.padH * 0.8, d.h * 0.45, COLORS.lead)])]
+    : [
+      // A wound drum between two flanges, with the solder ends on the lower one.
+      box(0, 0, 0.1, d.w, d.l, d.h * 0.2, COLORS.inductor), box(0, 0, d.h * 0.2 + 0.1, d.w * 0.88, d.l * 0.88, d.h * 0.6 - 0.1, COLORS.bodyLight), box(0, 0, d.h * 0.8, d.w, d.l, d.h * 0.2, COLORS.inductor),
+      ...[-1, 1].map((s) => box(s * (hw - d.w * 0.14), 0, 0, d.w * 0.28, d.l * 0.94, 0.1, COLORS.lead)),
+    ];
+  const size = `${d.w} x ${d.l} mm`;
+  return {
+    id, name: id, description: `Power inductor, ${d.moulded ? 'moulded' : 'shielded'}, ${size}, about ${d.sat} A saturation at 10 uH (check the part's own rating)`,
+    keywords: ['inductor', 'power', 'coil', 'smd', d.moulded ? 'moulded' : 'shielded', 'buck', 'switching'], pads, graphics: g, model: { solids }, smd: true, source: 'builtin',
+  };
+}
+
 /** Two-pad moulded diode packages. Pad 1 is the cathode. */
 function diodePkg(id: string, desc: string, padX: number, padW: number, padH: number, l: number, w: number, h: number): FootprintDef {
   const pads = [smd('1', -padX, 0, padW, padH), smd('2', padX, 0, padW, padH)];
@@ -590,6 +645,9 @@ function mountingHole(drill: number, label: string): FootprintDef {
 
 // ---------------------------------------------------------------- catalog
 
+/** Footprints of power inductors, smallest first. */
+export const POWER_INDUCTORS = Object.keys(COILS);
+
 let cache: Record<string, FootprintDef> | null = null;
 
 function build(): Record<string, FootprintDef> {
@@ -599,6 +657,7 @@ function build(): Record<string, FootprintDef> {
     if (size === '0603' || size === '0805' || size === '1206') list.push(chip('LED', size), chip('L', size));
     if (size === '1210') list.push(chip('L', size));
   }
+  list.push(...Object.entries(COILS).map(([id, d]) => coil(id, d)));
   list.push(
     diodePkg('D_SOD-323', 'Diode, SOD-323. Pad 1 is the cathode', 1.05, 0.6, 0.45, 1.7, 1.25, 0.95),
     diodePkg('D_SOD-123', 'Diode, SOD-123. Pad 1 is the cathode', 1.65, 0.9, 1.2, 2.7, 1.6, 1.1),

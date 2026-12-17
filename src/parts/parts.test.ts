@@ -13,6 +13,7 @@ import { SCH_GRID } from '../core/build';
 import { rotatePt } from '../core/geom';
 import type { FootprintDef, Pad, SymbolDef } from '../core/types';
 import { getBuiltinFootprint, getBuiltinSymbol } from '../library';
+import { coilFootprint, POWER_INDUCTORS } from '../library/footprints';
 import {
   convertEasyedaFootprint, convertEasyedaPart, convertEasyedaSymbol, easyeda3dInfo, EASYEDA_UNIT, fetchLcscPart,
   normalizeLcscId, padBox, SYMBOL_GRID,
@@ -944,6 +945,44 @@ describe('built-in library cross-check', () => {
     expect(c.renumbered).toEqual([]);
     expect(c.pairs).toHaveLength(57);
     expect(c.maxDist).toBeLessThan(0.02);
+  });
+
+  it('power inductors: pads that the common parts of each size can be soldered to', () => {
+    // Measured from the supplier's land patterns on 2026-12-17: pad centre from the middle, pad width, pad height (mm).
+    const parts: [ours: string, part: string, x: number, w: number, h: number][] = [
+      ['L_Power_2.5x2.0', 'SWPA252012S C87639', 1.028, 1.2, 2.2],
+      ['L_Power_3.0x3.0', 'SMNR3015 C135243', 1.2, 1.2, 3.2], ['L_Power_3.0x3.0', 'ANR3015 C7427089', 1.15, 1.0, 2.7],
+      ['L_Power_4.0x4.0', 'SWPA4020S C305171', 1.6, 1.8, 4.0], ['L_Power_4.0x4.0', 'ANR4030 C6364807', 1.6, 1.6, 3.5], ['L_Power_4.0x4.0', 'FNR4020S C167843', 1.5, 1.6, 3.9],
+      ['L_Power_5.0x5.0', 'SWPA5040S C48496', 1.95, 1.8, 4.5],
+      ['L_Power_6.0x6.0', 'YNR6028 C341055', 2.5, 2.2, 5.72], ['L_Power_6.0x6.0', 'VLS6045EX C307879', 2.5, 2.4, 4.9],
+      ['L_Power_8.0x8.0', 'SMNR8040 C467163', 3.33, 3.02, 7.5], ['L_Power_8.0x8.0', 'FNR8040S C168140', 3.3, 3.0, 7.5],
+      ['L_Molded_4.4x4.2', 'FXL0420 C167206', 2.028, 1.4, 2.12], ['L_Molded_5.4x5.2', 'FXL0530 C177246', 2.05, 1.9, 2.5],
+      ['L_Molded_7.0x6.6', 'FXL0630 C167216', 3.0, 2.4, 3.2], ['L_Molded_7.0x6.6', 'APH0650 C5349694', 3.02, 2.35, 3.5],
+      ['L_Molded_11.5x10.0', 'MWSA1004S C408489', 5.0, 3.0, 3.5],
+    ];
+    expect(new Set(parts.map((p) => p[0]))).toEqual(new Set(POWER_INDUCTORS));
+    for (const [id, part, x, w, h] of parts) {
+      const pad = getBuiltinFootprint(id)!.pads[1];
+      // How much of the part's own pad ours covers, and how far any edge of the two is apart.
+      const wide = Math.min(pad.x + pad.w / 2, x + w / 2) - Math.max(pad.x - pad.w / 2, x - w / 2);
+      expect((wide * Math.min(pad.h, h)) / (w * h), `${part} on ${id}`).toBeGreaterThan(0.84);
+      expect(Math.max(Math.abs(pad.x - pad.w / 2 - x + w / 2), Math.abs(pad.x + pad.w / 2 - x - w / 2)), `${part} on ${id}`).toBeLessThan(0.2);
+    }
+    // Two pads of one part never come close enough to bridge.
+    for (const id of POWER_INDUCTORS) {
+      const p = getBuiltinFootprint(id)!.pads;
+      expect(p[1].x - p[1].w / 2).toBeGreaterThan(0.4);
+      expect(p[0].x).toBe(-p[1].x);
+    }
+  });
+
+  it('picks the smallest inductor size that takes the current', () => {
+    expect(coilFootprint(10, 0.5)).toBe('L_Power_2.5x2.0');
+    expect(coilFootprint(2.2, 3)).toBe('L_Power_4.0x4.0');
+    expect(coilFootprint(10, 3)).toBe('L_Molded_5.4x5.2');
+    expect(coilFootprint(15, 3)).toBe('L_Power_6.0x6.0');
+    expect(coilFootprint(1, 20)).toBe('L_Molded_11.5x10.0');
+    expect(coilFootprint(100, 10)).toBeNull();
   });
 
   it('SOIC-8 footprint', () => {

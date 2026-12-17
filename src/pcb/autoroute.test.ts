@@ -7,6 +7,7 @@ import { rectOutline } from '../core/geom';
 import { primGap, viaPrim } from '../core/shapes';
 import { analyzeConnectivity, copperItems } from '../core/board';
 import { runDrc } from '../core/drc';
+import { trackWidthOf } from '../core/heat';
 import { autoroute } from './autoroute';
 
 const bare = (): Project =>
@@ -222,5 +223,20 @@ describe('autorouter', () => {
     const pad = copperItems(p).find((i) => i.label === 'R1.1')!;
     const bad = produce(p, (d) => { d.board.vias.push({ id: 'v', net: 'GND', x: pad.x, y: pad.y, dia: 0.6, drill: 0.3 }); });
     expect(codes(bad)).toEqual([expect.stringMatching(/^Via in pad R1\.1/)]);
+  });
+});
+
+describe('widths from currents', () => {
+  it('lays a supply as wide as its current needs, and leaves switching regulators to their own rules', () => {
+    const p = produce(sampleProject(), (d) => {
+      d.board.tracks = [];
+      d.board.vias = [];
+      d.board.rules.netCurrents = { '+5V': 3 };
+    });
+    const r = autoroute(p), need = trackWidthOf(p.board.rules, '+5V');
+    expect(need).toBeGreaterThan(0.8);
+    expect(r.failed).toEqual([]);
+    expect(Math.max(...r.tracks.filter((t) => t.net === '+5V').map((t) => t.width))).toBeCloseTo(need, 5);
+    expect(Math.max(...r.tracks.filter((t) => t.net !== '+5V').map((t) => t.width))).toBeLessThan(0.5);
   });
 });

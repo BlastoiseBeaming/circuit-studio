@@ -104,6 +104,45 @@ test('drags a part on the board, and the autorouter finishes the rest', async ({
   await expect(app.locator('.pill.ok', { hasText: 'Fully routed' })).toBeVisible({ timeout: 45_000 });
 });
 
+test('tracks follow a part that is dragged, turned or placed by numbers, and one undo takes it all back', async ({ app }) => {
+  await demo(app);
+  await tab(app, 'PCB');
+  await app.getByRole('button', { name: 'Autoroute' }).click();
+  await expect(app.locator('.pill.ok', { hasText: 'Fully routed' })).toBeVisible({ timeout: 45_000 });
+  const start = (await project(app)).board;
+  const c = start.components.find((k) => /^R\d/.test(k.ref))!;
+  const back = async () => {
+    await app.keyboard.press('Control+z');
+    expect((await project(app)).board).toEqual(start);
+  };
+  await dragTo(app, [c.x, c.y], [c.x + 1, c.y + 0.5]);
+  expect((await project(app)).board.components.find((k) => k.id === c.id)!.x).toBeCloseTo(c.x + 1, 2);
+  await expect(app.locator('.pill.ok', { hasText: 'Fully routed' })).toBeVisible();
+  await back();
+
+  // Half a turn swaps its pads: the tracks have to cross, which the autorouter settles in the same step.
+  await clickAt(app, c.x, c.y);
+  await app.keyboard.press('r');
+  await app.keyboard.press('r');
+  await expect(app.locator('.pill.ok', { hasText: 'Fully routed' })).toBeVisible({ timeout: 15_000 });
+  await app.keyboard.press('Control+z');
+  await back();
+
+  await panel(app, 'Properties');
+  const x = app.locator('.field', { hasText: 'X' }).locator('input').first();
+  await x.fill(String(c.x + 0.5));
+  await x.press('Enter');
+  await expect(app.locator('.pill.ok', { hasText: 'Fully routed' })).toBeVisible();
+  await app.locator('svg.canvas').focus().catch(() => {});
+  await app.getByTitle('Undo (Ctrl+Z)').click();
+
+  // Switched off, the tracks stay behind.
+  await app.getByTitle(/^Tracks follow the parts/).click();
+  await dragTo(app, [c.x, c.y], [c.x + 3, c.y + 2]);
+  await expect(app.locator('.pill.warn', { hasText: 'to route' })).toBeVisible();
+  expect((await project(app)).board.tracks).toEqual(start.tracks);
+});
+
 test('shows the board in 3D and exports a STEP file', async ({ app }) => {
   await demo(app);
   await tab(app, '3D');
@@ -141,4 +180,52 @@ test('opens every view and panel with an empty project', async ({ app }) => {
   }
   await menu(app, 'Projects');
   await expect(app.getByText('Nothing here yet')).toBeVisible();
+});
+
+test('prints the project or saves it as a PDF, after showing the pages', async ({ app }) => {
+  await demo(app);
+  await app.keyboard.press('Control+p');
+  const box = app.getByRole('dialog', { name: 'Print or save as PDF' });
+  await expect(box.locator('.print-view .row')).toContainText('Page 1 of 3');
+  await expect(box.locator('.print-page text', { hasText: 'NE555' }).first()).toBeVisible();
+  await box.getByRole('button', { name: 'Next' }).click();
+  await expect(box.locator('.print-page text', { hasText: 'seen from above' })).toBeVisible();
+  await box.getByLabel('Parts list').uncheck();
+  await expect(box.locator('.print-view .row')).toContainText('Page 1 of 2');
+  const [file] = await Promise.all([app.waitForEvent('download'), box.getByRole('button', { name: 'Save as PDF' }).click()]);
+  expect(file.suggestedFilename()).toBe('555_LED_blinker.pdf');
+  expect(readFileSync(await file.path(), 'latin1')).toMatch(/^%PDF-1\.4[\s\S]*\/Count 2[\s\S]*%%EOF\n$/);
+  for (const l of ['Schematic', 'Board with the parts on it']) await box.getByLabel(l).uncheck();
+  await expect(box.getByText('There is nothing to print yet.')).toBeVisible();
+  await expect(box.getByRole('button', { name: 'Save as PDF' })).toBeDisabled();
+  await app.keyboard.press('Escape');
+  await expect(box).toHaveCount(0);
+});
+
+test('draws an area without copper, and shows what a supply does to a regulator', async ({ app }) => {
+  await demo(app);
+  await tab(app, 'PCB');
+  await app.getByTitle(/^Draw copper pour/).click();
+  for (const [x, y] of [[2, 2], [10, 2], [10, 8], [2, 8]]) await clickAt(app, x, y);
+  await app.keyboard.press('Enter');
+  await app.locator('.modal .chip', { hasText: 'No copper here' }).click();
+  await expect(app.locator('.pcb-keepout')).toHaveCount(1);
+  await panel(app, 'Properties');
+  await expect(app.getByText('Copper-free area')).toBeVisible();
+  expect((await project(app)).board.zones.at(-1)).toMatchObject({ keepout: true, net: '' });
+  await app.getByRole('button', { name: 'Delete area' }).click();
+  await expect(app.locator('.pcb-keepout')).toHaveCount(0);
+
+  await app.getByRole('button', { name: 'Autoroute' }).click();
+  await expect(app.locator('.pill.ok', { hasText: 'Fully routed' })).toBeVisible({ timeout: 45_000 });
+  // With nothing selected the panel lists the supplies; a current changes the width of new tracks.
+  const row = app.locator('.net-table');
+  await expect(row).toContainText('+5V');
+  const amps = row.locator('input').first();
+  await amps.fill('3');
+  await amps.press('Enter');
+  expect((await project(app)).board.rules.netCurrents).toEqual({ '+5V': 3 });
+  await expect(row.locator('input').nth(1)).not.toHaveValue('0.25');
+  await panel(app, 'Checks');
+  await expect(app.locator('.check-row.warning', { hasText: '+5V carries up to 3 A' })).toBeVisible();
 });

@@ -265,7 +265,8 @@ describe('blocks built around real supplier parts', () => {
     const u = refOf('TPS54202DDCR');
     const l = doc.get().sheets[0].components.find((c) => c.symbolId === 'L')!;
     expect(l.value).toBe('15u');
-    expect(l.footprintId).toBeUndefined();
+    // 15 uH at 3 A and more: the 4 x 4 and 5 x 5 mm sizes do not take that.
+    expect(l.footprintId).toBe('L_Power_6.0x6.0');
     expect(out.nets).toMatchObject({ input: 'VIN', output: '+5V', ground: 'GND' });
     const on = (net: string) => netPins(net);
     expect(on('VIN')).toContain(`${u}.3`);
@@ -285,11 +286,9 @@ describe('blocks built around real supplier parts', () => {
     // The divider really sets about 5 V.
     const res = doc.get().sheets[0].components.filter((c) => c.symbolId === 'R').map((c) => c.value).sort();
     expect(res).toEqual(['100k', '13.7k']);
-    // EN is flagged as intentionally open, so the only complaint is the inductor's missing footprint.
-    const erc = runErc(doc.get());
-    expect(erc.filter((v) => v.severity === 'error')).toEqual([]);
-    expect(erc.map((v) => v.code)).toEqual(['no-footprint']);
-    expect(out.tell_the_user.join(' ')).toMatch(/no footprint yet/);
+    // EN is flagged as intentionally open, so there is nothing to complain about.
+    expect(runErc(doc.get())).toEqual([]);
+    expect(out.tell_the_user.join(' ')).toMatch(/15 uH\) needs a shielded power inductor rated for at least 3 A.*6\.0 x 6\.0 mm/);
     // The regulator carries its real supplier part and footprint.
     const comp = findByRef(doc.get(), u)!.comp;
     expect(comp.part?.sku).toBe('C191884');

@@ -13,6 +13,7 @@ import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyArea } from '../core
 import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trackPrim, viaPrim } from '../core/shapes';
 import { analyzeConnectivity, copperItems, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
+import { keepoutAreas, reachesInto } from '../core/keepout';
 import { pointInFill, zoneFills } from '../core/zones';
 import { faradsOf, findSwitchers, powerNets, type Switcher } from '../core/switcher';
 import { findFootprint } from '../library';
@@ -74,33 +75,37 @@ export function powerPads(project: Project, switchers: Switcher[]): (net: string
 export const carriesPower = (isPad: ReturnType<typeof powerPads>) => (r: RatLine): boolean =>
   [r.from, r.to].every((label) => label === 'via' || label.startsWith('track ') || isPad(r.net, label)) && (isPad(r.net, r.from) || isPad(r.net, r.to));
 
-/** Distances a new piece of copper has to keep, checked against everything on the board. */
-function roomOn(project: Project) {
+/**
+ * Distances a new piece of copper has to keep, checked against everything on the board. `slack`
+ * forgives that much, for copper that keeps its place beside a part drawn with rounded figures.
+ */
+export function roomOn(project: Project, slack = 0) {
   const { board } = project;
   const rules = board.rules;
   const edges = [board.outline, ...board.cutouts.filter((c) => c.pts.length >= 2)].map((o) => outlineToPoly(o, 0.02));
   const bare = board.components.flatMap((c) => (findFootprint(project, c.footprintId)?.pads ?? []).filter((p) => p.type === 'npth').flatMap((p) => padHole(c, p) ?? []));
+  const areas = keepoutAreas(project);
   /** Is every point of a shape inside the board and far enough from its edges? */
   const inside = (prim: Prim): boolean => {
     for (let i = 0; i < prim.pts.length; i += 2) {
       const x = prim.pts[i], y = prim.pts[i + 1];
       if (!pointInPoly(x, y, edges[0]) || edges.slice(1).some((c) => pointInPoly(x, y, c))) return false;
-      if (edges.some((e) => pointPolyEdgeDist(x, y, e) < prim.r + rules.edgeClearance)) return false;
+      if (edges.some((e) => pointPolyEdgeDist(x, y, e) < prim.r + rules.edgeClearance - slack)) return false;
     }
     // A long straight piece can pass a corner of the outline that neither of its ends is near.
     return edges.every((e) => {
-      for (let i = 0; i < e.length; i += 2) if (primPointGap(prim, e[i], e[i + 1]) < rules.edgeClearance) return false;
+      for (let i = 0; i < e.length; i += 2) if (primPointGap(prim, e[i], e[i + 1]) < rules.edgeClearance - slack) return false;
       return true;
     });
   };
   return (prim: Prim, net: string, layers: readonly CopperLayer[], items: readonly CopperItem[]): boolean => {
-    const b = primBBox(prim), k = rules.clearance;
+    const b = primBBox(prim), k = rules.clearance - slack;
     for (const it of items) {
       if (it.net === net && it.net) continue;
       if (it.bbox.x1 > b.x2 + k || it.bbox.x2 < b.x1 - k || it.bbox.y1 > b.y2 + k || it.bbox.y2 < b.y1 - k) continue;
       if (layers.some((l) => it.layers.includes(l)) && primGap(prim, it.prim) < k) return false;
     }
-    return bare.every((h) => primGap(prim, h) >= rules.edgeClearance) && inside(prim);
+    return bare.every((h) => primGap(prim, h) >= rules.edgeClearance - slack) && !areas.some((a) => reachesInto(prim, a.pts)) && inside(prim);
   };
 }
 

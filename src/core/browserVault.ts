@@ -1,6 +1,8 @@
 // The browser side of the vault: IndexedDB for the records, Web Locks to keep a
 // project in one tab, and the page events that must not lose work.
 import { doc, ui } from './store';
+import { ownParts } from '../library/ownParts';
+import { Backups, localServer, type Source } from './backup';
 import { type Backend, type ProjectInfo, type TextStorage, Vault, type VaultEnv } from './vault';
 
 const DB = 'circuit-studio';
@@ -96,13 +98,27 @@ const env: VaultEnv = {
 };
 
 export const vault = new Vault(doc, env);
+/** Under this id the shelf of own parts is kept safe along with the projects, as one more of them. */
+export const SHELF = 'own-parts';
+const everything: Source = {
+  get currentId() { return vault.currentId; },
+  state: vault.state,
+  async list() {
+    const { savedAt, parts } = ownParts.state.get();
+    return [...await vault.list(), ...(savedAt ? [{ id: SHELF, name: 'My parts', savedAt, parts: parts.length }] : [])];
+  },
+  read: async (id) => (id === SHELF ? ownParts.json() : vault.read(id)),
+};
+/** Copies of the stored projects as files on this computer. */
+export const backups = new Backups(everything, localServer);
+ownParts.onSave = () => backups.touch(SHELF);
 
 /** Load the project and start watching it. Returns a sentence for the user, or null when all is well. */
 export async function startVault(): Promise<string | null> {
   const note = await vault.start();
   ui.patch({ sheetId: doc.get().sheets[0].id });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') void vault.flush();
+    if (document.visibilityState === 'hidden') void vault.flush().then(() => backups.flush());
   });
   window.addEventListener('pagehide', () => {
     vault.rescue();
@@ -114,5 +130,6 @@ export async function startVault(): Promise<string | null> {
   });
   // Ask the browser not to clear the projects when it runs short of space.
   void navigator.storage?.persist?.().catch(() => {});
+  void backups.start();
   return note;
 }

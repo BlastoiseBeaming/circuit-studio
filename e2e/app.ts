@@ -73,6 +73,8 @@ export async function menu(page: Page, item: string | RegExp): Promise<void> {
 export async function tab(page: Page, name: 'Schematic' | 'PCB' | '3D' | 'Fabrication'): Promise<void> {
   await page.locator('nav.views button', { hasText: name }).click();
   await expect(page.locator({ Schematic: 'svg.canvas.sch', PCB: 'svg.canvas.pcb', '3D': 'main canvas', Fabrication: '.page-head' }[name]).first()).toBeVisible();
+  // The editors fit their content to the window a moment after they appear; positions are only good after that.
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 120)));
 }
 export async function panel(page: Page, name: 'Properties' | 'Checks' | 'Parts' | 'Assistant'): Promise<void> {
   await page.locator('.panel-tab', { hasText: name }).click();

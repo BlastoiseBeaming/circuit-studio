@@ -5,93 +5,9 @@
 // Sources: Raspberry Pi "Hardware design with RP2040" (minimal design
 // example), the AMS1117 / AP2112K datasheet application circuits, and the TI
 // TPS54202 and TPS2121 datasheets.
-import type { Project, Rot, SchComponent } from '../core/types';
-import { addComponent, connectPinToNet } from '../core/build';
-import { componentPins } from '../core/netlist';
-import { uid } from '../core/ids';
-import type { CadPart } from '../parts/types';
-
-export interface BlockParam {
-  name: string;
-  description: string;
-  default: string;
-}
-
-export interface BlockResult {
-  /** Reference designators created, in placement order. */
-  refs: string[];
-  /** Nets the block exposes for the rest of the design to connect to. */
-  nets: Record<string, string>;
-  notes: string[];
-  /** Size of the area the block used, for laying out what comes next. */
-  width: number;
-  height: number;
-}
-
-export interface BlockDef {
-  id: string;
-  title: string;
-  description: string;
-  params: BlockParam[];
-  /**
-   * LCSC numbers of real parts the block is built around. They are fetched
-   * (symbol, footprint, part data) before build() runs and passed in by number.
-   */
-  imports?: string[];
-  build(d: Project, sheetId: string, x: number, y: number, params: Record<string, string>, parts: Record<string, CadPart>): BlockResult;
-}
-
-/** Raised when a block cannot be built as asked; the message goes back to the model. */
-export class BlockError extends Error {}
-
-/** Small helper bound to one block instance: place parts relative to the block origin and name nets. */
-function builder(d: Project, sheetId: string, ox: number, oy: number) {
-  const refs: string[] = [];
-  let maxX = 0, maxY = 0;
-  return {
-    refs,
-    size: () => ({ width: maxX, height: maxY }),
-    add(symbolId: string, dx: number, dy: number, o: { value?: string; footprint?: string; rot?: Rot; part?: CadPart['part'] } = {}): SchComponent {
-      const c = addComponent(d, sheetId, { symbolId, x: ox + dx, y: oy + dy, value: o.value, footprintId: o.footprint, rot: o.rot, part: o.part });
-      refs.push(c.ref);
-      maxX = Math.max(maxX, dx + 20);
-      maxY = Math.max(maxY, dy + 14);
-      return c;
-    },
-    net(c: SchComponent, pin: string, name: string): void {
-      connectPinToNet(d, sheetId, c.id, pin, name);
-    },
-    /** Two-pin part between two nets (pin 1 -> a, pin 2 -> b). */
-    two(symbolId: string, dx: number, dy: number, value: string, footprint: string, a: string, b: string): SchComponent {
-      const c = this.add(symbolId, dx, dy, { value, footprint });
-      this.net(c, '1', a);
-      this.net(c, '2', b);
-      return c;
-    },
-    grow(w: number, h: number): void {
-      maxX = Math.max(maxX, w);
-      maxY = Math.max(maxY, h);
-    },
-    /** Place an imported supplier part, checking that its pins are the ones this block was verified against. */
-    addImported(cad: CadPart, dx: number, dy: number, expect: Record<string, RegExp>): SchComponent {
-      for (const [number, name] of Object.entries(expect)) {
-        const pin = cad.symbol.pins.find((p) => p.number === number);
-        if (!pin || !name.test(pin.name)) {
-          throw new BlockError(`The supplier's symbol for ${cad.part.mpn ?? cad.symbol.name} does not match the pinout this block was verified against (pin ${number} is "${pin?.name ?? 'missing'}"). Build this circuit by hand instead, reading the pins with get_pins.`);
-        }
-      }
-      d.symbols[cad.symbol.id] = cad.symbol;
-      d.footprints[cad.footprint.id] = cad.footprint;
-      return this.add(cad.symbol.id, dx, dy, { value: cad.part.mpn ?? cad.symbol.defaultValue, footprint: cad.footprint.id, part: cad.part });
-    },
-    /** Mark a pin as deliberately unconnected. */
-    noConnect(c: SchComponent, pin: string): void {
-      const p = componentPins(d, c).find((x) => x.pin.number === pin);
-      const sheet = d.sheets.find((s) => s.id === sheetId) ?? d.sheets[0];
-      if (p) sheet.noConnects.push({ id: uid('n'), x: p.x, y: p.y });
-    },
-  };
-}
+import { coilFootprint } from '../library/footprints';
+import { type BlockDef, BlockError, builder, capRating, formatOhms, nearestStandard } from './blockKit';
+import { MORE_BLOCKS } from './moreBlocks';
 
 const P = 2.54;
 
@@ -216,6 +132,16 @@ const rp2040Minimal: BlockDef = {
 
 // ---------------------------------------------------------------- regulators
 
+/** Use the load current of a block when one was given, and refuse what its regulator cannot deliver at all. */
+function loadCurrent(params: Record<string, string>, most: number, use: (amps: number) => void): void {
+  const text = (params.load_current ?? '').trim();
+  if (!text) return;
+  const amps = Number(text);
+  if (!(amps > 0)) throw new BlockError('load_current must be a positive number of amps, or empty.');
+  if (amps > most) throw new BlockError(`This regulator delivers at most ${most} A. Use a larger one, or a step-down converter (buck_tps54202).`);
+  use(amps);
+}
+
 const ldoAms1117: BlockDef = {
   id: 'ldo_ams1117',
   title: 'AMS1117 linear regulator (SOT-223, up to 1 A)',
@@ -225,6 +151,7 @@ const ldoAms1117: BlockDef = {
     { name: 'vout', description: 'Output voltage: 1.2, 1.5, 1.8, 2.5, 3.3 or 5.0', default: '3.3' },
     { name: 'in_net', description: 'Input supply net', default: '+5V' },
     { name: 'out_net', description: 'Output net', default: '+3V3' },
+    { name: 'load_current', description: 'Most the output has to deliver, in amps; leave empty when not known. The checks use it to tell whether the regulator gets too hot', default: '' },
   ],
   build(d, sheetId, x, y, params) {
     const b = builder(d, sheetId, x, y);
@@ -237,6 +164,7 @@ const ldoAms1117: BlockDef = {
     b.net(u, '2', out);
     b.net(u, '1', 'GND');
     b.two('C', 24 * P, 6 * P, '22u', 'C_0805', out, 'GND');
+    loadCurrent(params, 1, (a) => b.current(out, a));
     b.grow(34 * P, 16 * P);
     return {
       refs: b.refs,
@@ -259,6 +187,7 @@ const ldoSot235: BlockDef = {
     { name: 'part', description: 'Regulator part number including the voltage', default: 'AP2112K-3.3' },
     { name: 'in_net', description: 'Input supply net', default: '+5V' },
     { name: 'out_net', description: 'Output net', default: '+3V3' },
+    { name: 'load_current', description: 'Most the output has to deliver, in amps; leave empty when not known. The checks use it to tell whether the regulator gets too hot', default: '' },
   ],
   build(d, sheetId, x, y, params) {
     const b = builder(d, sheetId, x, y);
@@ -271,6 +200,7 @@ const ldoSot235: BlockDef = {
     b.net(u, '2', 'GND');
     b.net(u, '5', out);
     b.two('C', 26 * P, 6 * P, '1u', 'C_0603', out, 'GND');
+    loadCurrent(params, 0.6, (a) => b.current(out, a));
     b.grow(36 * P, 16 * P);
     return {
       refs: b.refs,
@@ -282,33 +212,6 @@ const ldoSot235: BlockDef = {
 };
 
 // ------------------------------------------------------------------- misc
-
-const E24 = [1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0, 3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1];
-const E12 = E24.filter((_, i) => i % 2 === 0);
-const E96 = Array.from({ length: 96 }, (_, i) => Math.round(Math.pow(10, i / 96) * 100) / 100);
-export const SERIES: Record<string, number[]> = { E12, E24, E96 };
-
-/** Nearest preferred value at or around `value`, with its neighbours. */
-export function nearestStandard(value: number, series = 'E24'): { nearest: number; below: number; above: number } {
-  const base = SERIES[series] ?? E24;
-  if (!(value > 0)) return { nearest: 0, below: 0, above: 0 };
-  const decade = Math.pow(10, Math.floor(Math.log10(value)));
-  const all = [...base.map((v) => v * decade * 0.1), ...base.map((v) => v * decade), ...base.map((v) => v * decade * 10)].map((v) => Number(v.toPrecision(4)));
-  let nearest = all[0], below = all[0], above = all[all.length - 1];
-  for (const v of all) {
-    if (Math.abs(v - value) < Math.abs(nearest - value)) nearest = v;
-    if (v <= value * (1 + 1e-9)) below = v;
-  }
-  for (let i = all.length - 1; i >= 0; i--) if (all[i] >= value * (1 - 1e-9)) above = all[i];
-  return { nearest, below, above };
-}
-
-/** Resistance as a schematic value: 4700 -> "4.7k". */
-export function formatOhms(r: number): string {
-  if (r >= 1e6) return `${Number((r / 1e6).toPrecision(3))}M`;
-  if (r >= 1e3) return `${Number((r / 1e3).toPrecision(3))}k`;
-  return `${Number(r.toPrecision(3))}`;
-}
 
 const LED_VF: Record<string, number> = { red: 2.0, orange: 2.0, yellow: 2.1, green: 2.2, blue: 3.0, white: 3.0 };
 
@@ -355,9 +258,6 @@ const TPS54202 = 'C191884';
 const TPS54202_VREF = 0.596;
 const TPS54202_FSW = 500e3;
 
-/** Voltage rating to buy for a ceramic capacitor on a rail: they lose capacitance near their rating, so leave margin. */
-const capRating = (v: number, margin = 1.5): number => [6.3, 10, 16, 25, 35, 50, 63, 100].find((r) => r >= v * margin) ?? 100;
-
 const railName = (v: number): string => {
   const [whole, frac] = String(Number(v.toFixed(2))).split('.');
   return frac ? `+${whole}V${frac}` : `+${whole}V`;
@@ -380,7 +280,7 @@ const buckTps54202: BlockDef = {
   id: 'buck_tps54202',
   title: 'Step-down (buck) converter, TPS54202, up to 2 A',
   description:
-    'Efficient switching regulator for dropping 6-28 V to a lower voltage (for example 12 V or 24 V to 5 V or 3.3 V) at up to 2 A. Built around the TI TPS54202 (SOT-23-6, 500 kHz, imported from the supplier with its real footprint), following the datasheet reference circuit: feedback divider and inductor are calculated for the requested voltages. The inductor is placed without a footprint because power inductors differ in size: pick a real one afterwards.',
+    'Efficient switching regulator for dropping 6-28 V to a lower voltage (for example 12 V or 24 V to 5 V or 3.3 V) at up to 2 A. Built around the TI TPS54202 (SOT-23-6, 500 kHz, imported from the supplier with its real footprint), following the datasheet reference circuit: feedback divider and inductor are calculated for the requested voltages. The inductor gets the footprint of the common size that takes its current.',
   params: [
     { name: 'vin_max', description: 'Highest input voltage in volts (up to 28)', default: '12' },
     { name: 'vout', description: 'Output voltage in volts (0.8 to 22)', default: '5' },
@@ -414,8 +314,9 @@ const buckTps54202: BlockDef = {
     b.net(u, '4', FB);
     b.noConnect(u, '5'); // EN floats high: the regulator is on whenever the input is present
     b.two('C', 40 * P, 8 * P, '100n', 'C_0603', BOOT, SW);
-    // Footprint left open on purpose: see the notes.
-    const l = b.add('L', 50 * P, 8 * P, { value: `${des.inductorUh}u`, footprint: '' });
+    const sat = Math.max(3, Math.ceil(des.peak * 1.3 * 10) / 10);
+    const coil = coilFootprint(des.inductorUh, sat);
+    const l = b.add('L', 50 * P, 8 * P, { value: `${des.inductorUh}u`, footprint: coil ?? '' });
     b.net(l, '1', SW);
     b.net(l, '2', OUT);
     b.two('C', 60 * P, 8 * P, `22u ${rating(vout)}V`, 'C_1206', OUT, GND);
@@ -423,14 +324,14 @@ const buckTps54202: BlockDef = {
     b.two('R', 0, 22 * P, formatOhms(des.rTop), 'R_0603', OUT, FB);
     b.two('R', 8 * P, 22 * P, formatOhms(des.rBottom), 'R_0603', FB, GND);
     b.two('C', 16 * P, 22 * P, '75p', 'C_0603', OUT, FB);
+    b.current(OUT, iout);
     b.grow(78 * P, 32 * P);
-    const sat = Math.max(3, Math.ceil(des.peak * 1.3 * 10) / 10);
     return {
       refs: b.refs,
       nets: { input: VIN, output: OUT, ground: GND, switch_node: SW },
       notes: [
         `Output is ${des.voutActual.toFixed(3)} V with ${formatOhms(des.rTop)} / ${formatOhms(des.rBottom)} (1% resistors) from the 0.596 V reference.`,
-        `${l.ref} (${des.inductorUh} uH) has no footprint yet. Choose a shielded power inductor rated for at least ${sat} A saturation current (ripple is about ${des.ripple.toFixed(2)} A, peak about ${des.peak.toFixed(2)} A) in the Parts tab and place or assign it; its size sets the footprint.`,
+`${l.ref} (${des.inductorUh} uH) needs a shielded power inductor rated for at least ${sat} A saturation current (ripple is about ${des.ripple.toFixed(2)} A, peak about ${des.peak.toFixed(2)} A). ${coil ? `It has the pads of the common ${coil.replace(/^L_(Power|Molded)_/, '').replace('x', ' x ')} mm size; find a part of that size in the Parts tab before ordering, or import another one and take its footprint.` : 'None of the built-in sizes takes that: find one in the Parts tab and import it, which brings its footprint.'}`,
         `Capacitor values include the voltage rating to buy: at least ${rating(vin)} V on the input and ${rating(vout)} V on the output, X5R or X7R ceramic.`,
         'EN is left unconnected, which turns the regulator on whenever input power is present. Add a divider from the input to EN only if you need an undervoltage lockout.',
         'Layout matters for a switching regulator: the 10 uF input capacitor belongs right at the VIN and GND pins, the switch node (SW, inductor, boot capacitor) must be small, the feedback trace away from the inductor, and the ground pin on a solid ground plane. Automatic layout does this and the board check warns where it is not so; keep to it when moving these parts by hand.',
@@ -690,6 +591,7 @@ const powerMuxTps2121: BlockDef = {
       b.net(dl, '2', `${rl.ref}_LED`); // anode
       b.net(dl, '1', net('ST')); // cathode
     }
+    b.current(OUT, load);
     b.grow(82 * P, 50 * P);
 
     const pct = Math.round(des.switchRatio * 100);
@@ -718,6 +620,8 @@ const powerMuxTps2121: BlockDef = {
   },
 };
 
-export const BLOCKS: BlockDef[] = [rp2040Minimal, usbCPower, powerMuxTps2121, buckTps54202, ldoAms1117, ldoSot235, ledIndicator];
+export { type BlockDef, BlockError, type BlockParam, type BlockResult, formatOhms, nearestStandard, SERIES } from './blockKit';
+
+export const BLOCKS: BlockDef[] = [rp2040Minimal, usbCPower, powerMuxTps2121, buckTps54202, ldoAms1117, ldoSot235, ledIndicator, ...MORE_BLOCKS];
 
 export const findBlock = (id: string): BlockDef | undefined => BLOCKS.find((b) => b.id === id);

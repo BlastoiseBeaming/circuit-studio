@@ -6,7 +6,7 @@ import type { BoardComponent, CopperLayer, OutlinePath, Project, Zone } from '..
 import { copperItems, analyzeConnectivity, courtyardBBox, syncBoard } from '../core/board';
 import { DRIFT_CODES, runDrc } from '../core/drc';
 import { copperLayers, primBBox } from '../core/shapes';
-import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, pointInPoly, rectOutline, rotatePt } from '../core/geom';
+import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, pointInPoly, rectOutline, rotatePt, polyBBox } from '../core/geom';
 import { buildNetlist } from '../core/netlist';
 import { strokeWidth, textWidth } from '../core/strokeFont';
 import { applyLabels, tidyLabels } from '../core/labels';
@@ -14,6 +14,10 @@ import { zoneFills } from '../core/zones';
 import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { findFootprint } from '../library';
+import { isGroundNetName } from '../core/build';
+import { schematicHeat } from '../core/heat';
+import { keepoutAreas } from '../core/keepout';
+import { moveOfPart, moveWithTracks } from '../pcb/follow';
 import { applyPlacement, type Edge, edgeSpots, isOnBoard, opensOntoBoard, suggestBoardSize } from '../pcb/autoplace';
 import { FINE_PITCH_RULES, tooFineForRules } from '../pcb/autoroute';
 import { applyLayout } from '../pcb/autolayout';
@@ -97,6 +101,14 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
     }, ['nets', 'width']),
   },
   {
+    name: 'set_net_current',
+    description: 'State the most a supply net has to deliver, in amps. The checks then work out how hot regulators and diodes get and whether the tracks are wide enough, and the router sizes new tracks of that net for it. Give it for the output of every regulator and for supplies that feed motors, LEDs or connectors; the current on the input side of a regulator follows from its output by itself. Use 0 to take a figure back. If you do not know the figure, ask or say what you assumed.',
+    input_schema: obj({
+      nets: { type: 'array', items: { type: 'string' }, description: 'Net names, e.g. ["+3V3"]' },
+      amps: num('Largest current in amps'),
+    }, ['nets', 'amps']),
+  },
+  {
     name: 'add_copper_pour',
     description: 'Add a copper pour (plane) covering the whole board on one copper layer, connected to one net, typically GND on the bottom layer. The pour keeps clear of other nets automatically and connects every pad and via of its net that it reaches, which removes most ground routing. Run update_board first so the parts are on the board.',
     input_schema: obj({
@@ -104,6 +116,11 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
       layer: { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'], description: 'Copper layer, default B.Cu' },
       relief: { type: 'string', enum: ['through-hole', 'all', 'none'], description: 'Which pads get thermal relief spokes, so they can be soldered without the pour drawing the heat away. Default through-hole. Use none for a pour that carries high current into through-hole terminals or cools a part.' },
     }, ['net']),
+  },
+  {
+    name: 'add_copper_free_area',
+    description: 'Reserve a rectangle on the board where no copper may be on any layer: pours flow round it, the router stays out and no part is placed in it. For antennas drawn on the board, capacitive sensors, or the gap between circuits that must stay apart. Radio modules imported from the supplier bring one for their antenna by themselves.',
+    input_schema: obj({ x1: num('Left edge in mm'), y1: num('Top edge in mm (down is positive)'), x2: num('Right edge in mm'), y2: num('Bottom edge in mm') }, ['x1', 'y1', 'x2', 'y2']),
   },
   {
     name: 'remove_copper_pour',
@@ -193,14 +210,16 @@ function staleRouting(p: Project, refs: Iterable<string>): string | null {
   return hit.size ? `Tracks already laid for ${[...hit].join(', ')} may no longer fit the moved parts: run clear_routing for those nets and autoroute again.` : null;
 }
 
-const inward = (ref: string): string => `${ref} opens onto the board, not over an edge, so nothing can be plugged in: use place_part with edge`;
+const inward = (p: Project, ref: string): string => (findFootprint(p, boardPart(p, ref).footprintId)?.keepouts?.length
+  ? `${ref} is a radio module and its antenna is over the board, where it hardly works: use place_part with edge, which seats it with the antenna beyond the edge`
+  : `${ref} opens onto the board, not over an edge, so nothing can be plugged in: use place_part with edge`);
 
 /** What is wrong with where this part sits, in words. */
 function placementProblems(p: Project, ref: string): string[] {
   const c = boardPart(p, ref);
   const out = runDrc(p).filter((v) => v.code !== 'unrouted' && !DRIFT_CODES.has(v.code) && v.ids?.includes(c.id)).map((v) => v.message);
   if (!isOnBoard(p, c)) out.unshift(`${ref} is outside the board outline`);
-  if (opensOntoBoard(p, c)) out.unshift(inward(ref));
+  if (opensOntoBoard(p, c)) out.unshift(inward(p, ref));
   return [...new Set(out)].slice(0, 12);
 }
 
@@ -257,13 +276,14 @@ export const boardHandlers: Record<string, Handler> = {
     return {
       outline: { extent: boxText(bb), width: mm(bb.x2 - bb.x1), height: mm(bb.y2 - bb.y1), corners: b.outline.pts.length, cutouts: b.cutouts.map((c) => boxText(outlineBBox(c))) },
       copper_layers: b.copperLayers,
-      rules: { clearance: b.rules.clearance, track_width: b.rules.trackWidth, edge_clearance: b.rules.edgeClearance, via: `${b.rules.viaDia}/${b.rules.viaDrill}`, net_widths: b.rules.netWidths ?? {} },
+      rules: { clearance: b.rules.clearance, track_width: b.rules.trackWidth, edge_clearance: b.rules.edgeClearance, via: `${b.rules.viaDia}/${b.rules.viaDrill}`, net_widths: b.rules.netWidths ?? {}, net_currents_a: b.rules.netCurrents ?? {} },
       parts: b.components.map((c) => ({
         ref: c.ref, value: c.value, footprint: c.footprintId, x: mm(c.x), y: mm(c.y), rotation: c.rot, ...(c.side === 'bottom' ? { side: 'bottom' } : {}), box: boxText(boxOf(p, c)),
         ...(isOnBoard(p, c) ? {} : { parked: true }),
       })),
       ...(missing.length ? { missing_from_board: missing } : {}),
-      pours: b.zones.map((z) => ({ net: z.net, layer: z.layer, has_copper: (fills.get(z.id) ?? []).length > 0 })),
+      copper_free_areas: keepoutAreas(p).map((a) => ({ ...(a.ref ? { of: a.ref } : {}), box: boxText(polyBBox(a.pts)) })),
+      pours: b.zones.filter((z) => !z.keepout).map((z) => ({ net: z.net, layer: z.layer, has_copper: (fills.get(z.id) ?? []).length > 0 })),
       tracks: b.tracks.length,
       vias: b.vias.length,
       unrouted_connections: analyzeConnectivity(p).ratsnest.length,
@@ -349,12 +369,18 @@ export const boardHandlers: Record<string, Handler> = {
       spot = { x: Number(input.x), y: Number(input.y), rot: rotation ?? c.rot };
     }
     const at = spot;
+    // On the same side the tracks come along. What cannot be kept tidy that way is open again afterwards.
+    const follow = side === c.side && !c.locked && p.board.tracks.length + p.board.vias.length > 0;
+    const next = follow ? moveWithTracks(p, [c.id], moveOfPart(c, at)).board : null;
     edit(ctx, (d) => {
+      if (next) Object.assign(d.board, { tracks: next.tracks, vias: next.vias });
       Object.assign(d.board.components.find((k) => k.ref === ref)!, { x: at.x, y: at.y, rot: at.rot, side });
     });
     const now = doc.get();
     const problems = placementProblems(now, ref);
-    const stale = staleRouting(now, [ref]);
+    const own = new Set(Object.values(c.padNets));
+    const lost = follow ? analyzeConnectivity(now).ratsnest.filter((r) => own.has(r.net)).length - analyzeConnectivity(p).ratsnest.filter((r) => own.has(r.net)).length : 0;
+    const stale = follow ? (lost > 0 ? `Its tracks were moved along, but ${lost} connection${lost === 1 ? '' : 's'} had no clean way to the new place and ${lost === 1 ? 'is' : 'are'} open: run autoroute.` : null) : staleRouting(now, [ref]);
     return { ref, x: mm(at.x), y: mm(at.y), rotation: at.rot, side, box: boxText(boxOf(now, boardPart(now, ref))), ...(problems.length ? { problems } : {}), ...(stale ? { routing: stale } : {}) };
   },
 
@@ -381,7 +407,7 @@ export const boardHandlers: Record<string, Handler> = {
     const size = suggestBoardSize(now);
     const stale = staleRouting(now, r.placed.map((m) => m.ref));
     const missing = missingParts(now);
-    const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => inward(c.ref));
+    const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => inward(now, c.ref));
     return {
       placed: r.placed.map((m) => ({ ref: m.ref, x: mm(m.x), y: mm(m.y), rotation: m.rot })),
       ...(r.unplaced.length ? { did_not_fit: r.unplaced, hint: `The board has no free spot left for these. About ${size.width} x ${size.height} mm would hold everything; set_board_outline changes the size.` } : {}),
@@ -411,7 +437,7 @@ export const boardHandlers: Record<string, Handler> = {
     });
     const now = doc.get();
     const fine = r.route.failed.length ? tooFineForRules(now) : [];
-    const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => inward(c.ref));
+    const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => inward(now, c.ref));
     const missing = missingParts(now);
     const size = suggestBoardSize(now);
     return {
@@ -455,6 +481,28 @@ export const boardHandlers: Record<string, Handler> = {
     return { net_widths: doc.get().board.rules.netWidths, ...(laid.length ? { note: `Tracks already laid on ${laid.join(', ')} keep their old width. clear_routing and autoroute to redo them.` } : {}) };
   },
 
+  set_net_current(input, ctx) {
+    const nets = strings(input.nets), amps = Number(input.amps);
+    if (!nets.length) throw new ToolError('Give at least one net.');
+    if (!(amps >= 0 && amps <= 100)) throw new ToolError('The current must be between 0 and 100 A.');
+    const known = new Set(buildNetlist(doc.get()).netlist.nets.map((n) => n.name));
+    for (const n of nets) {
+      if (!known.has(n)) throw new ToolError(`There is no net "${n}". Nets: ${[...known].slice(0, 40).join(', ')}.`);
+      if (isGroundNetName(n)) throw new ToolError('Ground needs no figure: give the currents of the supplies.');
+    }
+    edit(ctx, (d) => {
+      const all = { ...d.board.rules.netCurrents };
+      for (const n of nets) {
+        if (amps > 0) all[n] = amps;
+        else delete all[n];
+      }
+      d.board.rules.netCurrents = all;
+    });
+    const p = doc.get();
+    const hot = schematicHeat(p).map((v) => v.message);
+    return { net_currents: p.board.rules.netCurrents, ...(hot.length ? { too_hot: hot } : {}) };
+  },
+
   add_copper_pour(input, ctx) {
     const p = doc.get();
     const net = String(input.net).trim();
@@ -476,6 +524,17 @@ export const boardHandlers: Record<string, Handler> = {
           ? 'The pour has no copper yet: no pad of this net is on this layer inside the board outline. Place the parts on the board first.'
           : 'The pour has no copper yet because no pad of this net is on this layer. autoroute connects to it with vias where it needs them.',
     };
+  },
+
+  add_copper_free_area(input, ctx) {
+    const [x1, y1, x2, y2] = [input.x1, input.y1, input.x2, input.y2].map(Number);
+    if (![x1, y1, x2, y2].every(Number.isFinite) || x2 - x1 < 0.2 || y2 - y1 < 0.2) throw new ToolError('Give x1 < x2 and y1 < y2, in mm.');
+    const id = uid('z');
+    edit(ctx, (d) => {
+      d.board.zones.push({ id, net: '', layer: 'F.Cu', pts: [x1, y1, x2, y1, x2, y2, x1, y2], keepout: true });
+    });
+    const inside = runDrc(doc.get()).filter((v) => v.code === 'keepout' && v.ids?.includes(id)).map((v) => v.message);
+    return { area: [x1, y1, x2, y2], ...(inside.length ? { copper_in_it: inside.slice(0, 10), note: 'Move these away, or clear_routing and autoroute again.' } : {}) };
   },
 
   remove_copper_pour(input, ctx) {
@@ -582,7 +641,7 @@ export const boardHandlers: Record<string, Handler> = {
     // A part still parked beside the board fails every edge test; say it once instead.
     const ids = new Set(p.board.components.filter((c) => parked.includes(c.ref)).map((c) => c.id));
     const real = v.filter((x) => x.code !== 'unrouted' && x.code !== 'not-on-board' && (DRIFT_CODES.has(x.code) || !x.ids?.some((id) => ids.has(id))));
-    const facing = p.board.components.filter((c) => opensOntoBoard(p, c)).map((c) => inward(c.ref));
+    const facing = p.board.components.filter((c) => opensOntoBoard(p, c)).map((c) => inward(p, c.ref));
     const unrouted = v.filter((x) => x.code === 'unrouted').map((x) => x.message.replace(/^Unrouted: /, ''));
     const at = (x: (typeof v)[number]): string => (x.x === undefined ? x.message : `${x.message} (near ${mm(x.x)}, ${mm(x.y ?? 0)})`);
     return {

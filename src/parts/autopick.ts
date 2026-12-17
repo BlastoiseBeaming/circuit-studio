@@ -14,9 +14,11 @@
 // checking.
 import type { PartInfo, Project } from '../core/types';
 import { buildNetlist } from '../core/netlist';
-import { isGroundNetName } from '../core/build';
+import { voltsFromNet } from '../core/volts';
 import { parsePassiveQuery } from './passives';
 import type { PartResult, SearchOpts } from './types';
+
+export { voltsFromNet };
 
 export interface PartWish {
   kind: 'resistor' | 'capacitor' | 'led';
@@ -50,15 +52,6 @@ export interface PickReport {
 export type PartSearch = (query: string, opts?: SearchOpts) => Promise<PartResult[]>;
 
 const COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'white'];
-
-/** Voltage a net name states: "+3V3" 3.3, "-12V" -12, "VBUS" 5, "5V0" 5. Null when it says nothing. */
-export function voltsFromNet(name: string): number | null {
-  if (isGroundNetName(name)) return 0;
-  let m = /(?:^|[^A-Z0-9])(\d{1,2})V(\d{1,2})?(?![A-Z0-9])/i.exec(name);
-  if (m) return Number(`${m[1]}.${m[2] ?? 0}`) * (name.startsWith('-') ? -1 : 1);
-  m = /^V(?:BUS|USB)\d*$/i.exec(name);
-  return m ? 5 : null;
-}
 
 /** What each part without a supplier number needs. `only` limits it to some references. */
 export function partWishes(project: Project, only?: string[]): { wishes: PartWish[]; skipped: PickReport['skipped'] } {

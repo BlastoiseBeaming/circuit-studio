@@ -75,6 +75,16 @@ export class DocStore extends Store<Project> {
     this.emit();
   }
 
+  /** Add to the edit made last, so that both are undone together. For work that finishes a little after it. */
+  amend(recipe: (draft: Project) => void): void {
+    const after = produce(this.state, recipe);
+    if (after === this.state) return;
+    this.redoStack = [];
+    this.state = after;
+    this.historyVersion++;
+    this.emit();
+  }
+
   /** Abandon a run of transient edits. */
   cancel(): void {
     if (!this.pending) return;
@@ -157,6 +167,8 @@ export interface UiState {
   hiddenLayers: BoardLayer[];
   pcbGrid: number;
   showRatsnest: boolean;
+  /** Tracks stretch along when a part is moved, instead of staying behind. */
+  followTracks: boolean;
   /** Net highlighted across the editors. */
   highlightNet: string | null;
   erc: Violation[];
@@ -180,6 +192,7 @@ export const ui = new Store<UiState>({
   hiddenLayers: ['F.Fab', 'B.Fab', 'F.Paste', 'B.Paste', 'F.Mask', 'B.Mask'],
   pcbGrid: 0.25,
   showRatsnest: true,
+  followTracks: true,
   highlightNet: null,
   erc: [],
   drc: [],

@@ -5,6 +5,8 @@ import type { BoardComponent, CopperLayer, Project, Side, Violation } from './ty
 import { type BBox, bboxOverlap, fpRot, fpToWorld, pointInPoly, polyArea } from './geom';
 import { type Prim, padHole, placedPads, primBBox, primGap, primSegGap } from './shapes';
 import { analyzeConnectivity, boardPolygons, candidatePairs, copperItems, type CopperItem, courtyardBBox, sharesLayer, syncBoard } from './board';
+import { boardHeat } from './heat';
+import { keepoutAreas, reachesInto } from './keepout';
 import { placedGraphics } from './labels';
 import { strokeWidth, textStrokes } from './strokeFont';
 import { switcherProblems } from './switcherCheck';
@@ -108,6 +110,15 @@ export function runDrc(project: Project): Violation[] {
     }
   }
 
+  // Copper where there must be none.
+  for (const area of keepoutAreas(project)) {
+    const what = area.ref ? `the copper-free area of ${area.ref}` : 'a copper-free area';
+    for (const it of items) {
+      if (it.id === area.id || !reachesInto(it.prim, area.pts)) continue;
+      out.push({ severity: 'error', code: 'keepout', message: `${it.kind === 'pad' ? it.label : it.kind === 'via' ? `A via (${it.net || 'no net'})` : `A track of ${it.net || 'no net'}`} is in ${what}`, x: it.x, y: it.y, layer: it.layers[0], ids: [it.id, area.id] });
+    }
+  }
+
   // Overlapping parts on the same side.
   const boxes = board.components.map((c) => ({ c, b: courtyardBBox(c, findFootprint(project, c.footprintId)) }));
   for (let i = 0; i < boxes.length; i++) {
@@ -132,7 +143,7 @@ export function runDrc(project: Project): Violation[] {
   if (board.zones.length) {
     const fills = zoneFills(project);
     for (const z of board.zones) {
-      if ((fills.get(z.id) ?? []).length) continue;
+      if (z.keepout || (fills.get(z.id) ?? []).length) continue;
       out.push({
         severity: 'warning', code: 'zone-empty',
         message: `Copper zone on ${z.layer} for net ${z.net || '(none)'} has no copper: nothing on that net lies inside it`,
@@ -147,7 +158,7 @@ export function runDrc(project: Project): Violation[] {
     if (t.net && !padNets.has(t.net)) out.push({ severity: 'warning', code: 'stale-net', message: `Track belongs to net ${t.net}, which no longer has any pads`, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, layer: t.layer, ids: [t.id] });
   }
 
-  out.push(...holeProblems(project, items), ...looseCopper(project, items), ...silkProblems(project), ...switcherProblems(project, items), ...boardDrift(project));
+  out.push(...holeProblems(project, items), ...looseCopper(project, items), ...silkProblems(project), ...switcherProblems(project, items), ...boardHeat(project, items), ...boardDrift(project));
   return out;
 }
 

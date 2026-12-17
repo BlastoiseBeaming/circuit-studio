@@ -31,6 +31,8 @@ import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trac
 import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
 import { pointInFill, zoneFills } from '../core/zones';
+import { trackWidthOf } from '../core/heat';
+import { keepoutAreas } from '../core/keepout';
 import { findSwitchers, powerNets } from '../core/switcher';
 import { findFootprint } from '../library';
 import { trimLooseEnds } from './looseEnds';
@@ -268,7 +270,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const cy = (j: number) => y0 + j * g;
   const plane = W * H;
 
-  const widthOf = (net: string) => rules.netWidths?.[net] ?? rules.trackWidth;
+  // The nets of a switching regulator are sized below, by what each track of them does.
+  const widthOf = (net: string) => (heavyNets.has(net) ? rules.netWidths?.[net] ?? rules.trackWidth : trackWidthOf(rules, net));
   const switchers = findSwitchers(project);
   const switchNets = new Set(switchers.flatMap((s) => s.switchNets));
   const isPowerPad = powerPads(project, switchers);
@@ -345,6 +348,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
 
   // Board edge, cutouts and unplated holes are closed to everyone.
   const viaEdgeReach = rules.edgeClearance + rules.viaDia / 2;
+  // So are the areas without copper, up to their very edge.
+  const bare = keepoutAreas(project).map((a) => a.pts);
   for (let j = 0; j < H; j++) {
     for (let i = 0; i < W; i++) {
       const x = cx(i), y = cy(j);
@@ -353,6 +358,11 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       const at = j * W + i;
       for (const [w, owner] of owners) if (d < rules.edgeClearance + w / 2) for (let l = 0; l < L; l++) owner[l * plane + at] = BLOCKED;
       if (d < viaEdgeReach) viaOwner[at] = BLOCKED;
+      for (const a of bare) {
+        const off = pointInPoly(x, y, a) ? 0 : pointPolyEdgeDist(x, y, a);
+        for (const [w, owner] of owners) if (off < w / 2) for (let l = 0; l < L; l++) owner[l * plane + at] = BLOCKED;
+        if (off < rules.viaDia / 2) viaOwner[at] = BLOCKED;
+      }
     }
   }
   for (const c of board.components) {

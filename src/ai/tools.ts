@@ -10,6 +10,7 @@ import { buildNetlist, componentPins, runErc, unsuppliedNets } from '../core/net
 import { analyzeConnectivity } from '../core/board';
 import { outlineBBox, pointOnSeg, ptKey, rotatePt, samePt, snap } from '../core/geom';
 import { uid } from '../core/ids';
+import { widthForCurrent } from '../core/heat';
 import { embedDefs, findFootprint, findSymbol, libraryDevices, searchDevices } from '../library';
 import { sheetBBox, symbolBBox } from '../schematic/schgeom';
 import { detachPin } from '../schematic/detach';
@@ -622,11 +623,9 @@ const handlers: Record<string, Handler> = {
       return { time_constant_s: r * c, cutoff_hz: 1 / (2 * Math.PI * r * c) };
     }
     if (kind === 'track_width') {
-      // IPC-2221 for outer layers: I = 0.048 x dT^0.44 x A^0.725, A in square mils; 1 oz copper is 1.378 mil thick.
       const amps = need('current_a');
       const rise = input.temp_rise_c === undefined ? 10 : need('temp_rise_c'), oz = input.copper_oz === undefined ? 1 : need('copper_oz');
-      const area = (amps / (0.048 * rise ** 0.44)) ** (1 / 0.725);
-      return { width_mm: Number(((area / (oz * 1.378)) * 0.0254).toFixed(3)), for: `${amps} A, ${rise} C rise, ${oz} oz copper, outer layer (IPC-2221)`, note: 'Inner layers need roughly 2.6 times this width. A copper pour carries far more than a track.' };
+      return { width_mm: Number(widthForCurrent(amps, rise, oz).toFixed(3)), for: `${amps} A, ${rise} C rise, ${oz} oz copper, outer layer (IPC-2221)`, note: 'Inner layers need roughly 2.6 times this width. A copper pour carries far more than a track.' };
     }
     throw new ToolError(`Unknown calculation "${kind}".`);
   },
@@ -695,6 +694,8 @@ export function describeCall(name: string, input: unknown): string {
     case 'auto_layout': return 'Laying out the board (this can take a minute or two)';
     case 'tidy_labels': return 'Tidying the part labels';
     case 'set_design_rules': return 'Setting the design rules';
+    case 'add_copper_free_area': return 'Reserving an area without copper';
+    case 'set_net_current': return `Noting the current of ${Array.isArray(i.nets) ? i.nets.join(', ') : ''}`;
     case 'set_net_width': return `Setting the track width of ${Array.isArray(i.nets) ? i.nets.join(', ') : ''}`;
     case 'autoroute': return 'Autorouting the board';
     case 'clear_routing': return Array.isArray(i.nets) && i.nets.length ? `Clearing the tracks of ${i.nets.join(', ')}` : 'Clearing all tracks';

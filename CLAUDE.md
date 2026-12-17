@@ -6,7 +6,9 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 ## Commands
 
 - `npm run dev` — dev server on http://127.0.0.1:5173 (also serves the `/api/fetch` proxy)
-- `npm test` — unit tests (vitest, node environment, `src/**/*.test.ts`)
+- `start.cmd` — what the user's desktop icon runs: starts the dev server and opens the browser, or only
+  opens it when the server is up. `NO_OPEN=1` starts it without a browser or message boxes.
+- `npm test` — unit tests (vitest, node environment, `src/**/*.test.ts`, `server/**/*.test.ts`)
 - `npm run test:ui` — click-through tests in the installed Edge (`e2e/`, Playwright; own server on port
   5199, no outside network, the Anthropic API is played by a script). `UI_BROWSER=chrome` for Chrome.
 - `npm run typecheck` — `tsc --noEmit`
@@ -30,29 +32,38 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
   project go through `vault.open` / `vault.openStored`, never `doc.load`. Work that waits for something
   (network, workers) must check `doc.generation` or the board before it writes: the person may have
   opened another project meanwhile.
+- Backup copies are files beside the program folder (`../Circuit Studio backups`, or `CIRCUIT_BACKUPS`), written by
+  `server/backup.ts` at the request of `src/core/backup.ts`. Anything that starts a dev server for testing must set
+  `CIRCUIT_BACKUPS`, or test projects land in the user's own folder (`playwright.config.ts` does).
+- Whatever moves parts on the board goes through `src/pcb/follow.ts` (`moveWithTracks`), so that tracks come along.
 - Build designs through `src/core/build.ts` (`addComponent`, `connectPinToNet`, ...) so hand-placed and
   AI-placed parts are made the same way.
 - Diodes and LEDs: pin / pad 1 is the **cathode** (KiCad convention).
 - Switching regulators are found by `findSwitchers` in `src/core/switcher.ts` (by connections, not part
   numbers). Placer, router, rule check and schematic arranger all go by it: teach it, not each of them.
+- Voltages are read from net names (`src/core/volts.ts`); currents are stated per net in `rules.netCurrents`. Width of
+  new tracks: `trackWidthOf` in `src/core/heat.ts`, never `rules.netWidths` directly.
+- Copper-free areas come from `keepoutAreas` (`src/core/keepout.ts`): footprints (`keepouts`, antennas) and zones with
+  `keepout`. Code that goes over `board.zones` has to skip the latter.
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
 
 ## Layout
 
 - `src/core` — types, geometry, store, project storage, netlist + ERC, board sync + ratsnest, DRC
   (`drc.ts`, `switcherCheck.ts`), sample project
-- `src/library` — built-in symbols, parametric footprints (with 3D solids), device catalog
+- `src/library` — built-in symbols, parametric footprints (with 3D solids), device catalog, own parts (`custom.ts`, `ownParts.ts`)
 - `src/schematic`, `src/pcb`, `src/view3d` — the three editors / viewers
 - `src/fab` — Gerber, drill, BOM, pick-and-place
 - `src/parts` — supplier search and CAD import
+- `src/print` — PDF writer and the printed pages
 - `src/ai` — assistant chat and design tools
 - `src/ui` — shared widgets
 - `e2e` — click-through tests
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-16. `npm test`: 583 passing,
-`npm run test:ui`: 16 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-17. `npm test`: 713 passing,
+`npm run test:ui`: 23 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -124,7 +135,7 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   makes it power only, so it can be placed twice), TPS2121 priority power multiplexer (imports
   C485916; pinout, dividers, current limit and land pattern checked against TI datasheet SLVSEA3F),
   TPS54202 buck converter (imports C191884, values checked against the TI datasheet figures), two
-  LDOs, indicator LED. Tools are tested offline
+  LDOs, indicator LED, and those of `moreBlocks.ts`. Tools are tested offline
   (`tools.test.ts`) and the chat loop against a scripted API (`e2e/assistant.spec.ts`). First live run by the
   user on 2026-12-16 (5 V to 3.3 V switching supply with LED and board): worked, they missed wires in
   the schematic, which led to the arranger. The layout rules for switching regulators came from a review
@@ -138,6 +149,27 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   `examples/`, which is git-ignored (decided by the user on 2026-12-14: boards made with the app are
   not part of the software and stay out of the repository). Open the project with `File > Open`.
   Its passives are generic values with no LCSC part numbers yet, so the BOM is not order-ready.
+
+Done on 2026-12-17 (the user chose these from a list of gaps; circuit simulation is put off until they bring it up):
+- Backups: every project and the shelf of own parts are copied after a save, at most every 30 s, and on start whatever
+  was missed. Copies thin out with age. File > Backups opens one beside the original. The endpoint answers only the
+  app's own page.
+- Tracks follow a moved part (`src/pcb/follow.ts`): drag, rotate, properties and the assistant's place_part. The first
+  pieces travel with the part, the rest is joined with 45 degree pieces, cheapest clean way first; a via that serves
+  only the part travels too. What cannot be kept clean is left open, and `reconnect.ts` lets the autorouter close it
+  within the same undo step (`doc.amend`). Measured on nine boards, 675 moves of up to 2 mm: 5
+  connections lost (284 if the tracks stay behind); at 4 mm 61 in 225. Wide tracks overlap near pads: `brushes` tells
+  that from a junction.
+- Power inductors `L_Power_*` / `L_Molded_*`, pads measured against 16 real parts; `coilFootprint(uH, A)` picks the size.
+- Part editor (New part in the library, "Make my own version" on a placed part): pins from a pasted list, pads from
+  datasheet dimensions or by hand. Own parts live in localStorage (`circuit-studio.own-parts`), ids start with `own:`.
+  `swapSymbol` changes the symbol of placed parts and refuses if the circuit would not stay the same.
+- PDF / print (`src/print`, Ctrl+P): schematic sheets, board sides to scale, parts list. Own writer, standard fonts.
+- Heat (`src/core/heat.ts`): regulators, resistors, diodes, and tracks too thin for a stated current. Silent where a
+  voltage or current is not known. Estimates, good to about 30 %; package figures are typical datasheet values.
+- Blocks (`src/ai/moreBlocks.ts`): ESP32-S3 module, TP4056 charger, DRV8833 motor driver, BME280 sensor, MOSFET switch.
+  Pinouts and values read from the makers' datasheets on 2026-12-17. None has been built. A radio module is seated at
+  the edge with its antenna beyond it.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
@@ -170,7 +202,7 @@ Skipped because they need the user: opening exports in KiCad
 or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
-- Auto-layout knows nothing about heat, nor about noise and current paths outside switching regulators;
+- Auto-layout does not place parts by heat, and knows nothing about noise and current paths outside switching regulators;
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`
   for double-clicks. Dialogs opened from a canvas press must focus on a timer (see `ui/dialogs.tsx`).
@@ -179,7 +211,7 @@ Known gaps / next:
 - KiCad schematic export and KiCad import; multi-unit symbols
 - JLCPCB placement: rotations are checked against EasyEDA drawings but no assembly order has been placed
 - EasyEDA throttles bursts (403) after some tens of requests; the app then uses the jlcsearch cache
-- Digi-Key / Mouser providers (need the user's API keys); circuit simulation; desktop packaging
+- Digi-Key / Mouser providers (need the user's API keys); circuit simulation (put off by the user on 2026-12-17); desktop packaging
 - Decided by the user on 2026-12-06: this software is for their OWN USE ONLY, not to be shared or
   published. That is why the EasyEDA-based part import and the verbatim fixtures in
   `src/parts/fixtures/` are kept as they are. EasyEDA's API responses carry a licence notice (library

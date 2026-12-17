@@ -30,6 +30,7 @@
 import type { BoardComponent, FootprintDef, Project } from '../core/types';
 import { type BBox, fpToWorld, outlineBBox, outlineToPoly, pointInPoly, polyArea } from '../core/geom';
 import { courtyardBBox } from '../core/board';
+import { keepoutFront } from '../core/keepout';
 import { placedPads, primBBox } from '../core/shapes';
 import { isGroundNetName, isPowerNetName } from '../core/build';
 import { faradsOf, findSwitchers, ownCaps, type StorageCap } from '../core/switcher';
@@ -290,8 +291,28 @@ function isConnector(c: BoardComponent, fp: FootprintDef): boolean {
   return /USB|PinHeader|TerminalBlock|HDR|CONN/i.test(fp.id);
 }
 
+/** Parts that belong at an edge of the board: connectors, and radio modules with their antenna over it. */
+const atEdge = (c: BoardComponent, fp: FootprintDef): boolean => isConnector(c, fp) || !!fp.keepouts?.length;
+
+/**
+ * The body as far as it stands on the board when its front is at the edge. A radio module stops where its
+ * antenna begins: makers want the antenna beyond the edge, with no board below it.
+ */
+function seatBox(c: BoardComponent, fp: FootprintDef, rot: number): BBox {
+  const b = bodyBox(c, fp, rot), area = fp.keepouts?.[0], front = area && keepoutFront(fp);
+  if (!area || !front) return b;
+  const probe: BoardComponent = { ...c, x: 0, y: 0, rot }, f = fpToWorld(probe, front[0], front[1]);
+  const pts = Array.from({ length: area.length / 2 }, (_, i) => fpToWorld(probe, area[i * 2], area[i * 2 + 1]));
+  const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+  if (f.x > 0.9) return { ...b, x2: Math.min(...xs) };
+  if (f.x < -0.9) return { ...b, x1: Math.max(...xs) };
+  return f.y > 0 ? { ...b, y2: Math.min(...ys) } : { ...b, y1: Math.max(...ys) };
+}
+
 /** Which way the part's opening faces, in footprint coordinates, or null when it has no obvious front. */
 function frontOf(c: BoardComponent, fp: FootprintDef): [number, number] | null {
+  const antenna = keepoutFront(fp);
+  if (antenna) return antenna;
   const m = /faces ([+-])([XY])/i.exec(fp.description ?? '');
   if (m) return m[2].toUpperCase() === 'X' ? [m[1] === '+' ? 1 : -1, 0] : [0, m[1] === '+' ? 1 : -1];
   const pads = fp.pads.filter((p) => p.type !== 'npth');
@@ -374,7 +395,7 @@ export function* edgeSpots(project: Project, c: BoardComponent, edge: Edge, alon
   const upright = edge === 'left' || edge === 'right'; // slides up and down rather than sideways
   const far = edge === 'right' || edge === 'bottom'; // the edge at the larger coordinate
   const at = (turn: number): BoardComponent => ({ ...c, x: 0, y: 0, rot: turn });
-  const front = isConnector(c, fp) ? frontOf(c, fp) : null;
+  const front = atEdge(c, fp) ? frontOf(c, fp) : null;
   const reachOf = (b: BBox): number => (edge === 'left' ? -b.x1 : edge === 'right' ? b.x2 : edge === 'top' ? -b.y1 : b.y2);
 
   let turn = rot;
@@ -394,7 +415,7 @@ export function* edgeSpots(project: Project, c: BoardComponent, edge: Edge, alon
   const copper = copperBox(placed, fp);
   const outward = front ? fpToWorld(placed, front[0], front[1]) : null;
   const opensOut = !!outward && (upright ? outward.x : outward.y) * (far ? 1 : -1) > 0.99;
-  const body = opensOut ? reachOf(bodyBox(c, fp, turn)) - (fp.smd ? 0.3 : 0) : reachOf(court) + margin;
+  const body = opensOut ? reachOf(seatBox(c, fp, turn)) - (fp.smd && !fp.keepouts?.length ? 0.3 : 0) : reachOf(court) + margin;
   const reach = Math.max(body, Number.isFinite(copper.x1) ? reachOf(copper) + project.board.rules.edgeClearance : 0);
 
   const [bodyLo, bodyHi] = upright ? [court.y1, court.y2] : [court.x1, court.x2];
@@ -443,7 +464,8 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
   const poly = outlineToPoly(board.outline, 0.05);
   const result: AutoplaceResult = { placed: [], unplaced: [], wireLength: 0 };
   if (poly.length < 6) return result;
-  const cutouts = board.cutouts.filter((c) => c.pts.length >= 2).map((c) => outlineToPoly(c, 0.05));
+  // An area without copper is no place for parts either.
+  const cutouts = [...board.cutouts.filter((c) => c.pts.length >= 2).map((c) => outlineToPoly(c, 0.05)), ...board.zones.filter((z) => z.keepout && z.pts.length >= 6).map((z) => z.pts)];
   const bb = outlineBBox(board.outline);
   const wanted = opts.refs ? new Set(opts.refs) : null;
 
@@ -476,7 +498,7 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
     parts.push({
       c, movable, box, pads, x: c.x, y: c.y, k: 0, placed: !movable,
       kind: isHole(fp) ? 'hole' : isConnector(c, fp) ? 'connector' : 'part',
-      front: frontOf(c, fp), onEdge: false, smd: fp.pads.every((q) => q.type === 'smd'), area: (box[0].x2 - box[0].x1) * (box[0].y2 - box[0].y1), signalNets: [], halo: 0, ties: [], chip: -1, rank: 0, shun: -1,
+      front: atEdge(c, fp) ? frontOf(c, fp) : null, onEdge: false, smd: fp.pads.every((q) => q.type === 'smd'), area: (box[0].x2 - box[0].x1) * (box[0].y2 - box[0].y1), signalNets: [], halo: 0, ties: [], chip: -1, rank: 0, shun: -1,
     });
     padNumbers.push(fp.pads.filter((p) => p.type !== 'npth').map((p) => p.number));
   }
@@ -515,7 +537,8 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
   // large parts, which are placed first, press up against the chip and shut the capacitors out.
   for (const p of parts) {
     const caps = parts.filter((q) => q !== p && q.ties.length && parts[q.chip] === p);
-    if (caps.length >= 3) p.halo = Math.max(...caps.map((q) => Math.min(q.box[0].x2 - q.box[0].x1, q.box[0].y2 - q.box[0].y1))) + BYPASS_GAP + spacing;
+    // A module seated at the edge can have a connector right beside it, so there one is enough.
+    if (caps.length >= (p.front ? 1 : 3)) p.halo = Math.max(...caps.map((q) => Math.min(q.box[0].x2 - q.box[0].x1, q.box[0].y2 - q.box[0].y1))) + BYPASS_GAP + spacing;
   }
 
   /** Parts being moved together: they do not block each other's way. */
@@ -758,8 +781,8 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
   const general = movable.filter((i) => parts[i].kind !== 'hole' || !parts[i].placed);
   run(general);
 
-  // ---- connectors with a front go flush to the nearest edge, opening outward; then the rest is placed again round them
-  const edgeParts = general.filter((i) => parts[i].placed && parts[i].kind === 'connector' && parts[i].front);
+  // ---- connectors with a front, and radio modules, go flush to the nearest edge, opening outward; then the rest is placed again round them
+  const edgeParts = general.filter((i) => parts[i].placed && parts[i].front);
   if (edgeParts.length) {
     for (const i of general) if (!edgeParts.includes(i)) parts[i].placed = false;
     const wish = edgeParts.map((i) => ({ i, x: parts[i].x, y: parts[i].y }));
@@ -810,7 +833,7 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
  */
 export function opensOntoBoard(project: Project, c: BoardComponent): boolean {
   const fp = findFootprint(project, c.footprintId);
-  const front = fp && isConnector(c, fp) ? frontOf(c, fp) : null;
+  const front = fp && atEdge(c, fp) ? frontOf(c, fp) : null;
   if (!fp || !front || !isOnBoard(project, c)) return false;
   // Just past the middle of the body's front face there should be no board left.
   const b = bodyBox({ ...c, side: 'top' }, fp);

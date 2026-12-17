@@ -107,6 +107,8 @@ test('takes over the project saved by the version before', async ({ app }) => {
   const old = { ...(await project(app)), name: 'Old autosave' };
   const page = app;
   await menu(page, 'New project');
+  // Until it is there, the old tab's project could still be written down as the one to reopen.
+  await expect(page.locator('.project-name')).toHaveText('Untitled');
   await page.evaluate((json) => {
     localStorage.setItem('circuit-studio.project', json);
     sessionStorage.clear();
@@ -116,4 +118,40 @@ test('takes over the project saved by the version before', async ({ app }) => {
   expect(await page.evaluate(() => localStorage.getItem('circuit-studio.project'))).toBeNull();
   await tab(page, 'PCB');
   await expect(page.locator('svg.canvas')).toBeVisible();
+});
+
+test('keeps backup copies on disk, and opens one beside the project it came from', async ({ app }) => {
+  await demo(app);
+  await rename(app, 'Backed up lamp');
+  await saved(app);
+  await menu(app, 'Backups');
+  const box = app.getByRole('dialog', { name: 'Backup copies' });
+  await expect(box.locator('select option:checked')).toHaveText('Backed up lamp (open now)');
+  await expect(box.locator('.path')).toContainText('ui-backups');
+  await expect(box.locator('.project-row').first()).toContainText('Latest');
+
+  // Delete everything, also from the browser: the file on disk still has it.
+  const before = (await project(app)).sheets[0].components.length;
+  await box.getByRole('button', { name: 'Close' }).click();
+  await menu(app, 'New project');
+  await menu(app, 'Projects');
+  await app.getByTitle('Delete Backed up lamp').click();
+  await expect(app.locator('.modal', { hasText: 'backup copies stay under File > Backups' })).toBeVisible();
+  await app.locator('.modal .btn.danger').click();
+  await app.getByRole('dialog', { name: 'Projects in this browser' }).getByRole('button', { name: 'Close' }).click();
+  await menu(app, 'Backups');
+  await box.locator('select').selectOption({ label: 'Backed up lamp' });
+  await box.getByRole('button', { name: 'Open', exact: true }).first().click();
+  await expect(app.locator('.project-name')).toHaveText(/^Backed up lamp \(.+\)$/);
+  expect((await project(app)).sheets[0].components.length).toBe(before);
+  await expect(app.locator('[data-backup="ok"]')).toContainText('backup at');
+});
+
+test('says so when no backup copy can be made, and goes on working', async ({ page, errors }) => {
+  await prepare(page, errors);
+  await page.route('**/api/backup**', (r) => r.fulfill({ status: 500, json: { error: 'the disk is full' } }));
+  await page.goto('/');
+  await demo(page);
+  await saved(page);
+  await expect(page.locator('[data-backup="failed"]')).toContainText('No backup copy: the disk is full');
 });

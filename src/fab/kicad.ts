@@ -10,6 +10,7 @@ import type { BoardComponent, FootprintDef, FpGraphic, OutlinePath, Pad, Project
 import { arcFromBulge, normDeg, rotatePt } from '../core/geom';
 import { placedGraphics } from '../core/labels';
 import { copperLayers, isSlot } from '../core/shapes';
+import { keepoutAreas } from '../core/keepout';
 import { findFootprint } from '../library';
 
 const n = (v: number): string => {
@@ -223,8 +224,20 @@ export function exportKicadPcb(project: Project): KicadExport {
     out.push(`  (via (at ${n(v.x)} ${n(v.y)}) (size ${n(v.dia)}) (drill ${n(v.drill)}) (layers "F.Cu" "B.Cu") (net ${netCode.get(v.net) ?? 0}) (tstamp ${uuid()}))`);
   }
 
+  for (const area of keepoutAreas(project)) {
+    const xy: string[] = [];
+    for (let i = 0; i < area.pts.length; i += 2) xy.push(`(xy ${n(area.pts[i])} ${n(area.pts[i + 1])})`);
+    out.push(`  (zone (net 0) (net_name "") (layers ${layers.map((l) => `"${l}"`).join(' ')}) (tstamp ${uuid()}) (hatch edge 0.5)`);
+    out.push('    (connect_pads (clearance 0))');
+    out.push('    (min_thickness 0.25) (filled_areas_thickness no)');
+    out.push('    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))');
+    out.push('    (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))');
+    out.push(`    (polygon (pts ${xy.join(' ')}))`);
+    out.push('  )');
+  }
+
   for (const z of board.zones) {
-    if (!layers.includes(z.layer) || z.pts.length < 6) continue;
+    if (z.keepout || !layers.includes(z.layer) || z.pts.length < 6) continue;
     const xy: string[] = [];
     for (let i = 0; i < z.pts.length; i += 2) xy.push(`(xy ${n(z.pts[i])} ${n(z.pts[i + 1])})`);
     const clearance = z.clearance ?? board.rules.clearance;
@@ -237,7 +250,7 @@ export function exportKicadPcb(project: Project): KicadExport {
     out.push(`    (polygon (pts ${xy.join(' ')}))`);
     out.push('  )');
   }
-  if (board.zones.length) warnings.push('Copper pours are exported as outlines: press B in KiCad to fill them.');
+  if (board.zones.some((z) => !z.keepout)) warnings.push('Copper pours are exported as outlines: press B in KiCad to fill them.');
   out.push(')');
   return { content: out.join('\n') + '\n', warnings };
 }

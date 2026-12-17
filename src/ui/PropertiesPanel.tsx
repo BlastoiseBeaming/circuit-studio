@@ -3,14 +3,19 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CopperLayer, FootprintDef, PartInfo, Project, SymbolDef, Zone } from '../core/types';
 import { doc, ui, useDoc, useUi } from '../core/store';
-import { getSheet } from '../core/build';
+import { getSheet, isGroundNetName, isPowerNetName } from '../core/build';
 import { circleOutline, outlineBBox, rectOutline } from '../core/geom';
 import { copperLayers } from '../core/shapes';
+import { heatNote, trackWidthOf } from '../core/heat';
 import { labelAt, placedLabel } from '../core/labels';
 import { zoneFills } from '../core/zones';
 import { allFootprints, embedDefs, findFootprint, findSymbol, libraryDevices } from '../library';
+import { moveItems, moveOfPart, moveWithTracks } from '../pcb/follow';
 import { importDxfOutline } from '../pcb/importOutline';
+import { reconnect } from '../pcb/reconnect';
+import { toast } from './dialogs';
 import { Icon } from './icons';
+import { editPlaced } from './PartEditor';
 
 export function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
   return (
@@ -182,6 +187,7 @@ function SchematicProps() {
           <div className="props-head">Power port</div>
           <Field label="Net name"><TextInput value={c.value} onCommit={(v) => v.trim() && edit(c.id, (x) => { x.value = v.trim(); })} /></Field>
           <p className="muted small">Every power port and label with this name is one net, on every sheet.</p>
+          <NetCurrent net={c.value} />
         </div>
       );
     }
@@ -202,12 +208,14 @@ function SchematicProps() {
           })} />
         </Field>
         {fp && <div className="muted small">{fp.description}</div>}
+        <button className="btn small" onClick={() => editPlaced(c.id)} title="Change the pins or the pads of this part. The library's own version stays as it is"><Icon name="edit" size={14} /> {sym?.source === 'custom' ? 'Edit this part…' : 'Make my own version…'}</button>
         <div className="props-sub">Real part</div>
         <PartCard part={c.part} onClear={() => edit(c.id, (x) => { delete x.part; })} />
         <label className="check">
           <input type="checkbox" checked={!!c.dnp} onChange={(e) => edit(c.id, (x) => { if (e.target.checked) x.dnp = true; else delete x.dnp; })} />
           Do not populate (leave out of BOM and assembly)
         </label>
+        <HeatNote refName={c.ref} onBoard={false} />
         {sym && sym.pins.length > 0 && sym.pins.length <= 64 && (
           <>
             <div className="props-sub">Pins</div>
@@ -257,6 +265,7 @@ function SchematicProps() {
           if (t) t.name = v.trim();
         })} /></Field>
         <p className="muted small">Labels with the same name are connected, even on different sheets.</p>
+        <NetCurrent net={l.name} />
       </div>
     );
   }
@@ -297,6 +306,77 @@ function SchematicProps() {
         <li>Open the PCB tab and press <strong>Update from schematic</strong>.</li>
       </ol>
     </div>
+  );
+}
+
+/** The most a net has to deliver. Nothing given means that its heat and its tracks are not judged. */
+function setNetCurrent(net: string, amps: number): void {
+  doc.update((d) => {
+    const all = { ...d.board.rules.netCurrents };
+    if (amps > 0) all[net] = amps;
+    else delete all[net];
+    d.board.rules.netCurrents = all;
+  });
+}
+
+function NetCurrent({ net }: { net: string }) {
+  const amps = useDoc((p) => p.board.rules.netCurrents?.[net]);
+  if (!net || isGroundNetName(net)) return null;
+  return (
+    <>
+      <Field label={`Largest current of ${net}`} hint="The most everything on this supply draws together. 0 when you do not know"><NumInput value={amps ?? 0} unit="A" min={0} step={0.1} onCommit={(v) => setNetCurrent(net, v)} /></Field>
+      <p className="muted small">With it, the checks tell when a regulator or a track gets too hot.</p>
+    </>
+  );
+}
+
+function HeatNote({ refName, onBoard }: { refName: string; onBoard: boolean }) {
+  const project = useDoc((p) => p);
+  const note = useMemo(() => heatNote(project, refName, onBoard), [project, refName, onBoard]);
+  return note && (
+    <>
+      <div className="props-sub">Heat</div>
+      <div className={`small ${note.hot ? 'warn-text' : 'muted'}`} data-heat={note.hot ? 'hot' : 'fine'}>{note.text}</div>
+    </>
+  );
+}
+
+/** Current and track width of the supplies, and of every other net that has one set. */
+function SupplySettings() {
+  const project = useDoc((p) => p);
+  const { rules } = project.board;
+  const nets = useMemo(() => {
+    const set = (n: string): boolean => !!rules.netCurrents?.[n] || rules.netWidths?.[n] !== undefined;
+    const all = [...new Set([...project.board.components.flatMap((c) => Object.values(c.padNets)), ...Object.keys(rules.netCurrents ?? {}), ...Object.keys(rules.netWidths ?? {})])]
+      .filter(Boolean).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    return { all, shown: all.filter((n) => set(n) || (isPowerNetName(n) && !isGroundNetName(n))) };
+  }, [project.board.components, rules]);
+  const [extra, setExtra] = useState<string[]>([]);
+  const shown = [...nets.shown, ...extra.filter((n) => !nets.shown.includes(n))];
+  const setWidth = (net: string, v: number): void => doc.update((d) => {
+    const all = { ...d.board.rules.netWidths };
+    if (v > 0) all[net] = v;
+    else delete all[net];
+    d.board.rules.netWidths = all;
+  });
+  if (!nets.all.length) return null;
+  return (
+    <>
+      <div className="props-sub">Supplies</div>
+      <div className="net-table">
+        <span className="muted small">Net</span><span className="muted small">Current</span><span className="muted small">New tracks</span>
+        {shown.map((n) => [
+          <span key={n} className="mono small" title={n}>{n}</span>,
+          <NumInput key={`${n}a`} value={rules.netCurrents?.[n] ?? 0} unit="A" min={0} step={0.1} onCommit={(v) => setNetCurrent(n, v)} />,
+          <NumInput key={`${n}w`} value={trackWidthOf(rules, n)} min={0} step={0.05} onCommit={(v) => setWidth(n, v)} />,
+        ])}
+      </div>
+      <select className="input" value="" aria-label="Add a net to the list" onChange={(e) => e.target.value && setExtra([...extra, e.target.value])}>
+        <option value="">Add another net…</option>
+        {nets.all.filter((n) => !shown.includes(n) && !isGroundNetName(n)).map((n) => <option key={n} value={n}>{n}</option>)}
+      </select>
+      <p className="muted small">Give the most each supply has to deliver, and the checks watch for tracks and regulators that get too hot. The width follows from the current unless you set it; 0 goes back to that.</p>
+    </>
   );
 }
 
@@ -348,6 +428,7 @@ function BoardSettings() {
         <Field label="Hole spacing" hint="Minimum distance between the edges of two drilled holes"><NumInput value={board.rules.minHoleGap} min={0.1} step={0.05} onCommit={(v) => rule('minHoleGap', v)} /></Field>
       </div>
       <p className="muted small">Defaults suit JLCPCB and PCBWay standard 2-layer service.</p>
+      <SupplySettings />
     </div>
   );
 }
@@ -369,6 +450,14 @@ function BoardProps() {
       const x = d.board.components.find((y) => y.id === c.id);
       if (x) fn(x);
     });
+    const move = (to: Partial<{ x: number; y: number; rot: number }>) => {
+      if (c.locked) return toast(`${c.ref} is locked. Unlock it to move it.`, 'info');
+      const m = moveOfPart(c, { x: to.x ?? c.x, y: to.y ?? c.y, rot: to.rot ?? c.rot });
+      const before = doc.get(), follow = ui.get().followTracks;
+      const next = follow ? moveWithTracks(before, [c.id], m) : moveItems(before, new Set([c.id]), m);
+      doc.update((d) => { d.board = next.board; });
+      if (follow) void reconnect(before);
+    };
     const nets = [...new Set(Object.values(c.padNets))];
     const label = placedLabel(c, fp);
     return (
@@ -376,9 +465,9 @@ function BoardProps() {
         <div className="props-head">{c.ref} <span className="muted">{c.value}</span></div>
         <div className="muted small">{fp?.description ?? c.footprintId}</div>
         <div className="grid2">
-          <Field label="X"><NumInput value={c.x} step={0.25} onCommit={(v) => upd((x) => { x.x = v; })} /></Field>
-          <Field label="Y"><NumInput value={c.y} step={0.25} onCommit={(v) => upd((x) => { x.y = v; })} /></Field>
-          <Field label="Rotation"><NumInput value={c.rot} step={45} unit="°" onCommit={(v) => upd((x) => { x.rot = ((v % 360) + 360) % 360; })} /></Field>
+          <Field label="X"><NumInput value={c.x} step={0.25} onCommit={(v) => move({ x: v })} /></Field>
+          <Field label="Y"><NumInput value={c.y} step={0.25} onCommit={(v) => move({ y: v })} /></Field>
+          <Field label="Rotation"><NumInput value={c.rot} step={45} unit="°" onCommit={(v) => move({ rot: v })} /></Field>
           <Field label="Side">
             <select className="input" value={c.side} onChange={(e) => upd((x) => { x.side = e.target.value as 'top' | 'bottom'; })}>
               <option value="top">Top</option>
@@ -410,6 +499,7 @@ function BoardProps() {
             </button>
           ))}
         </div>
+        <HeatNote refName={c.ref} onBoard />
         <div className="muted small">{nets.length} nets. Click a pad to highlight its net.</div>
         <p className="muted small">Value, footprint and nets come from the schematic. Change them there, then update the board.</p>
       </div>
@@ -453,6 +543,15 @@ function BoardProps() {
     );
   }
   const zone = selection.length === 1 ? board.zones.find((z) => z.id === selection[0]) : undefined;
+  if (zone?.keepout) {
+    return (
+      <div className="props">
+        <div className="props-head">Copper-free area</div>
+        <p className="muted small">No copper may be in here on any layer: pours flow round it, the autorouter stays out, parts are not placed in it, and the checks report whatever is there. Radio modules bring one for their antenna by themselves.</p>
+        <button className="btn small" onClick={() => { doc.update((d) => { d.board.zones = d.board.zones.filter((z) => z.id !== zone.id); }); ui.patch({ selection: [] }); }}>Delete area</button>
+      </div>
+    );
+  }
   if (zone) {
     const upd = (fn: (z: Zone) => void) => doc.update((d) => {
       const z = d.board.zones.find((x) => x.id === zone.id);

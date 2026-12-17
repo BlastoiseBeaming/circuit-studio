@@ -249,6 +249,8 @@ export interface FootprintDef {
   pads: Pad[];
   graphics: FpGraphic[];
   model?: Model3D;
+  /** Areas without copper on any layer, such as below an antenna: x,y pairs. See core/keepout.ts. */
+  keepouts?: number[][];
   /** True when the part is surface-mount (goes in the placement file). */
   smd: boolean;
   source?: LibSource;
@@ -340,6 +342,8 @@ export interface Zone {
    * through-hole pads (the default), all pads but large heat pads, or none.
    */
   relief?: 'through-hole' | 'all' | 'none';
+  /** The opposite of a pour: no copper in here, on any layer. Net and layer mean nothing then. */
+  keepout?: boolean;
   /** Computed fill: list of polygons, each [outer, hole, hole...] as x,y pair arrays. */
   filled?: number[][][];
 }
@@ -384,6 +388,8 @@ export interface DesignRules {
   edgeClearance: number;
   /** Per-net default track widths, e.g. { GND: 0.5 }. */
   netWidths?: Record<string, number>;
+  /** The most a net has to deliver, in amperes, e.g. { '+5V': 2 }. Heat and track widths are judged by it. */
+  netCurrents?: Record<string, number>;
 }
 
 export interface Board {

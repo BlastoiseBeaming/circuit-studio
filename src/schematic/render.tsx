@@ -175,7 +175,7 @@ export const LabelView = memo(function LabelView({ label, selected, highlighted 
 });
 
 /** Small symbol preview for the library list. */
-export function SymbolPreview({ symbol, size = 72 }: { symbol: SymbolDef; size?: number }) {
+export function SymbolPreview({ symbol, size = 72, allNames }: { symbol: SymbolDef; size?: number; allNames?: boolean }) {
   const b = symbolBBox(symbol, 1, true);
   const pad = 1.5;
   const w = b.x2 - b.x1 + pad * 2;
@@ -185,7 +185,7 @@ export function SymbolPreview({ symbol, size = 72 }: { symbol: SymbolDef; size?:
     <svg className="sym-preview" width={size} height={size} viewBox={`${b.x1 - pad} ${b.y1 - pad} ${w} ${h}`} preserveAspectRatio="xMidYMid meet">
       <g className="sch-comp">
         <SymbolGraphics symbol={symbol} />
-        {symbol.pins.length <= 16 && symbol.pins.map((p, i) => <g key={i}>{pinTexts(probe, symbol, p, String(i))}</g>)}
+        {(allNames || symbol.pins.length <= 16) && symbol.pins.map((p, i) => <g key={i}>{pinTexts(probe, symbol, p, String(i))}</g>)}
       </g>
     </svg>
   );

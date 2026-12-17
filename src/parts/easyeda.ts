@@ -30,6 +30,7 @@
 import type {
   FootprintDef, FpGraphic, FpLayer, Pad, PartInfo, PinType, Rot, Solid, SymbolDef, SymFill, SymPin, SymShape,
 } from '../core/types';
+import { antennaArea } from '../core/keepout';
 import { COLORS } from '../library/footprints';
 import type { CadPart } from './types';
 import { fetchJson, HttpError } from './net';
@@ -1410,6 +1411,8 @@ export function convertEasyedaFootprint(json: unknown, warnings: string[] = []):
     smd,
     source: 'easyeda',
   };
+  const antenna = antennaArea(fp);
+  if (antenna) fp.keepouts = [antenna];
   return fp;
 }
 

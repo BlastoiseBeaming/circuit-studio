@@ -1,6 +1,6 @@
 // The projects kept in this browser: open one, save it to a file, or delete it.
 import { useEffect, useRef, useState } from 'react';
-import { vault } from '../core/browserVault';
+import { backups, vault } from '../core/browserVault';
 import { askConfirm, downloadBlob, safeFileName, toast } from './dialogs';
 import { Icon } from './icons';
 
@@ -25,7 +25,12 @@ export function ProjectsDialog({ onOpen, onClose }: { onOpen: (id: string, name:
   useEffect(() => {
     void refresh();
     const t = setTimeout(() => close.current?.focus(), 40);
-    return () => clearTimeout(t);
+    // Another tab may be closed while this is open, which frees its project.
+    const look = setInterval(() => void vault.list().then((l) => setRows((r) => (r && JSON.stringify(r) !== JSON.stringify(l) ? l : r)), () => {}), 1500);
+    return () => {
+      clearTimeout(t);
+      clearInterval(look);
+    };
   }, []);
 
   const save = async (r: Row): Promise<void> => {
@@ -34,7 +39,7 @@ export function ProjectsDialog({ onOpen, onClose }: { onOpen: (id: string, name:
     else downloadBlob(`${safeFileName(r.name)}.circuit.json`, json, 'application/json');
   };
   const remove = async (r: Row): Promise<void> => {
-    if (!(await askConfirm({ title: 'Delete project', message: `"${r.name}" (${r.parts} part${r.parts === 1 ? '' : 's'}, saved ${when(r.savedAt)}) will be deleted from this browser. This cannot be undone. Files you saved yourself are not touched.`, okLabel: 'Delete', danger: true }))) return;
+    if (!(await askConfirm({ title: 'Delete project', message: `"${r.name}" (${r.parts} part${r.parts === 1 ? '' : 's'}, saved ${when(r.savedAt)}) will be deleted from this browser. This cannot be undone here. ${backups.state.get().status === 'ok' ? 'Its backup copies stay under File > Backups, and files' : 'Files'} you saved yourself are not touched.`, okLabel: 'Delete', danger: true }))) return;
     try {
       await vault.remove(r.id);
       toast(`Deleted "${r.name}".`, 'ok');
@@ -67,7 +72,7 @@ export function ProjectsDialog({ onOpen, onClose }: { onOpen: (id: string, name:
             ))}
           </div>
         )}
-        <p className="modal-text small">These stay in this browser on this computer. For a backup, or to move to another computer, save a project to a file.</p>
+        <p className="modal-text small">These are kept in this browser on this computer. Copies of earlier states are under File &gt; Backups. To move a project to another computer, save it to a file.</p>
         <div className="modal-actions"><button ref={close} className="btn" onClick={onClose}>Close</button></div>
       </div>
     </div>

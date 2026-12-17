@@ -9,6 +9,7 @@
 import type { Net, Netlist, NetlistComponent, NetPin, Project, Rot, SchComponent, Sheet, SymbolDef, SymPin, Violation } from './types';
 import { pointOnSeg, ptKey, schDir, schToWorld } from './geom';
 import { findSymbol } from '../library';
+import { schematicHeat } from './heat';
 
 export interface PlacedPin {
   comp: SchComponent;
@@ -426,6 +427,7 @@ export function runErc(project: Project): Violation[] {
   for (const c of res.nameConflicts) {
     out.push({ severity: 'warning', code: 'net-names', message: `Nets ${c.names.join(', ')} are joined together; using "${c.chosen}"` });
   }
+  out.push(...schematicHeat(project));
   return out;
 }
 

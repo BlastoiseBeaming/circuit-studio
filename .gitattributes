@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.png binary
 *.pdf binary
+*.ico binary
+# Windows reads its batch files wrongly with other line ends.
+*.cmd text eol=crlf

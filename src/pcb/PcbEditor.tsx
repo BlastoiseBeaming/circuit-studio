@@ -8,8 +8,10 @@ import {
 } from '../core/geom';
 import { analyzeConnectivity, courtyardBBox, syncBoard, type CopperItem } from '../core/board';
 import { copperLayers, footprintBBox, primContains, primGap, trackPrim, viaPrim } from '../core/shapes';
+import { trackWidthOf } from '../core/heat';
 import { uid } from '../core/ids';
 import { applyLabels, labelAt, placedLabel, tidyLabels } from '../core/labels';
+import { keepoutAreas } from '../core/keepout';
 import { fillSvgPath, zoneFills } from '../core/zones';
 import { findFootprint } from '../library';
 import { clickCount, useViewport } from '../ui/viewport';
@@ -22,6 +24,8 @@ import { applyPlacement, isOnBoard, opensOntoBoard, suggestBoardSize } from './a
 import { FINE_PITCH_RULES, tooFineForRules } from './autoroute';
 import { applyLayout } from './autolayout';
 import { layoutInBackground, placeInBackground, routeInBackground } from './background';
+import { movable, moveItems, type Move, prepareFollow } from './follow';
+import { reconnect } from './reconnect';
 
 interface RouteState {
   net: string;
@@ -43,8 +47,10 @@ interface DragState {
   additive: boolean;
   hitId?: string;
   wasSelected?: boolean;
-  base?: Board;
+  base?: Project;
   ids?: Set<string>;
+  /** Works out the tracks that stretch along. Absent when they are to stay behind. */
+  follow?: ReturnType<typeof prepareFollow>;
 }
 
 /** Which outline handle is being dragged: path -1 is the board edge, otherwise a cutout index. */
@@ -67,10 +73,13 @@ const TOOLS: { id: PcbTool; icon: string; label: string; key: string }[] = [
   { id: 'select', icon: 'cursor', label: 'Select and move', key: 'Esc' },
   { id: 'route', icon: 'route', label: 'Route track', key: 'X' },
   { id: 'via', icon: 'via', label: 'Place via', key: 'V' },
-  { id: 'zone', icon: 'zone', label: 'Draw copper pour (ground plane)', key: 'Z' },
+  { id: 'zone', icon: 'zone', label: 'Draw copper pour (ground plane) or copper-free area', key: 'Z' },
   { id: 'outline', icon: 'outline', label: 'Edit board shape', key: 'O' },
   { id: 'measure', icon: 'measure', label: 'Measure', key: 'M' },
 ];
+
+/** Offered beside the nets when a pour has been drawn. */
+const NO_COPPER = 'No copper here';
 
 const getPath = (b: Board, i: number): OutlinePath => (i < 0 ? b.outline : b.cutouts[i]);
 
@@ -97,6 +106,7 @@ export function PcbEditor() {
   const hiddenLayers = useUi((s) => s.hiddenLayers);
   const grid = useUi((s) => s.pcbGrid);
   const showRats = useUi((s) => s.showRatsnest);
+  const followTracks = useUi((s) => s.followTracks);
   const selection = useUi((s) => s.selection);
   const highlightNet = useUi((s) => s.highlightNet);
   const drc = useUi((s) => s.drc);
@@ -124,6 +134,7 @@ export function PcbEditor() {
   const selSet = useMemo(() => new Set(selection), [selection]);
   const conn = useMemo(() => analyzeConnectivity(project), [project.board, project.footprints]);
   const fills = useMemo(() => zoneFills(project), [project.board, project.footprints]);
+  const bare = useMemo(() => keepoutAreas(project), [board.zones, board.components, project.footprints]);
   const netNames = useMemo(() => [...new Set(board.components.flatMap((c) => Object.values(c.padNets)))].sort(), [board.components]);
   const layers = copperLayers(board.copperLayers);
   const layerShown = (l: BoardLayer) => !hidden.has(l);
@@ -169,7 +180,7 @@ export function PcbEditor() {
     if (best) return { kind: 'component', id: best.id };
     // A pour is picked by its outline.
     for (const z of board.zones) {
-      if (!layerShown(z.layer)) continue;
+      if (!z.keepout && !layerShown(z.layer)) continue;
       const n = z.pts.length;
       for (let i = 0; i < n; i += 2) {
         const j = (i + 2) % n;
@@ -217,12 +228,19 @@ export function PcbEditor() {
     const suggestions = [...netNames.filter((n) => /gnd|vss/i.test(n)), ...netNames.filter((n) => !/gnd|vss/i.test(n))].slice(0, 12);
     const net = await askText({
       title: `Copper pour on ${activeLayer}`,
-      label: 'Net to connect the pour to. It flows around everything on other nets.',
+      label: 'Net to connect the pour to. It flows around everything on other nets. Or choose an area where no copper may be, on any layer.',
       value: suggestions[0] ?? 'GND',
-      suggestions,
+      suggestions: [...suggestions, NO_COPPER],
     });
     if (!net?.trim()) return;
     const id = uid('z');
+    if (net === NO_COPPER) {
+      doc.update((d) => {
+        d.board.zones.push({ id, net: '', layer: activeLayer, pts, keepout: true });
+      });
+      ui.patch({ pcbTool: 'select', selection: [id], highlightNet: null });
+      return;
+    }
     doc.update((d) => {
       d.board.zones.push({ id, net: net.trim(), layer: activeLayer, pts });
     });
@@ -320,7 +338,7 @@ export function PcbEditor() {
         });
         const now = doc.get();
         const facing = now.board.components.filter((c) => moved.has(c.ref) && opensOntoBoard(now, c)).map((c) => c.ref);
-        if (facing.length) toast(`No free board edge for ${facing.join(', ')}: move ${facing.length === 1 ? 'it' : 'them'} so a plug can reach.`, 'error');
+        if (facing.length) toast(`No free board edge for ${facing.join(', ')}: move ${facing.length === 1 ? 'it' : 'them'} so that a plug can reach, or an antenna is clear of the board.`, 'error');
         if (stale) toast('Some moved parts already had tracks. Delete those tracks and route them again.', 'info');
       }
       if (r.unplaced.length) {
@@ -360,13 +378,13 @@ export function PcbEditor() {
       const now = doc.get();
       const open = r.route.failed.length;
       const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => c.ref);
-      if (facing.length) toast(`No free board edge for ${facing.join(', ')}: move ${facing.length === 1 ? 'it' : 'them'} so a plug can reach.`, 'error');
+      if (facing.length) toast(`No free board edge for ${facing.join(', ')}: move ${facing.length === 1 ? 'it' : 'them'} so that a plug can reach, or an antenna is clear of the board.`, 'error');
       if (r.place.unplaced.length) toast(`No room for ${r.place.unplaced.slice(0, 6).join(', ')}. Make the board larger and try again.`, 'error');
       if (open) {
         const fine = tooFineForRules(now);
         toast(`Laid out with ${open} connection${open === 1 ? '' : 's'} left open. ${fine.length ? `${fine.slice(0, 3).join(', ')} has pads only 0.4 mm apart: set Clearance to ${FINE_PITCH_RULES.clearance} and Track width to ${FINE_PITCH_RULES.trackWidth} in the board properties and try again.` : 'Route what is left by hand, or try again on a slightly larger board.'}`, 'info');
       } else if (r.faults) toast('Placed and routed everything, but the switching regulator could be laid out better. The Checks panel says where.', 'info');
-      else toast('Placed and routed everything. Look it over: it knows nothing about heat.', 'ok');
+      else toast('Placed and routed everything. Look it over before you order it.', 'ok');
     } catch (err) {
       toast(`Auto-layout failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -375,7 +393,7 @@ export function PcbEditor() {
     }
   };
 
-  const trackWidthFor = (net: string): number => board.rules.netWidths?.[net] ?? board.rules.trackWidth;
+  const trackWidthFor = (net: string): number => trackWidthOf(board.rules, net);
 
   const startRoute = (wx: number, wy: number): void => {
     const tol = Math.max(0.15, 6 / view.k);
@@ -482,45 +500,27 @@ export function PcbEditor() {
   const rotateSelection = (deg: number) => {
     const ids = new Set(ui.get().selection);
     if (!ids.size) return;
+    const p = doc.get(), b = p.board, set = movable(p, ids);
+    const comps = b.components.filter((c) => set.has(c.id));
+    const tracks = b.tracks.filter((t) => set.has(t.id));
+    const vias = b.vias.filter((v) => set.has(v.id));
+    let px = 0, py = 0;
+    if (comps.length === 1 && !tracks.length && !vias.length) {
+      px = comps[0].x;
+      py = comps[0].y;
+    } else {
+      const xs = [...comps, ...vias].map((c) => c.x).concat(tracks.flatMap((t) => [t.x1, t.x2])), ys = [...comps, ...vias].map((c) => c.y).concat(tracks.flatMap((t) => [t.y1, t.y2]));
+      if (!xs.length) return;
+      px = snap((Math.min(...xs) + Math.max(...xs)) / 2, grid);
+      py = snap((Math.min(...ys) + Math.max(...ys)) / 2, grid);
+    }
+    const m: Move = { px, py, deg: ((deg % 360) + 360) % 360 };
+    const moved = moveItems(p, set, m);
+    const copper = followTracks ? prepareFollow(p, set)(moved, m) : {};
     doc.update((d) => {
-      const comps = d.board.components.filter((c) => ids.has(c.id) && !c.locked);
-      const tracks = d.board.tracks.filter((t) => ids.has(t.id));
-      const vias = d.board.vias.filter((v) => ids.has(v.id));
-      const single = comps.length === 1 && !tracks.length && !vias.length;
-      let px = 0, py = 0;
-      if (single) {
-        px = comps[0].x;
-        py = comps[0].y;
-      } else {
-        let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
-        const g = (x: number, y: number) => {
-          x1 = Math.min(x1, x); y1 = Math.min(y1, y); x2 = Math.max(x2, x); y2 = Math.max(y2, y);
-        };
-        comps.forEach((c) => g(c.x, c.y));
-        tracks.forEach((t) => {
-          g(t.x1, t.y1);
-          g(t.x2, t.y2);
-        });
-        vias.forEach((v) => g(v.x, v.y));
-        px = snap((x1 + x2) / 2, grid);
-        py = snap((y1 + y2) / 2, grid);
-      }
-      const map = (x: number, y: number) => {
-        const r = rotatePt(x - px, y - py, deg);
-        return { x: Math.round((px + r.x) * 1e4) / 1e4, y: Math.round((py + r.y) * 1e4) / 1e4 };
-      };
-      for (const c of comps) {
-        const p = map(c.x, c.y);
-        c.x = p.x;
-        c.y = p.y;
-        c.rot = (((c.rot + deg) % 360) + 360) % 360;
-      }
-      for (const t of tracks) {
-        const a = map(t.x1, t.y1), b = map(t.x2, t.y2);
-        Object.assign(t, { x1: a.x, y1: a.y, x2: b.x, y2: b.y });
-      }
-      for (const v of vias) Object.assign(v, map(v.x, v.y));
+      d.board = { ...moved.board, ...copper };
     });
+    if (followTracks) void reconnect(p);
   };
 
   // ------------------------------------------------- labels and pour corners
@@ -784,36 +784,16 @@ export function PcbEditor() {
       const sel = ui.get().selection;
       if (!sel.length) return;
       d.moving = true;
-      d.base = doc.get().board;
-      d.ids = new Set(sel);
+      const base = doc.get();
+      d.base = base;
+      d.ids = movable(base, sel);
+      if (followTracks) d.follow = prepareFollow(base, d.ids);
     }
-    const dx = snap(w.x - d.startX, grid);
-    const dy = snap(w.y - d.startY, grid);
-    const base = d.base!, ids = d.ids!;
+    const m = { dx: snap(w.x - d.startX, grid), dy: snap(w.y - d.startY, grid) };
+    const moved = moveItems(d.base!, d.ids!, m);
+    const copper = d.follow?.(moved, m) ?? {};
     doc.update((draft) => {
-      const bc = new Map(base.components.map((c) => [c.id, c]));
-      for (const c of draft.board.components) {
-        const b = bc.get(c.id);
-        if (b && ids.has(c.id) && !c.locked) {
-          c.x = Math.round((b.x + dx) * 1e4) / 1e4;
-          c.y = Math.round((b.y + dy) * 1e4) / 1e4;
-        }
-      }
-      const bt = new Map(base.tracks.map((t) => [t.id, t]));
-      for (const t of draft.board.tracks) {
-        const b = bt.get(t.id);
-        if (b && ids.has(t.id)) Object.assign(t, { x1: b.x1 + dx, y1: b.y1 + dy, x2: b.x2 + dx, y2: b.y2 + dy });
-      }
-      const bz = new Map(base.zones.map((z) => [z.id, z]));
-      for (const z of draft.board.zones) {
-        const b = bz.get(z.id);
-        if (b && ids.has(z.id)) z.pts = b.pts.map((v, i) => v + (i % 2 === 0 ? dx : dy));
-      }
-      const bv = new Map(base.vias.map((v) => [v.id, v]));
-      for (const v of draft.board.vias) {
-        const b = bv.get(v.id);
-        if (b && ids.has(v.id)) Object.assign(v, { x: b.x + dx, y: b.y + dy });
-      }
+      draft.board = { ...moved.board, ...copper };
     }, { transient: true });
   };
 
@@ -851,7 +831,10 @@ export function PcbEditor() {
       }
       return;
     }
-    if (d.moving) doc.commit();
+    if (d.moving) {
+      doc.commit();
+      if (d.follow) void reconnect(d.base!);
+    }
     else if (d.hitId && d.wasSelected && !d.additive && selection.length > 1) ui.patch({ selection: [d.hitId] });
   };
 
@@ -895,6 +878,7 @@ export function PcbEditor() {
         moveLabel(g, cursor.x, cursor.y);
       } else if (k === 'r') rotateSelection(e.shiftKey ? -90 : 90);
       else if (k === 'f') flipSelection();
+      else if (k === 't') ui.patch({ followTracks: !followTracks });
       else if (e.key === 'Home') fitAll();
       else if (k === '/' && route) setRoute({ ...route, diagFirst: !route.diagFirst });
       else if (/^[1-4]$/.test(e.key) && layers[Number(e.key) - 1]) {
@@ -947,7 +931,7 @@ export function PcbEditor() {
     : tool === 'outline' ? 'Drag corners to reshape, drag the small diamonds to bend an edge into an arc, double-click an edge to add a corner, Del removes one'
     : tool === 'measure' ? 'Click two points to measure'
     : pickedZone ? 'Drag the corners to reshape the pour, double-click an edge to add a corner, Del removes the marked corner'
-    : 'Drag to move parts or their labels, R rotates, F flips to the other side, X routes';
+    : (followTracks ? 'Drag to move parts, their tracks follow (T leaves them behind). R rotates, F flips to the other side, X routes' : 'Drag to move parts, their tracks stay behind (T makes them follow). R rotates, F flips to the other side, X routes');
 
   return (
     <div className="editor">
@@ -961,6 +945,7 @@ export function PcbEditor() {
         <button className="tool" title="Rotate (R)" onClick={() => rotateSelection(90)}><Icon name="rotate" /></button>
         <button className="tool" title="Flip to other side (F)" onClick={flipSelection}><Icon name="flip" /></button>
         <button className="tool" title="Delete (Del)" onClick={removeSelection}><Icon name="trash" /></button>
+        <button className={`tool${followTracks ? ' active' : ''}`} aria-pressed={followTracks} title={followTracks ? 'Tracks follow the parts you move (T). Click to leave them behind' : 'Tracks stay behind when you move parts (T). Click to make them follow'} onClick={() => ui.patch({ followTracks: !followTracks })}><Icon name="follow" /></button>
         <button className="tool" title="Tidy the part labels: move them off pads, parts and each other" onClick={runTidyLabels}><Icon name="text" /></button>
         <div className="tool-sep" />
         <button className="tool" title="Fit to window (Home)" onClick={fitAll}><Icon name="fit" /></button>
@@ -1014,13 +999,16 @@ export function PcbEditor() {
             <pattern id="pcb-grid" width={gridPx} height={gridPx} patternUnits="userSpaceOnUse" x={view.x} y={view.y}>
               <circle cx={0.6} cy={0.6} r={0.6} className="grid-dot" />
             </pattern>
+            <pattern id="pcb-keepout" width={1} height={1} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+              <line x1={0} y1={0} x2={0} y2={1} />
+            </pattern>
           </defs>
           <rect width="100%" height="100%" fill="url(#pcb-grid)" />
           <g transform={`translate(${view.x} ${view.y}) scale(${view.k})`}>
             <path className="pcb-board" d={edgeD} fillRule="evenodd" />
             {order.map((layer) => layerShown(layer) && (
               <g key={layer} className={`pcb-layer${layer === activeLayer ? ' active' : ''}`}>
-                {board.zones.filter((z) => z.layer === layer).map((z) => (
+                {board.zones.filter((z) => z.layer === layer && !z.keepout).map((z) => (
                   <g key={z.id} className={`pcb-zone${selSet.has(z.id) ? ' selected' : ''}${highlightNet && z.net === highlightNet ? ' hl' : ''}`}>
                     <path className="pcb-zone-fill" d={fillSvgPath(fills.get(z.id) ?? [])} fillRule="evenodd" fill={LAYER_COLORS[layer]} />
                     <polygon className="pcb-zone-outline" points={z.pts.join(' ')} stroke={LAYER_COLORS[layer]} />
@@ -1036,6 +1024,7 @@ export function PcbEditor() {
                 ))}
               </g>
             ))}
+            {bare.map((a, i) => <polygon key={`k${i}`} className={`pcb-keepout${selSet.has(a.id) ? ' selected' : ''}`} points={a.pts.join(' ')} fill="url(#pcb-keepout)" />)}
             {board.components.map((c) => (
               <FootprintView key={c.id} comp={c} fp={findFootprint(project, c.footprintId)} selected={selSet.has(c.id)} highlightNet={highlightNet} hidden={hidden} padText={padText} />
             ))}

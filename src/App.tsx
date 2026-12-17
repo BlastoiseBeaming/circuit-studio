@@ -9,8 +9,10 @@ import type { Project } from './core/types';
 import { sampleProject } from './core/sample';
 import { SchematicEditor } from './schematic/SchematicEditor';
 import { LibraryPanel } from './ui/LibraryPanel';
+import { PartEditorHost } from './ui/PartEditor';
 import { PropertiesPanel } from './ui/PropertiesPanel';
 import { ChecksPanel } from './ui/ChecksPanel';
+import { BackupsDialog } from './ui/BackupsDialog';
 import { ProjectsDialog } from './ui/ProjectsDialog';
 import { SaveStatus } from './ui/SaveStatus';
 import { askConfirm, DialogHost, downloadBlob, isTyping, pickFile, safeFileName, toast } from './ui/dialogs';
@@ -19,6 +21,7 @@ import { Icon } from './ui/icons';
 const PcbEditor = lazy(() => import('./pcb/PcbEditor').then((m) => ({ default: m.PcbEditor })));
 const LayersPanel = lazy(() => import('./pcb/LayersPanel').then((m) => ({ default: m.LayersPanel })));
 const Viewer3D = lazy(() => import('./view3d/Viewer3D').then((m) => ({ default: m.Viewer3D })));
+const PrintDialog = lazy(() => import('./print/PrintDialog').then((m) => ({ default: m.PrintDialog })));
 const FabView = lazy(() => import('./fab/FabView').then((m) => ({ default: m.FabView })));
 const PartsPanel = lazy(() => import('./parts/PartsPanel').then((m) => ({ default: m.PartsPanel })));
 const AssistantPanel = lazy(() => import('./ai/AssistantPanel').then((m) => ({ default: m.AssistantPanel })));
@@ -98,6 +101,19 @@ async function openStored(id: string, name: string): Promise<boolean> {
   return true;
 }
 
+/** Bring back an earlier state. It opens beside the project it came from and never replaces it. */
+async function openCopy(json: string, when: string): Promise<boolean> {
+  let p: Project;
+  try {
+    p = normalizeProject(JSON.parse(json));
+  } catch (err) {
+    toast(`That copy could not be read: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    return false;
+  }
+  await show({ ...p, name: `${p.name} (${when})` }, `Opened the copy from ${when} as a project of its own.`);
+  return true;
+}
+
 function saveProject(): void {
   const p = doc.get();
   downloadBlob(`${safeFileName(p.name)}.circuit.json`, serializeProject(p), 'application/json');
@@ -106,6 +122,18 @@ function saveProject(): void {
 function FileMenu() {
   const [open, setOpen] = useState(false);
   const [projects, setProjects] = useState(false);
+  const [copies, setCopies] = useState(false);
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'p') return;
+      // The browser would print the window with its menus.
+      e.preventDefault();
+      if (!document.querySelector('.modal-backdrop')) setPrinting(true);
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, []);
   useEffect(() => {
     if (!open) return;
     const close = () => setOpen(false);
@@ -124,14 +152,18 @@ function FileMenu() {
         <div className="menu">
           {item('New project', 'file', () => void show(newProject(), 'Started a new project.').then(() => ui.patch({ view: 'schematic' })))}
           {item('Projects…', 'list', () => setProjects(true))}
+          {item('Backups…', 'undo', () => setCopies(true))}
           <div className="menu-sep" />
           {item('Open file…', 'folder', () => void openProject(), 'Ctrl+O')}
           {item('Save to file', 'save', saveProject, 'Ctrl+S')}
+          {item('Print or save as PDF…', 'print', () => setPrinting(true), 'Ctrl+P')}
           <div className="menu-sep" />
           {item('Load demo: 555 blinker', 'play', () => void show(sampleProject(), 'Loaded the demo.').then(() => ui.patch({ view: 'schematic' })))}
         </div>
       )}
       {projects && <ProjectsDialog onOpen={openStored} onClose={() => setProjects(false)} />}
+      {printing && <Suspense fallback={null}><PrintDialog onClose={() => setPrinting(false)} /></Suspense>}
+      {copies && <BackupsDialog onOpen={openCopy} onClose={() => setCopies(false)} />}
     </div>
   );
 }
@@ -155,17 +187,19 @@ export function App() {
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const k = e.key.toLowerCase();
+      // The design behind an open dialog is left alone.
+      const behind = !!document.querySelector('.modal-backdrop');
       if (k === 's') {
         e.preventDefault();
         saveProject();
       } else if (k === 'o') {
         e.preventDefault();
         void openProject();
-      } else if (!isTyping(e) && k === 'z') {
+      } else if (!isTyping(e) && !behind && k === 'z') {
         e.preventDefault();
         if (e.shiftKey) doc.redo();
         else doc.undo();
-      } else if (!isTyping(e) && k === 'y') {
+      } else if (!isTyping(e) && !behind && k === 'y') {
         e.preventDefault();
         doc.redo();
       }
@@ -234,6 +268,7 @@ export function App() {
         <span className="spacer" />
         <SaveStatus onSaveFile={saveProject} />
       </footer>
+      <PartEditorHost />
       <DialogHost />
     </div>
   );

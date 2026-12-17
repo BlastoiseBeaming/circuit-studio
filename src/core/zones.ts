@@ -12,6 +12,7 @@ import ClipperLib, { type ExPolygon, type Path, type Paths } from 'clipper-lib';
 import type { Board, FootprintDef, Project, Zone } from './types';
 import { fpRot, outlineToPoly, pointInPoly } from './geom';
 import { type Prim, padHole, padLayers, padPrim, primOutline, primPointGap, trackPrim, viaPrim } from './shapes';
+import { keepoutAreas } from './keepout';
 import { findFootprint } from '../library';
 
 /** Fill of one zone: polygons, each [outer, hole, hole...] as flat x,y arrays. */
@@ -209,6 +210,8 @@ export function zoneFills(project: Project): Map<string, ZoneFill> {
     const outline = outlineToPoly(board.outline, 0.01);
     let boardArea: Paths = outline.length >= 6 ? offset([toPath(outline)], -board.rules.edgeClearance) : [];
     const cutouts = board.cutouts.filter((c) => c.pts.length >= 2).map((c) => toPath(outlineToPoly(c, 0.01)));
+    const bare = keepoutAreas(project).map((k) => toPath(k.pts));
+    if (bare.length && boardArea.length) boardArea = clip(ClipperLib.ClipType.ctDifference, boardArea, bare);
     if (cutouts.length && boardArea.length) boardArea = clip(ClipperLib.ClipType.ctDifference, boardArea, offset(cutouts, board.rules.edgeClearance));
     const fpCache = new Map<string, FootprintDef | undefined>();
     const fpOf = (id: string) => {
@@ -221,6 +224,10 @@ export function zoneFills(project: Project): Map<string, ZoneFill> {
     const order = board.zones.map((zone, i) => ({ zone, i, area: Math.abs(ringArea(zone.pts)) })).sort((a, b) => a.area - b.area || a.i - b.i);
     const done: { zone: Zone; copper: Paths }[] = [];
     for (const { zone } of order) {
+      if (zone.keepout) {
+        fills.set(zone.id, []);
+        continue;
+      }
       const items: Obstacle[] = [];
       const holes: Prim[] = [];
       for (const c of board.components) {

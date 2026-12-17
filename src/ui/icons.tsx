@@ -48,6 +48,12 @@ const P: Record<string, ReactNode> = {
       <circle cx="12" cy="12" r="2.5" />
     </>
   ),
+  follow: (
+    <>
+      <rect x="13" y="3" width="8" height="6" rx="1" />
+      <path d="M3 20h6l8-8V9M17 14l4 4-4 4M13 18h8" />
+    </>
+  ),
   outline: <path d="M7 4h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z" />,
   zone: <path d="M4 5h16v14H4zM4 11l6-6M4 17L16 5M8 19L20 7M14 19l6-6" />,
   measure: <path d="M3 16L16 3l5 5L8 21zM7 12l2 2M10 9l2 2M13 6l2 2" />,
@@ -63,6 +69,7 @@ const P: Record<string, ReactNode> = {
   download: <path d="M12 3v12M7 10l5 5 5-5M4 20h16" />,
   folder: <path d="M3 6h7l2 3h9v10H3z" />,
   file: <path d="M6 3h8l4 4v14H6zM14 3v4h4" />,
+  edit: <path d="M4 20l1-5L16 4l4 4L9 19zM14 6l4 4" />,
   plus: <path d="M12 5v14M5 12h14" />,
   close: <path d="M6 6l12 12M18 6L6 18" />,
   chip: <path d="M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4" />,
@@ -89,6 +96,7 @@ const P: Record<string, ReactNode> = {
   parts: <path d="M4 7l8-4 8 4-8 4zM4 7v10l8 4 8-4V7M12 11v10" />,
   layers: <path d="M12 3l9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5" />,
   play: <path d="M7 4l12 8-12 8z" />,
+  print: <path d="M7 8V3h10v5M7 17H4V8h16v9h-3M7 14h10v7H7z" />,
   save: <path d="M5 3h11l3 3v15H5zM8 3v6h7V3M8 21v-7h8v7" />,
 };
 

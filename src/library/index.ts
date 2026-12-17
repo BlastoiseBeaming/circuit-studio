@@ -2,7 +2,7 @@
 // resolve a symbol / footprint id against the project first and the built-in
 // library second.
 import type { FootprintDef, Project, SymbolDef } from '../core/types';
-import { builtinFootprints, getBuiltinFootprint } from './footprints';
+import { builtinFootprints, getBuiltinFootprint, POWER_INDUCTORS } from './footprints';
 import { builtinSymbols, getBuiltinSymbol, GROUND_NETS, POWER_NETS } from './symbols';
 
 export interface Device {
@@ -26,7 +26,8 @@ function buildDevices(): Device[] {
     { id: 'R', name: 'Resistor', category: 'Passive', symbolId: 'R', footprintId: 'R_0603', value: '10k', footprints: chipList('R', ['R_1210', 'R_2512', 'R_Axial_P10.16']) },
     { id: 'C', name: 'Capacitor', category: 'Passive', symbolId: 'C', footprintId: 'C_0603', value: '100n', footprints: chipList('C', ['C_1210']) },
     { id: 'CP', name: 'Capacitor, polarized', category: 'Passive', symbolId: 'CP', footprintId: 'CP_Radial_D5_P2', value: '10u', footprints: ['CP_Radial_D5_P2', 'CP_Radial_D6.3_P2.5', 'CP_Radial_D8_P3.5', 'CP_Radial_D10_P5', 'C_1206', 'C_1210'] },
-    { id: 'L', name: 'Inductor', category: 'Passive', symbolId: 'L', footprintId: 'L_1210', value: '10u', footprints: ['L_0603', 'L_0805', 'L_1206', 'L_1210'] },
+    { id: 'L', name: 'Inductor', category: 'Passive', symbolId: 'L', footprintId: 'L_1210', value: '10u', footprints: ['L_0603', 'L_0805', 'L_1206', 'L_1210', ...POWER_INDUCTORS] },
+    { id: 'L_Power', name: 'Power inductor', category: 'Passive', symbolId: 'L', footprintId: 'L_Power_4.0x4.0', value: '4.7u', description: 'Coil for a switching supply. Pick the size by its current: the saturation current has to be above the peak current of the converter', footprints: [...POWER_INDUCTORS] },
     { id: 'FB', name: 'Ferrite bead', category: 'Passive', symbolId: 'FB', footprintId: 'L_0603', value: '600R@100MHz', footprints: ['L_0603', 'L_0805'] },
     { id: 'F', name: 'Fuse', category: 'Passive', symbolId: 'F', footprintId: 'R_1206', value: '500mA', footprints: ['R_0805', 'R_1206'] },
     { id: 'Crystal', name: 'Crystal, 2 pin', category: 'Passive', symbolId: 'Crystal', footprintId: 'Crystal_HC49', value: '12MHz' },

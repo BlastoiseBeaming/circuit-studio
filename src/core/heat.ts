@@ -1,0 +1,455 @@
+// How warm things get: regulators, resistors and diodes by the power they turn
+// into heat, tracks by the current they carry.
+//
+// Voltages are read from the names of the nets. Currents have to be given
+// (rules.netCurrents: the most a net has to deliver); from there they are followed
+// back through regulators, fuses and beads to where the power comes in. What is
+// not known is not guessed at, so silence means "cannot tell" as well as "fine".
+//
+// The temperatures are estimates. How well a package gets rid of its heat is taken
+// from typical datasheet figures, between little copper and plenty of it, by how
+// much copper this board really has at the part; that is good to some 30 %, enough
+// to tell "fine" from "burns your finger" and not more.
+import type { CopperLayer, DesignRules, FootprintDef, Project, Violation } from './types';
+import { type CopperItem, candidatePairs, sharesLayer } from './board';
+import { isGroundNetName } from './build';
+import { buildNetlist } from './netlist';
+import { padPrim, primGap } from './shapes';
+import { findSwitchers, type CircuitPart } from './switcher';
+import { voltsFromNet } from './volts';
+import { pointInFill, zoneFills } from './zones';
+import { parsePassiveQuery } from '../parts/passives';
+import { findFootprint, findSymbol } from '../library';
+
+/** Air around the board, C: a warm room, or a box that is not closed. */
+export const AMBIENT = 30;
+/** From here on a chip is called too hot. They stop working, or switch off, at 125 to 150 C inside. */
+const HOT = 110;
+/** What a switching regulator of this size typically delivers of what it takes, and how much of the loss is in the chip rather than the coil. */
+const EFFICIENCY = 0.9, IN_CHIP = 0.6;
+/** Converter chips have their die soldered to the leads, which lets a small package do better than with a linear regulator in it. */
+const SOLDERED = 0.65;
+
+// ------------------------------------------------------------------ copper
+
+/**
+ * Width a track needs for a current, mm (IPC-2221): `rise` degrees above the board, outer layer,
+ * copper of `oz` ounces. Tracks inside the board need 2.6 times as much.
+ */
+export const widthForCurrent = (amps: number, rise = 10, oz = 1): number => ((amps / (0.048 * rise ** 0.44)) ** (1 / 0.725) / (oz * 1.378)) * 0.0254;
+const INNER = 2.6;
+/** A track may get this much warmer than the board in normal use. */
+const RISE = 20;
+
+/** Width for new tracks of a net: what the person set, or else what its current needs. */
+export function trackWidthOf(rules: DesignRules, net: string): number {
+  const set = rules.netWidths?.[net];
+  if (set !== undefined) return set;
+  const amps = rules.netCurrents?.[net];
+  return amps ? Math.max(rules.trackWidth, Math.min(2, Math.ceil(widthForCurrent(amps, RISE) * 20) / 20)) : rules.trackWidth;
+}
+
+// ----------------------------------------------------------------- packages
+
+interface Package {
+  name: string;
+  /** Degrees per watt from chip to air: with hardly any copper, and with plenty. */
+  bare: number;
+  plenty: number;
+}
+
+/** Thermal figures of a package, or null when it is not a known kind. */
+export function packageOf(fp: FootprintDef | undefined): Package | null {
+  if (!fp) return null;
+  const n = `${fp.id} ${fp.name}`.toUpperCase();
+  const pads = fp.pads.filter((p) => p.type !== 'npth');
+  const numbers = new Set(pads.map((p) => p.number).filter(Boolean)).size;
+  const area = (p: (typeof pads)[number]): number => p.w * p.h;
+  const total = pads.reduce((s, p) => s + area(p), 0);
+  const center = pads.find((p) => Math.abs(p.x) < 0.6 && Math.abs(p.y) < 0.6 && area(p) > 1 && area(p) > (total / pads.length) * 2);
+  const is = (re: RegExp): boolean => re.test(n);
+  if (is(/SOT-?223/)) return { name: 'SOT-223', bare: 110, plenty: 50 };
+  if (is(/SOT-?89/)) return { name: 'SOT-89', bare: 130, plenty: 55 };
+  if (is(/TO-?252|DPAK/) && !is(/D2PAK|TO-?263/)) return { name: 'DPAK', bare: 90, plenty: 35 };
+  if (is(/TO-?263|D2PAK/)) return { name: 'D2PAK', bare: 65, plenty: 25 };
+  if (is(/TO-?220/)) return { name: 'TO-220 without a heat sink', bare: 62, plenty: 62 };
+  if (is(/TO-?92/)) return { name: 'TO-92', bare: 160, plenty: 160 };
+  if (is(/SOT-?23|TSOT|SC-?74/)) return numbers <= 3 ? { name: 'SOT-23', bare: 320, plenty: 200 } : { name: 'SOT-23', bare: 220, plenty: 120 };
+  if (is(/SC-?70|SOT-?3[26]3|SOT-?353/)) return { name: 'SC-70', bare: 400, plenty: 260 };
+  if (is(/D_SMA|_SMA[_ ]|DO-?214AC/)) return { name: 'SMA', bare: 110, plenty: 70 };
+  if (is(/D_SMB|_SMB[_ ]|DO-?214AA/)) return { name: 'SMB', bare: 90, plenty: 55 };
+  if (is(/SOD-?123/)) return { name: 'SOD-123', bare: 300, plenty: 180 };
+  if (is(/SOD-?323/)) return { name: 'SOD-323', bare: 420, plenty: 280 };
+  if (is(/[QD]FN|SON|MLF|LGA/) || (center && is(/IC|EP/) && !is(/SOIC|SOP/))) {
+    const size = Math.max(...pads.map((p) => Math.max(Math.abs(p.x) + p.w / 2, Math.abs(p.y) + p.h / 2))) * 2;
+    if (size < 3) return { name: 'leadless package', bare: 130, plenty: 65 };
+    return size < 5 ? { name: 'leadless package', bare: 90, plenty: 45 } : { name: 'leadless package', bare: 60, plenty: 28 };
+  }
+  if (is(/TSSOP|MSOP|SSOP/)) return center ? { name: 'TSSOP with heat pad', bare: 95, plenty: 40 } : { name: 'TSSOP', bare: 150, plenty: 95 };
+  if (is(/SOIC|SOP|SO-?8/)) return center ? { name: 'SOIC with heat pad', bare: 95, plenty: 40 } : { name: 'SOIC', bare: 140, plenty: 85 };
+  if (is(/[LT]QFP/)) return { name: 'QFP', bare: 70, plenty: 45 };
+  if (is(/DIP/)) return { name: 'DIP', bare: 100, plenty: 85 };
+  return null;
+}
+
+/** Power chip resistors and the usual axial ones take at 70 C, W. */
+const RESISTOR_WATTS: [RegExp, string, number][] = [
+  [/0201/, '0201', 0.05], [/0402/, '0402', 0.063], [/0603/, '0603', 0.1], [/0805/, '0805', 0.125], [/1206/, '1206', 0.25], [/1210/, '1210', 0.5], [/2512/, '2512', 1], [/Axial/i, 'axial', 0.25],
+];
+
+// ------------------------------------------------------------- the circuit
+
+interface Circuit {
+  parts: (CircuitPart & { footprintId?: string })[];
+  volts: (net: string) => number | null;
+  /** Current a net has to deliver, as far as it follows from what was given. */
+  amps: (net: string) => number | null;
+  linear: { ref: string; value: string; input: string; output: string; footprintId?: string }[];
+  switching: ReturnType<typeof findSwitchers>;
+}
+
+const IN = /^(P?V?IN\d*|VI|INPUT|VCC_?IN|VDD_?IN)$/i, OUT = /^(P?V?OUT\d*|VO|OUTPUT|VOUT\/TAB|TAB)$/i;
+const SERIES = /^(FB|F|L|D)\d/i;
+
+function read(project: Project): Circuit {
+  const { netlist } = buildNetlist(project);
+  const parts = netlist.components.map((c) => ({ ref: c.ref, value: c.value, footprintId: c.footprintId, padNets: {} as Record<string, string> }));
+  const byRef = new Map(parts.map((p) => [p.ref, p]));
+  for (const [key, net] of Object.entries(netlist.pinNet)) {
+    const dot = key.lastIndexOf('.');
+    const p = byRef.get(key.slice(0, dot));
+    if (p) p.padNets[key.slice(dot + 1)] = net;
+  }
+  const switching = findSwitchers(project, parts);
+  const chips = new Set(switching.map((s) => s.chip)), coils = new Set(switching.map((s) => s.inductor)), diodes = new Set(switching.map((s) => s.diode));
+
+  const linear: Circuit['linear'] = [];
+  for (const sheet of project.sheets) {
+    for (const c of sheet.components) {
+      const sym = findSymbol(project, c.symbolId), p = byRef.get(c.ref);
+      if (!sym || sym.power || !p || chips.has(c.ref) || sym.pins.length < 3 || sym.pins.length > 12) continue;
+      const on = (test: (name: string, type: string) => boolean): string[] => [...new Set(sym.pins.filter((k) => test(k.name, k.type)).map((k) => p.padNets[k.number]).filter((n) => n && !isGroundNetName(n)))];
+      const inputs = on((name) => IN.test(name)), outputs = on((name, type) => OUT.test(name) || type === 'power_out').filter((n) => !inputs.includes(n));
+      const a = inputs.length === 1 ? voltsFromNet(inputs[0]) : null, b = outputs.length === 1 ? voltsFromNet(outputs[0]) : null;
+      if (a === null || b === null || a <= b || b <= 0) continue;
+      linear.push({ ref: c.ref, value: c.value, input: inputs[0], output: outputs[0], footprintId: c.footprintId });
+    }
+  }
+
+  const given = project.board.rules.netCurrents ?? {};
+  const demand = (net: string, seen: ReadonlySet<string>): number => {
+    if (given[net]) return given[net];
+    if (seen.has(net) || isGroundNetName(net)) return 0;
+    const past = new Set(seen).add(net);
+    let sum = 0;
+    for (const r of linear) if (r.input === net) sum += demand(r.output, past);
+    for (const s of switching) {
+      if (s.input !== net) continue;
+      const a = voltsFromNet(s.input), b = voltsFromNet(s.output) ?? s.beyond.map(voltsFromNet).find((v) => v !== null) ?? null;
+      if (a && b) sum += (demand(s.output, past) * b) / (a * EFFICIENCY);
+    }
+    // On through fuses, beads and diodes to what lies behind them.
+    for (const p of parts) {
+      if (!SERIES.test(p.ref) || coils.has(p.ref) || diodes.has(p.ref)) continue;
+      const nets = Object.values(p.padNets);
+      if (nets.length !== 2 || !nets.includes(net) || nets[0] === nets[1]) continue;
+      sum += demand(nets[0] === net ? nets[1] : nets[0], past);
+    }
+    return sum;
+  };
+  const known = new Map<string, number | null>();
+  const amps = (net: string): number | null => {
+    if (!Object.keys(given).length) return null;
+    if (!known.has(net)) known.set(net, demand(net, new Set()) || null);
+    return known.get(net)!;
+  };
+  return { parts, volts: voltsFromNet, amps, linear, switching };
+}
+
+// ----------------------------------------------------------------- warm parts
+
+export interface PartHeat {
+  ref: string;
+  value: string;
+  /** Power turned into heat, W. Null when the current is not known. */
+  watts: number | null;
+  /** How that comes about, in words. */
+  why: string;
+  /** Watts it may have here, and in what package. */
+  limit: number;
+  packageName: string;
+  /** Estimated temperature inside, for parts that are judged by it. */
+  celsius: number | null;
+  /** Largest current that is fine, for regulators and diodes. */
+  maxAmps: number | null;
+  /** Net whose copper takes the heat away. */
+  coolingNet?: string;
+  /** Net whose current decides. */
+  currentNet?: string;
+  kind: 'linear' | 'switching' | 'diode' | 'resistor';
+}
+
+const num = (v: number, digits = 2): string => String(Number(v.toPrecision(digits)));
+const amount = (a: number): string => (a < 0.1 ? `${num(a * 1000)} mA` : `${num(a)} A`);
+const power = (w: number): string => (w < 0.1 ? `${num(w * 1000)} mW` : `${num(w)} W`);
+
+/**
+ * What every part that can be judged turns into heat. `cooling` tells how good the copper at a part is,
+ * from 0 (none) to 1 (plenty); without it a moderate amount is taken, as befits a schematic.
+ */
+export function partHeat(project: Project, cooling: (ref: string, net: string | undefined) => number = () => 0.5): PartHeat[] {
+  const c = read(project), out: PartHeat[] = [];
+  const thermal = (footprintId: string | undefined, ref: string, net: string | undefined): { theta: number; name: string } | null => {
+    let p = packageOf(findFootprint(project, footprintId));
+    if (p?.name === 'SOT-23' && c.switching.some((s) => s.chip === ref)) p = { ...p, bare: p.bare * SOLDERED, plenty: p.plenty * SOLDERED };
+    return p && { theta: p.plenty + (p.bare - p.plenty) * (1 - cooling(ref, net)), name: p.name };
+  };
+  const byRef = new Map(c.parts.map((p) => [p.ref, p]));
+  const add = (o: Omit<PartHeat, 'limit' | 'celsius' | 'packageName' | 'maxAmps'>, footprintId: string | undefined, perAmp: number): void => {
+    const t = thermal(footprintId, o.ref, o.coolingNet);
+    if (!t || !(perAmp > 0)) return;
+    const limit = (HOT - AMBIENT) / t.theta;
+    out.push({ ...o, limit, packageName: t.name, celsius: o.watts === null ? null : AMBIENT + o.watts * t.theta, maxAmps: limit / perAmp });
+  };
+
+  for (const r of c.linear) {
+    const a = c.volts(r.input)!, b = c.volts(r.output)!, i = c.amps(r.output), fp = findFootprint(project, r.footprintId);
+    // The tab or heat pad leads the heat out; on small packages the ground pin does.
+    const pads = byRef.get(r.ref)!.padNets, big = fp && [...fp.pads].filter((p) => p.number && pads[p.number]).sort((p, q) => q.w * q.h - p.w * p.h)[0];
+    const ground = Object.values(pads).find(isGroundNetName);
+    const even = !big || fp.pads.every((p) => Math.abs(p.w * p.h - big.w * big.h) < 0.05 * big.w * big.h);
+    add({ ref: r.ref, value: r.value, kind: 'linear', watts: i === null ? null : (a - b) * i, why: i === null ? `drops ${num(a)} V to ${num(b)} V` : `drops ${num(a)} V to ${num(b)} V at ${amount(i)}`, coolingNet: even ? ground : pads[big.number], currentNet: r.output }, r.footprintId, a - b);
+  }
+  for (const s of c.switching) {
+    const b = c.volts(s.output) ?? s.beyond.map(c.volts).find((v) => v !== null) ?? null, i = c.amps(s.output), chip = byRef.get(s.chip)!;
+    if (!b) continue;
+    const perAmp = b * (1 / EFFICIENCY - 1) * IN_CHIP;
+    add({ ref: s.chip, value: chip.value, kind: 'switching', watts: i === null ? null : perAmp * i, why: i === null ? `makes ${num(b)} V` : `makes ${num(b)} V at ${amount(i)}, with typical losses of ${Math.round((1 - EFFICIENCY) * 100)} %`, coolingNet: s.ground, currentNet: s.output }, chip.footprintId, perAmp);
+  }
+  for (const p of c.parts) {
+    const nets = Object.values(p.padNets);
+    if (nets.length !== 2 || nets[0] === nets[1]) continue;
+    const [a, b] = nets.map(c.volts);
+    if (/^D\d/i.test(p.ref)) {
+      const catching = c.switching.find((s) => s.diode === p.ref && s.kind === 'step-down');
+      if (!catching && nets.some(isGroundNetName)) continue;
+      const vf = /SS\d|SK\d|MBR|B[35]\d|BAT|1N58|SCHOTTKY/i.test(`${p.value} ${p.ref}`) ? 0.45 : 0.9;
+      // A catch diode conducts while the switch is off.
+      const vin = catching && c.volts(catching.input), vout = catching && c.volts(catching.output);
+      const share = vin && vout ? 1 - vout / vin : 1;
+      const side = catching ? catching.output : nets.find((n) => c.amps(n) !== null);
+      const i = side === undefined ? null : c.amps(side);
+      if (i === null && !catching) continue;
+      add({ ref: p.ref, value: p.value, kind: 'diode', watts: i === null ? null : vf * share * i, why: `has about ${vf} V across it${i === null ? '' : ` at ${amount(i * share)}`}`, coolingNet: nets.find((n) => !isGroundNetName(n)), currentNet: side }, p.footprintId, vf * share);
+      continue;
+    }
+    if (!/^R\d/i.test(p.ref)) continue;
+    const ohms = parsePassiveQuery(p.value, 'resistor')?.value;
+    const size = RESISTOR_WATTS.find(([re]) => re.test(p.footprintId ?? ''));
+    if (!ohms || !size) continue;
+    let across: number | null = a !== null && a !== undefined && b !== null && b !== undefined ? Math.abs(a - b) : null;
+    let i: number | null = null;
+    if (across === null && ohms <= 1) {
+      i = nets.map(c.amps).find((v) => v !== null) ?? null;
+      if (i !== null) across = i * ohms;
+    }
+    if (across === null) {
+      // A resistor and an LED between two supplies: the LED takes its two volts.
+      const mid = nets.find((n) => c.volts(n) === null)!, end = c.volts(nets.find((n) => n !== mid)!);
+      const others = c.parts.filter((q) => q !== p && Object.values(q.padNets).includes(mid));
+      const led = others.length === 1 && /^(D|LED)\d/i.test(others[0].ref) ? others[0] : null;
+      const far = led && c.volts(Object.values(led.padNets).find((n) => n !== mid) ?? '');
+      if (led && end !== null && end !== undefined && far !== null && far !== undefined) across = Math.max(0, Math.abs(end - far) - 1.9);
+    }
+    if (across === null) continue;
+    out.push({
+      ref: p.ref, value: p.value, kind: 'resistor', watts: (across * across) / ohms, why: i === null ? `has ${num(across)} V across it` : `carries ${amount(i)}`,
+      limit: size[2], packageName: size[1], celsius: null, maxAmps: null,
+    });
+  }
+  return out;
+}
+
+/** What is wrong with a part's heat and what helps, or null when all is well. */
+function complaint(h: PartHeat, onBoard: boolean): string | null {
+  if (h.watts === null || h.watts <= h.limit * (h.kind === 'resistor' ? 0.85 : 1)) return null;
+  const name = `${h.ref} (${h.value})`;
+  if (h.kind === 'resistor') {
+    const next = RESISTOR_WATTS.slice(0, -1).find(([, , w]) => w >= h.watts! * 1.5);
+    return `${name} ${h.why} and turns ${power(h.watts)} into heat; a resistor of size ${h.packageName} takes ${power(h.limit)}. ${next ? `Use size ${next[1]}, or a larger value` : 'Use a power resistor, or a larger value'}`;
+  }
+  const hot = `${name} ${h.why}, which turns about ${power(h.watts)} into heat. In a ${h.packageName}${onBoard ? ' with the copper it has here' : ''} that means roughly ${Math.round(h.celsius! / 5) * 5} °C inside, which is too hot.`;
+  const fine = h.maxAmps! > 0.005 ? ` Up to about ${amount(h.maxAmps!)} is fine.` : '';
+  const copper = h.coolingNet ? `${onBoard ? 'More copper' : 'A large copper area'} on ${h.coolingNet} at the part` : 'More copper at the part';
+  return hot + fine + (h.kind === 'linear' ? ` ${copper}, a larger package or a switching regulator helps` : h.kind === 'switching' ? ` ${copper} with several vias to the other side helps` : ` ${copper} or a larger package helps`);
+}
+
+/** The schematic's side of it: power against what the packages take, with moderate copper. */
+export function schematicHeat(project: Project): Violation[] {
+  const out: Violation[] = [];
+  for (const h of partHeat(project)) {
+    const text = complaint(h, false);
+    if (!text) continue;
+    for (const sheet of project.sheets) {
+      const c = sheet.components.find((k) => k.ref === h.ref);
+      if (c) out.push({ severity: 'warning', code: 'heat', message: text, x: c.x, y: c.y, sheetId: sheet.id, ids: [c.id] });
+    }
+  }
+  return out;
+}
+
+// ----------------------------------------------------------------- the board
+
+/** How far heat spreads in copper before it has gone into the air, mm. */
+const SPREAD = 12;
+
+/** How good the copper at each part is, from 0 to 1, measured on the board. */
+function coolingOn(project: Project): (ref: string, net: string | undefined) => number {
+  const { board } = project;
+  const fills = board.zones.length ? zoneFills(project) : new Map<string, number[][][]>();
+  return (ref, net) => {
+    const c = board.components.find((k) => k.ref === ref), fp = c && findFootprint(project, c.footprintId);
+    if (!c || !fp || !net) return 0;
+    const pads = fp.pads.filter((p) => c.padNets[p.number] === net && p.type !== 'npth');
+    if (!pads.length) return 0;
+    const pad = pads.reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a)), prim = padPrim(c, pad);
+    const x = prim.pts.filter((_, i) => i % 2 === 0).reduce((a, b) => a + b, 0) / (prim.pts.length / 2), y = prim.pts.filter((_, i) => i % 2 === 1).reduce((a, b) => a + b, 0) / (prim.pts.length / 2);
+    const own: CopperLayer = c.side === 'bottom' ? 'B.Cu' : 'F.Cu';
+    const vias = board.vias.filter((v) => v.net === net && Math.hypot(v.x - x, v.y - y) < 4).length + (pad.type === 'thru' ? 4 : 0);
+    let area = 0;
+    for (const z of board.zones) {
+      if (z.net !== net) continue;
+      const fill = fills.get(z.id);
+      if (!fill?.length) continue;
+      let cells = 0;
+      for (let dx = -SPREAD; dx <= SPREAD; dx += 1.5) for (let dy = -SPREAD; dy <= SPREAD; dy += 1.5) if (dx * dx + dy * dy <= SPREAD * SPREAD && pointInFill(fill, x + dx, y + dy) >= 0) cells++;
+      // Copper on another layer only helps as far as vias lead there.
+      area += cells * 2.25 * (z.layer === own ? 1 : Math.min(1, vias / 4));
+    }
+    for (const t of board.tracks) if (t.net === net && Math.min(Math.hypot(t.x1 - x, t.y1 - y), Math.hypot(t.x2 - x, t.y2 - y)) < SPREAD) area += Math.min(SPREAD, Math.hypot(t.x2 - t.x1, t.y2 - t.y1)) * t.width;
+    return area / (area + 120);
+  };
+}
+
+/** The board's side of it: parts with the copper they really have, and tracks too thin for their current. */
+export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
+  const { board } = project, given = board.rules.netCurrents;
+  if (!given || !Object.values(given).some((v) => v > 0) || !board.components.length) return [];
+  const out: Violation[] = [];
+  const idOf = new Map(board.components.map((c) => [c.ref, c]));
+  // Before anything is routed or poured there is no copper to judge.
+  if (board.tracks.length || board.zones.length) {
+    for (const h of partHeat(project, coolingOn(project))) {
+      const c = idOf.get(h.ref), text = h.kind === 'resistor' ? null : complaint(h, true);
+      if (c && text) out.push({ severity: 'warning', code: 'heat', message: text, x: c.x, y: c.y, ids: [c.id] });
+    }
+  }
+  if (!board.tracks.length) return out;
+  const c = read(project);
+  const ends = throughPads(project, c);
+  const nets = new Set(items.map((i) => i.net).filter((n) => n && !isGroundNetName(n)));
+  for (const net of nets) {
+    const amps = c.amps(net);
+    // The thinnest track allowed carries a third of an ampere without getting warm.
+    if (!amps || amps < 0.3) continue;
+    const on = items.filter((i) => i.kind === 'pad' && i.net === net), several = (l: CopperItem[]): boolean => new Set(l.map((p) => p.id)).size > 1;
+    let pads = on.filter((i) => ends.has(i.label));
+    // With one such part only, the current goes to the chips on the net: to one of them at least there has to be a good way.
+    if (!several(pads)) pads = on.filter((i) => ends.has(i.label) || /^(U|IC|Q|M)\d/i.test(i.label));
+    if (!several(pads)) continue;
+    const best = widest(project, net, items, pads);
+    if (!best || best.width >= widthForCurrent(amps, RISE * 2) - 1e-6) continue;
+    const need = Math.ceil(widthForCurrent(amps, RISE) * 20) / 20;
+    const what = best.at.kind === 'via' ? `a single via of ${(best.at.drill ?? 0).toFixed(2)} mm` : `track only ${(2 * best.at.prim.r).toFixed(2)} mm wide${best.at.layers[0].startsWith('In') ? ' inside the board' : ''}`;
+    out.push({
+      severity: 'warning', code: 'track-current', x: best.at.x, y: best.at.y, layer: best.at.layers[0], ids: [best.at.id],
+      message: `${net} carries up to ${amount(amps)}, and the widest way from ${best.from} to ${best.to} goes through ${what}. ${best.at.kind === 'via' ? 'Put several vias side by side' : `Make it about ${need.toFixed(2)} mm wide, or use a copper pour`}`,
+    });
+  }
+  return out;
+}
+
+/** Pads that the whole current of a net goes through: connectors, fuses, coils, and the power pins of regulators. */
+function throughPads(project: Project, c: Circuit): Set<string> {
+  const out = new Set<string>();
+  const regulators = new Map<string, Set<string>>([...c.linear.map((r): [string, Set<string>] => [r.ref, new Set([r.input, r.output])]), ...c.switching.map((s): [string, Set<string>] => [s.chip, new Set([s.input, s.output])])]);
+  for (const p of project.board.components) {
+    const nets = regulators.get(p.ref);
+    const through = /^(J|P|CN|CON|USB|USBC|X|BT|F|FB|L|K)\d/i.test(p.ref) || (/^D\d/i.test(p.ref) && !Object.values(p.padNets).some(isGroundNetName));
+    for (const [pad, net] of Object.entries(p.padNets)) if (through || nets?.has(net)) out.add(`${p.ref}.${pad}`);
+  }
+  return out;
+}
+
+/**
+ * The best way for a current between any two of these pads: its narrowest place, where that is, and between
+ * which pads. Null when no two are joined, or when the copper is wide all along.
+ */
+function widest(project: Project, net: string, items: CopperItem[], pads: CopperItem[]): { width: number; at: CopperItem; from: string; to: string } | null {
+  const nodes = items.filter((i) => i.net === net), index = new Map(nodes.map((n, i) => [n, i]));
+  const next: number[][] = nodes.map(() => []);
+  const join = (a: number, b: number): void => {
+    next[a].push(b);
+    next[b].push(a);
+  };
+  candidatePairs(nodes, 0.01, (a, b) => {
+    if (sharesLayer(a, b) && primGap(a.prim, b.prim) <= 0.005) join(index.get(a)!, index.get(b)!);
+  });
+  const fills = project.board.zones.some((z) => z.net === net) ? zoneFills(project) : null;
+  for (const z of project.board.zones) {
+    if (z.net !== net) continue;
+    const islands = new Map<number, number>();
+    nodes.forEach((n, i) => {
+      if (!n.layers.includes(z.layer)) return;
+      const k = pointInFill(fills?.get(z.id) ?? [], n.x, n.y);
+      if (k < 0) return;
+      const first = islands.get(k);
+      if (first === undefined) islands.set(k, i);
+      else join(first, i);
+    });
+  }
+  /** Width of outer track that carries as much. */
+  const room = (n: CopperItem): number => {
+    if (n.kind === 'pad') return Infinity;
+    // The wall of a plated hole is 0.018 mm thick or more, a layer of copper 0.035 mm.
+    if (n.kind === 'via') return (Math.PI * (n.drill ?? 0.3) * 0.018) / 0.035;
+    return (2 * n.prim.r) / (n.layers[0].startsWith('In') ? INNER : 1);
+  };
+  /** The short neck a track makes beside a small pad cools into the pad and the wide track behind it. */
+  const neck = (n: CopperItem): boolean => n.kind === 'track' && Math.hypot(n.prim.pts[2] - n.prim.pts[0], n.prim.pts[3] - n.prim.pts[1]) < 2 && next[index.get(n)!].some((k) => nodes[k].kind === 'pad');
+  let best: { width: number; at: CopperItem; from: string; to: string } | null = null;
+  for (const start of pads) {
+    const reach = nodes.map(() => 0), by = nodes.map((): CopperItem | null => null), done = nodes.map(() => false);
+    reach[index.get(start)!] = Infinity;
+    for (;;) {
+      let i = -1;
+      for (let k = 0; k < nodes.length; k++) if (!done[k] && reach[k] > 0 && (i < 0 || reach[k] > reach[i])) i = k;
+      if (i < 0) break;
+      done[i] = true;
+      const n = nodes[i];
+      if (n.kind === 'pad' && n.id !== start.id && pads.includes(n)) {
+        if (reach[i] === Infinity) return null;
+        if (!best || reach[i] > best.width) best = { width: reach[i], at: by[i]!, from: start.label, to: n.label };
+      }
+      for (const k of next[i]) {
+        const own = neck(nodes[k]) ? Infinity : room(nodes[k]), w = Math.min(reach[i], own);
+        if (w <= reach[k]) continue;
+        reach[k] = w;
+        by[k] = own < reach[i] ? nodes[k] : by[i];
+      }
+    }
+  }
+  return best;
+}
+
+/** For the properties of one part: what is known about its heat, in a sentence. Null when nothing is. */
+export function heatNote(project: Project, ref: string, onBoard: boolean): { text: string; hot: boolean } | null {
+  const routed = project.board.tracks.length > 0 || project.board.zones.length > 0;
+  const h = partHeat(project, onBoard && routed ? coolingOn(project) : undefined).find((k) => k.ref === ref);
+  if (!h) return null;
+  const text = complaint(h, onBoard && routed);
+  if (text) return { text: `${text}.`, hot: true };
+  if (h.kind === 'resistor') return { text: `Turns about ${power(h.watts!)} into heat. Its size takes ${power(h.limit)}.`, hot: false };
+  if (h.watts === null) return { text: `Fine up to about ${amount(h.maxAmps!)}${onBoard && routed ? ' with the copper it has here' : ''}. Give ${h.currentNet} its largest current to have this checked.`, hot: false };
+  return { text: `Turns about ${power(h.watts)} into heat, roughly ${Math.round(h.celsius! / 5) * 5} °C inside. Fine up to about ${amount(h.maxAmps!)}.`, hot: false };
+}
