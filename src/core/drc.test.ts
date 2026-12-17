@@ -139,6 +139,25 @@ describe('design rule check', () => {
       expect(v.map((x) => x.message)).toEqual(['A track of IN on B.Cu is connected to nothing']);
     });
 
+    it('is not taken in by the scrap of pour a via gets in the middle of another net', () => {
+      const p = (taken: boolean) => broken((d) => {
+        const y = (net: string) => d.board.tracks.find((t) => t.net === net)!.y1;
+        const link = (id: string, net: string, x: number, to: number) => {
+          d.board.vias.push(via(id, net, x, to));
+          d.board.tracks.push({ id: `${id}t`, net, layer: 'F.Cu', width: 0.25, x1: x, y1: y(net), x2: x, y2: to });
+        };
+        // IN covers the whole underside and is reached by a via on the right; OUT may have the left part.
+        d.board.zones.push({ id: 'in', net: 'IN', layer: 'B.Cu', pts: [0, 0, 40, 0, 40, 30, 0, 30] });
+        link('right', 'IN', 18, y('IN') > y('OUT') ? 25 : 3);
+        link('left', 'IN', 13, y('IN') > y('OUT') ? 25 : 3);
+        if (!taken) return;
+        d.board.zones.push({ id: 'out', net: 'OUT', layer: 'B.Cu', pts: [2, 1, 15.5, 1, 15.5, 29, 2, 29] });
+        link('o', 'OUT', 14, y('IN') > y('OUT') ? 3 : 25);
+      });
+      expect(codes(p(false))).toEqual([]);
+      expect(runDrc(p(true)).map((v) => [v.code, v.ids])).toEqual([['loose-via', ['left']]]);
+    });
+
     it('accepts a track that ends in a pour of its net, but not in the gap beside one', () => {
       const at = (x2: number) => broken((d) => {
         d.board.zones.push({ id: 'z', net: 'IN', layer: 'F.Cu', pts: [2, 18, 20, 18, 20, 28, 2, 28] });

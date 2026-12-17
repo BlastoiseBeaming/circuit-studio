@@ -33,12 +33,14 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 - Build designs through `src/core/build.ts` (`addComponent`, `connectPinToNet`, ...) so hand-placed and
   AI-placed parts are made the same way.
 - Diodes and LEDs: pin / pad 1 is the **cathode** (KiCad convention).
+- Switching regulators are found by `findSwitchers` in `src/core/switcher.ts` (by connections, not part
+  numbers). Placer, router, rule check and schematic arranger all go by it: teach it, not each of them.
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
 
 ## Layout
 
 - `src/core` — types, geometry, store, project storage, netlist + ERC, board sync + ratsnest, DRC
-  (`drc.ts`), sample project
+  (`drc.ts`, `switcherCheck.ts`), sample project
 - `src/library` — built-in symbols, parametric footprints (with 3D solids), device catalog
 - `src/schematic`, `src/pcb`, `src/view3d` — the three editors / viewers
 - `src/fab` — Gerber, drill, BOM, pick-and-place
@@ -49,7 +51,7 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-16. `npm test`: 509 passing,
+Working and verified (unit tests + checked in the browser), as of 2026-12-16. `npm test`: 583 passing,
 `npm run test:ui`: 16 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
@@ -69,7 +71,9 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   names. Runs by itself when an assistant turn ends and before `update_board` (`src/ai/draw.ts`; only
   parts added in that turn unless asked for everything), and from the "Arrange and wire" button.
   `detach.ts` takes one pin off a drawn net. The board placer reads capacitor-to-chip ownership from
-  the drawing, edge to edge: after changing the arranger, re-measure layouts (4 of 16 seeds complete).
+  the drawing, edge to edge: after changing the arranger, re-measure layouts (11 of 16 seeds complete).
+  Supplies are drawn left to right (the chip is mirrored if its symbol is the other way round), and
+  wires keep off references and values.
 - PCB editor: placement, 45-degree routing with vias, layers, outline editing with arcs and cutouts,
   DXF outline import (`src/pcb/dxf.ts`), measure, live clearance warning, DRC markers, silkscreen text
   drawn with the same stroke font as the Gerbers (`src/core/strokeFont.ts`)
@@ -83,9 +87,12 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   only part of the board is expensive (`SUPPLY_POUR_COST`): it was drawn to carry current.
 - Auto-layout (`src/pcb/autolayout.ts`): the RP2040 board (USB-C, regulator, flash, crystal, buttons,
   SWD header; 32 parts, 51 x 34 mm, two layers, clearance 0.15) comes out placed and fully routed in
-  about 7 s in the browser. One arrangement in three to four is complete, so it tries up to 16, six at a
-  time. Tuning was measured over six arrangements per setting; parts of it that did NOT help: ground
-  pins first, +3V3 pour on top, higher rip-up limits. Do not retry those without a new idea.
+  about 7 s in the browser. Two arrangements in three are complete (11 of 16; it was 4 before
+  2026-12-16), so it tries up to 16, six at a time. What made the difference: a route that ends at another
+  pad of its net first is tried again (`retaken`), and fine pins are joined to the ground pad under their
+  own chip straight across before anything else (`stub|`). `looseEnds.ts` cuts off stubs left by rip-up.
+  Tuning was measured over six arrangements per setting; parts of it that did NOT help: ground pins
+  first (with vias), +3V3 pour on top, higher rip-up limits. Do not retry those without a new idea.
 - Slotted holes: `Pad.slotLength` + `shapes.padHole`; drill file writes G85, 3D/STEP cut real slots
 - Imported parts show the supplier's detailed 3D model (`src/view3d/easyedaMesh.ts`): OBJ fetched per
   model id, centred on the footprint and turned to the quarter-turn where its leads cover the most
@@ -97,6 +104,19 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
 - Fabrication: Gerber X2, Excellon, BOM, placement (`src/fab`), checked with an independent parser
   (tracespace) incl. 56 injected-bug trials; KiCad board export (`src/fab/kicad.ts`, structure tested
   by reading the file back; NOT yet opened in KiCad itself, none installed here)
+- Switching regulators (2026-12-16): `src/core/switcher.ts` names the role of each part round a chip with
+  an inductor (step-down, step-up, both; with or without a diode): the "hot loop" capacitor and the two
+  pads it belongs at, switch node, boot, feedback parts, nets behind a bead. `ownCaps` shares out the
+  capacitors of a supply by the rows they are drawn in.
+  Placer: pad-to-pad ties (`assignSwitchers`), inductor in front of the switch pin, feedback parts 2.5 mm
+  from the inductor. Router: power parts are joined to each other first ("trunk"), 0.5 mm wide, switch
+  node on one layer, feedback round the noise; then `powerCopper.ts` widens up to 1 mm where nothing
+  suffers and gives the ground pads vias of their own. A width set by the person always wins.
+  Warnings in the rule check (`switcherCheck.ts`): `hot-loop`, `switch-node`, `feedback`, `thin-power`,
+  `ground-plane`. Auto-layout prefers arrangements without them and tries at least 6 before it accepts
+  one that has any. Measured on four test supplies (`src/examples/supplies.ts`, only used by tests):
+  loop 4-18 mm before, 3-6 mm now; the old layouts break the new rules 24 times of 24, the new ones never.
+  Not recognised: converters with separate transistors, transformers or coupled inductors.
 - Supplier parts: JLCPCB/LCSC search (`src/parts/jlcsearch.ts`; value queries like "47k 0603" go to the
   parametric tables via `passives.ts`) and symbol + footprint import (`src/parts/easyeda.ts`)
 - AI assistant (`src/ai`): chat with the user's own Anthropic key, tool loop, verified blocks: RP2040
@@ -107,7 +127,8 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-16. `n
   LDOs, indicator LED. Tools are tested offline
   (`tools.test.ts`) and the chat loop against a scripted API (`e2e/assistant.spec.ts`). First live run by the
   user on 2026-12-16 (5 V to 3.3 V switching supply with LED and board): worked, they missed wires in
-  the schematic, which led to the arranger.
+  the schematic, which led to the arranger. The layout rules for switching regulators came from a review
+  of that design (SY8089 step-down converter).
 
 - End-to-end test case (`src/examples/dualUsbC.ts`): a 5 V supply with two power-only USB-C inputs
   and automatic failover. The schematic is drawn through the assistant's tools, the board is placed
@@ -149,8 +170,8 @@ Skipped because they need the user: opening exports in KiCad
 or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
-- Auto-layout knows nothing about heat, noise or current paths; differential pairs (USB D+/D-) are not
-  matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
+- Auto-layout knows nothing about heat, nor about noise and current paths outside switching regulators;
+  differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`
   for double-clicks. Dialogs opened from a canvas press must focus on a timer (see `ui/dialogs.tsx`).
 - Browser checks: `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from

@@ -27,8 +27,8 @@ export function ChecksPanel() {
     <div className="props">
       <div className="props-head">{isSch ? 'Electrical rule check' : 'Design rule check'}</div>
       <div className="check-summary">
-        <span className={errors.length ? 'badge error' : 'badge ok'}>{errors.length} errors</span>
-        <span className={warnings.length ? 'badge warn' : 'badge ok'}>{warnings.length} warnings</span>
+        <span className={errors.length ? 'badge error' : 'badge ok'}>{errors.length} error{errors.length === 1 ? '' : 's'}</span>
+        <span className={warnings.length ? 'badge warn' : 'badge ok'}>{warnings.length} warning{warnings.length === 1 ? '' : 's'}</span>
       </div>
       {list.length === 0 && (
         <div className="all-clear">

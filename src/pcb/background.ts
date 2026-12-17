@@ -3,7 +3,7 @@
 // simply run in place.
 import type { Project } from '../core/types';
 import { autoplace, type AutoplaceOptions, type AutoplaceResult } from './autoplace';
-import { ARRANGEMENTS, autolayout, betterLayout, isComplete, LAYOUT_BUDGET, type LayoutOptions, type LayoutResult } from './autolayout';
+import { ARRANGEMENTS, autolayout, betterLayout, isEnough, LAYOUT_BUDGET, type LayoutOptions, type LayoutResult } from './autolayout';
 import { autoroute, type AutorouteOptions, type AutorouteResult } from './autoroute';
 import type { LayoutJob, LayoutReply } from './layoutWorker';
 import { arrangedSheet, type ArrangedSheet, type ArrangeOptions } from '../schematic/arrange';
@@ -77,7 +77,7 @@ export async function layoutInBackground(project: Project, opts: LayoutOptions =
       tried++;
       if (!best || betterLayout(r, best)) best = r;
       onProgress?.(tried, best);
-      if (isComplete(r)) stop();
+      if (isEnough(best, tried)) stop();
     }
   };
   try {

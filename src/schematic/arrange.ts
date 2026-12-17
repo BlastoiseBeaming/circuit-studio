@@ -24,9 +24,10 @@ import type { Project, Rot, SchComponent, Sheet, SymbolDef } from '../core/types
 import { addComponent, isGroundNetName, isPowerNetName, SCH_GRID as G } from '../core/build';
 import { buildNetlist, componentPins } from '../core/netlist';
 import { pointOnSeg, ptKey, samePt } from '../core/geom';
+import { findSwitchers, ownCaps } from '../core/switcher';
 import { uid } from '../core/ids';
 import { findSymbol } from '../library';
-import { fieldBoxes, overLabelBox, sheetBBox, symbolBBox, toWorldBBox } from './schgeom';
+import { componentBBox, fieldBoxes, overLabelBox, sheetBBox, symbolBBox, toWorldBBox } from './schgeom';
 
 // All lengths below are in grid steps (1.27 mm), except where mm() converts them.
 
@@ -200,7 +201,11 @@ const BIG_PINS = 20;
 /** Bypass capacitors in one row. */
 const ROW = 6;
 
-interface Plan { parts: Part[]; names: TagName[][]; groups: Group[]; islands: number[][]; host: number[]; netNames: string[] }
+interface Plan {
+  parts: Part[]; names: TagName[][]; groups: Group[]; islands: number[][]; host: number[]; netNames: string[];
+  /** Where a part stands in the flow of a supply: lower further left. Null for parts that are not in it. */
+  level: (number | null)[];
+}
 
 const CONNECTOR = /^(J|P|CN|USB|X|BT)/i;
 
@@ -282,10 +287,29 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
   const looseParts = new Set(loose.flat());
   // Bypass capacitors first: every supply pin of every chip gets one before any gets a second, the
   // nearest as it was drawn. Laying out the board goes by which chip they stand next to.
+  // A switching regulator keeps the capacitors that were drawn with it, on its output as well, where
+  // the chip itself has no pin: handing them round like the others would give them to its loads.
+  const circuit = parts.map((p) => ({ ref: p.comp.ref, value: p.comp.value, padNets: Object.fromEntries(componentPins(project, p.comp).map((q, i) => [q.pin.number, p.nets[i] >= 0 ? netNames[p.nets[i]] : ''])) }));
+  const byRef = new Map(parts.map((p, i) => [p.comp.ref, i]));
+  const switchers = findSwitchers(project, circuit);
+  // From edge to edge: the symbol of a big chip reaches far out from its centre.
+  const drawn = parts.map((p) => componentBBox(project, p.comp));
+  const refsApart = (a: string, b: string) => {
+    const p = drawn[byRef.get(a)!], q = drawn[byRef.get(b)!];
+    return Math.hypot(Math.max(0, p.x1 - q.x2, q.x1 - p.x2), Math.max(0, p.y1 - q.y2, q.y1 - p.y2));
+  };
+  for (const s of switchers) {
+    const take = (net: string, caps: (typeof s.hot)[number]['caps'], anchors: string[], to: string, bulkOnly: boolean) => {
+      const free = caps.filter((c) => loose.some((l) => l.length === 1 && l[0] === byRef.get(c.ref)) && host[byRef.get(c.ref)!] < 0);
+      for (const c of ownCaps(circuit, s, net, free, anchors, refsApart, bulkOnly)) follow([byRef.get(c.ref)!], byRef.get(to)!);
+    };
+    for (const h of s.hot) take(h.net, h.caps, [s.chip, h.at.ref], h.at.ref, false);
+    if (s.smooth) take(s.smooth.net, s.smooth.caps, [s.chip, s.inductor], s.inductor, true);
+  }
   const isBypass = (l: number[]) => l.length === 1 && /^C/i.test(parts[l[0]].comp.ref) && parts[l[0]].nets.some((n) => n >= 0 && isSupply[n]) && parts[l[0]].nets.some((n) => n >= 0 && isGround[n]);
   onNet.forEach((list, n) => {
     if (!isSupply[n]) return;
-    const caps = loose.filter((l) => isBypass(l) && parts[l[0]].nets.includes(n)).map((l) => l[0]);
+    const caps = loose.filter((l) => isBypass(l) && host[l[0]] < 0 && parts[l[0]].nets.includes(n)).map((l) => l[0]);
     const room = new Map<number, number>();
     for (const e of list) if (!looseParts.has(e.part) && !parts[e.part].passive) room.set(e.part, (room.get(e.part) ?? 0) + 1);
     if (!caps.length || !room.size) return;
@@ -344,19 +368,53 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
   groups.forEach((g, i) => {
     for (const part of new Set(g.pins.map((e) => e.part))) parts[part].groups.push(i);
   });
+  // A supply reads from left to right: where it comes in, the regulator, where it goes out.
+  const level: (number | null)[] = parts.map(() => null);
+  const sides = new Map<number, { left: Set<string>; right: Set<string> }>();
+  for (const s of switchers) {
+    const chip = byRef.get(s.chip)!;
+    const up = s.kind === 'step-up';
+    const put = (ref: string, l: number) => {
+      const i = byRef.get(ref)!;
+      if (island[i] === island[chip]) level[i] ??= l;
+    };
+    level[chip] = 0;
+    if (s.kind !== 'step-up/down') put(s.inductor, up ? -1 : 1);
+    if (s.diode && up) put(s.diode, 1);
+    const along = (net: string, from: number, way: 1 | -1, seen: Set<string>) => {
+      seen.add(net);
+      for (const c of circuit) {
+        const nets = Object.values(c.padNets);
+        const i = byRef.get(c.ref)!;
+        if (!nets.includes(net) || level[i] !== null || /^R/i.test(c.ref)) continue;
+        const on = [...new Set(nets)].find((n) => s.beyond.includes(n) && !seen.has(n));
+        put(c.ref, from + way * (CONNECTOR.test(c.ref) ? 2 : on ? 1 : 0));
+        if (on && parts[i].passive) along(on, from + way * 2, way, seen);
+      }
+    };
+    along(s.input, up ? -2 : -1, -1, new Set());
+    along(s.output, s.kind === 'step-up/down' ? 1 : 2, 1, new Set());
+    const side = { left: new Set<string>(), right: new Set<string>() };
+    for (const h of s.hot) if (h.at.ref === s.chip) for (const p of h.at.pads) (h.net === s.input ? side.left : side.right).add(p);
+    if (s.kind === 'step-down') for (const [p, n] of Object.entries(circuit[chip].padNets)) if (s.switchNets.includes(n)) side.right.add(p);
+    sides.set(chip, side);
+  }
   parts.forEach((p, i) => {
-    p.poses = makePoses(project, p, i, groups, names, isGround, isSupply);
+    p.poses = makePoses(project, p, i, groups, names, isGround, isSupply, sides.get(i));
   });
-  return { parts, names, groups, islands, host, netNames };
+  return { parts, names, groups, islands, host, netNames, level };
 }
 
+/** Price of drawing a regulator with a power pin on the side the current does not come from or go to. */
+const WRONG_SIDE = 8;
+
 /** The ways a part may be drawn, with its pins and the tags that go with them. */
-function makePoses(project: Project, p: Part, index: number, groups: Group[], names: TagName[][], isGround: boolean[], isSupply: boolean[]): Pose[] {
+function makePoses(project: Project, p: Part, index: number, groups: Group[], names: TagName[][], isGround: boolean[], isSupply: boolean[], sides?: { left: Set<string>; right: Set<string> }): Pose[] {
   const prefix = p.sym?.refPrefix ?? '';
   const connector = CONNECTOR.test(prefix) && p.pinCount > 1;
   const chip = !connector && (/^(U|IC|A)$/i.test(prefix) || p.pinCount > 8);
   const turns: Rot[] = chip || connector ? [0] : [0, 90, 180, 270];
-  const mirrors = chip || (p.passive && !connector) ? [false] : [false, true];
+  const mirrors = (chip && !sides) || (p.passive && !connector) ? [false] : [false, true];
   const groupOf = new Map<number, number>();
   groups.forEach((g, gi) => g.pins.forEach((e) => e.part === index && groupOf.set(e.pin, gi)));
   const scale = (b: Box): Box => ({ x1: b.x1 / G, y1: b.y1 / G, x2: b.x2 / G, y2: b.y2 / G });
@@ -378,6 +436,7 @@ function makePoses(project: Project, p: Part, index: number, groups: Group[], na
         // Neither supply nor ground: such a part usually lies in the signal's path.
         if (pins.every((q) => q.net >= 0 && !isGround[q.net] && !isSupply[q.net]) && pins.some((q) => DY[q.out])) bias += 3;
       } else if (rot || mirror) bias += 2;
+      for (const q of sides ? pins : []) if ((sides!.left.has(q.number) && q.out === 0) || (sides!.right.has(q.number) && q.out === 2)) bias += WRONG_SIDE;
       out.push({ rot, mirror, pins, body, boxes: [whole, ...(p.sym ? fieldBoxes(at, p.sym).map(scale) : []), ...tags.flatMap((t) => [t.box, ...t.wires.map(segBox)])], tags, bias });
     }
   }
@@ -389,6 +448,10 @@ function makePoses(project: Project, p: Part, index: number, groups: Group[], na
 const BEND = 2.5;
 /** A wire longer than this is hard to follow; its cost stops growing so that it does not pull everything along. */
 const FAR = 60;
+/** Two parts of a supply drawn against its flow, left to right: for each pair, and for each step they are out of place. */
+const BACKWARDS = 1, BACKWARDS_STEP = 0.2;
+/** A part that will have a wire over its text or name, and (per grid step) a wire that runs through one. */
+const OVER_TEXT = 14, THROUGH_TEXT = 12;
 
 interface End { x: number; y: number; out: Dir; chip: boolean }
 
@@ -431,7 +494,7 @@ function random(seed: number): () => number {
 }
 
 function placeIsland(plan: Plan, members: number[], seed: number): { spots: Map<number, Spot>; cost: number } {
-  const { parts, groups, host } = plan;
+  const { parts, groups, host, level } = plan;
   const rnd = random(seed);
   const spots = new Map<number, Spot>();
   const drawn = new Map<number, { cost: number; segs: Seg[] }>();
@@ -503,7 +566,7 @@ function placeIsland(plan: Plan, members: number[], seed: number): { spots: Map<
       for (const s of segs) {
         if (segInBox(s, b, 0.2)) cost += 14;
         // Texts and tags: the wire could still go round them, but it would be a detour.
-        for (let k = 1; k < other.boxes.length; k++) if (segInBox(s, boxOf(other.boxes[k], t.x, t.y), -0.1)) cost += 5;
+        for (let k = 1; k < other.boxes.length; k++) if (segInBox(s, boxOf(other.boxes[k], t.x, t.y), -0.1)) cost += OVER_TEXT;
       }
     }
     for (const [g, d] of drawn) {
@@ -511,6 +574,16 @@ function placeIsland(plan: Plan, members: number[], seed: number): { spots: Map<
       for (const s of d.segs) {
         for (const b of boxes) if (segInBox(s, b, 0.1)) cost += 9;
         for (const t of segs) cost += meeting(s, t);
+      }
+    }
+    const mine = level[i];
+    if (mine !== null) {
+      const mid = (b: Box) => (b.x1 + b.x2) / 2;
+      for (const [j, t] of spots) {
+        const other = level[j];
+        if (j === i || other === null || other === mine) continue;
+        const ahead = (t.x + mid(parts[j].poses[t.pose].boxes[0]) - spot.x - mid(pose.boxes[0])) * Math.sign(other - mine);
+        if (ahead < 2) cost += BACKWARDS + BACKWARDS_STEP * Math.min(20, 2 - ahead);
       }
     }
     const h = host[i] >= 0 ? spots.get(host[i]) : undefined;
@@ -560,7 +633,8 @@ function placeIsland(plan: Plan, members: number[], seed: number): { spots: Map<
   // Biggest part first, then whatever is tied most closely to what already stands.
   const left = new Set(members);
   const first = members.reduce((a, b) => (parts[b].pinCount > parts[a].pinCount ? b : a));
-  spots.set(first, { x: 0, y: 0, pose: 0 });
+  const poses = parts[first].poses;
+  spots.set(first, { x: 0, y: 0, pose: isChip(first) ? poses.reduce((a, q, k) => (q.bias < poses[a].bias ? k : a), 0) : 0 });
   left.delete(first);
   while (left.size) {
     let pick = -1, score = -Infinity;
@@ -653,7 +727,7 @@ function routeIsland(plan: Plan, members: number[], spots: Map<number, Spot>): D
     const here = (b: Box) => boxOf(b, p.s.x, p.s.y);
     each(here(p.pose.body), 0.45, (n) => { blocked[n] = 1; });
     each(here(p.pose.boxes[0]), 1.1, (n) => { price[n] += parts[p.i].passive ? 0.5 : 1.2; });
-    for (const b of p.pose.boxes.slice(1)) each(here(b), 0.1, (n) => { price[n] += 6; });
+    for (const b of p.pose.boxes.slice(1)) each(here(b), 0.1, (n) => { price[n] += THROUGH_TEXT; });
     for (const t of p.pose.tags) {
       each(here(t.box), 0, (n) => { blocked[n] = 1; });
       for (const w of t.wires) each(here(segBox(w)), 0.01, (n) => { blocked[n] = 1; });

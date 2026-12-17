@@ -18,15 +18,23 @@
 // once it is clear of the row. Near such pads a track may also run at a reduced
 // neck width, and it widens again where there is room.
 //
+// Switching regulators get some care of their own (see switcher.ts): the tracks
+// that carry their current go first and wide, the switch node stays on one layer,
+// the feedback track goes round both, and powerCopper.ts finishes the copper once
+// the routing stands.
+//
 // It is meant for ordinary boards. Differential pairs and length matching are
 // beyond it.
 import type { CopperLayer, Project, Track, Via } from '../core/types';
 import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyArea } from '../core/geom';
 import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trackPrim, viaPrim } from '../core/shapes';
-import { analyzeConnectivity, copperItems, type CopperItem, type RatLine } from '../core/board';
+import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
 import { pointInFill, zoneFills } from '../core/zones';
+import { findSwitchers, powerNets } from '../core/switcher';
 import { findFootprint } from '../library';
+import { trimLooseEnds } from './looseEnds';
+import { carriesPower, finishPower, powerPads, POWER_WIDTH } from './powerCopper';
 
 export interface AutorouteOptions {
   /** Grid pitch in mm. Smaller finds more routes and takes longer. */
@@ -47,6 +55,8 @@ export interface AutorouteResult {
   routed: number;
   failed: { net: string; from: string; to: string }[];
   timedOut: boolean;
+  /** Ids of the tracks laid for the current of a switching regulator, while the copper is not finished yet. */
+  power?: string[];
 }
 
 const BLOCKED = -1;
@@ -99,10 +109,16 @@ const NECK_WIDTH = 0.15;
 const NECK_COST = 0.6;
 /** How far from a fine pad a track may be necked down, mm. */
 const NECK_RANGE = 3;
+/** A pad larger than this both ways, below a chip, is there for heat and ground. */
+const BIG_PAD = 1.5;
 /** A pad narrower than this is offered escapes. */
 const FINE_PAD = 0.45;
 /** Longest escape stub beyond the end of the pad, mm. */
 const ESCAPE_REACH = 1.6;
+/** Vias of a switch node cost this many times more: every one adds to what radiates, on both sides of the board. */
+const SWITCH_VIA = 5;
+/** Extra cost per 0.25 mm of running a feedback track within NOISE_REACH mm of a switch node or below its inductor. */
+const NOISE_COST = 2, NOISE_REACH = 1;
 
 /** Binary min-heap of cell indices keyed by a float priority. */
 class Heap {
@@ -191,14 +207,16 @@ export function autoroute(project: Project, opts: AutorouteOptions = {}): Autoro
     opts.trace?.(`round ${round + 1}: ${next.failed.length} open${next.timedOut ? ' (out of time)' : ''}`);
     if (!best || better(next, best)) {
       best = next;
-      opts.onBetter?.(best);
+      opts.onBetter?.(finish(project, best, opts));
     }
     // A round that would be cut short is not worth starting.
     if (!best.failed.length || remaining() < Math.max(slowest, budget * 0.2)) break;
     for (const net of new Set(next.failed.map((f) => f.net))) failures.set(net, (failures.get(net) ?? 0) + 1);
   }
-  return best!;
+  return finish(project, best!, opts);
 }
+
+const finish = (project: Project, r: AutorouteResult, opts: AutorouteOptions): AutorouteResult => finishPower(project, trimLooseEnds(project, r), opts.nets);
 
 /** Rules that give the router room between the pads of a 0.4 mm pitch chip; within the standard process of the usual makers. */
 export const FINE_PITCH_RULES = { clearance: 0.15, trackWidth: 0.2 };
@@ -251,6 +269,23 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const plane = W * H;
 
   const widthOf = (net: string) => rules.netWidths?.[net] ?? rules.trackWidth;
+  const switchers = findSwitchers(project);
+  const switchNets = new Set(switchers.flatMap((s) => s.switchNets));
+  const isPowerPad = powerPads(project, switchers);
+  const isPower = carriesPower(isPowerPad);
+  const heavyNets = new Set(switchers.flatMap(powerNets));
+  const powerWidth = Math.max(rules.trackWidth, POWER_WIDTH);
+  /** Connections between the power parts of a regulator, the most critical ones first; 0 for all others. */
+  const rankOf = (r: RatLine): number => {
+    if (!switchers.length || !isPower(r)) return 0;
+    return switchNets.has(r.net) ? 3 : switchers.some((s) => s.hot.some((h) => h.net === r.net)) ? 2 : 1;
+  };
+  /** Where feedback tracks had better not run: the inductors, seen from above. */
+  const coils = switchers.flatMap((s) => {
+    const c = board.components.find((k) => k.ref === s.inductor);
+    return c ? [courtyardBBox(c, findFootprint(project, c.footprintId))] : [];
+  });
+  const feedbackNets = new Set(switchers.flatMap((s) => (s.feedback ? [s.feedback.net] : [])));
   const netNames = new Set<string>();
   for (const c of board.components) for (const n of Object.values(c.padNets)) if (n) netNames.add(n);
   // One obstacle map per track width in use. A wide supply track needs more room than a
@@ -258,7 +293,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   // fine-pitch pad once a single net has been given a wide track.
   const viaScale = 0.25 / g;
   const neck = Math.max(rules.minTrackWidth, NECK_WIDTH);
-  const widths = [...new Set([neck, rules.trackWidth, ...[...netNames].map(widthOf)])].sort((a, b) => a - b);
+  const widths = [...new Set([neck, rules.trackWidth, ...[...netNames].map(widthOf), ...(switchers.length ? [powerWidth] : [])])].sort((a, b) => a - b);
   const netId = new Map<string, number>([...netNames].map((n, i) => [n, i + 1]));
   const idOf = (net: string) => netId.get(net) ?? BLOCKED;
 
@@ -342,11 +377,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   // What the router adds goes on top, and can be taken off again by starting from this copy.
   const fixedOwners = new Map<number, Int32Array>([...owners].map(([w, o]) => [w, o.slice()]));
   const fixedViaOwner = viaOwner.slice();
-  interface Route { key: string; net: string; tracks: Track[]; vias: Via[] }
+  interface Route { key: string; net: string; heavy: boolean; tracks: Track[]; vias: Via[] }
   let routes: Route[] = [];
   let rips = 0;
   const ripsBy = new Map<string, number>();
   const contested = new Float32Array(plane * L);
+  /** Power connections for which there was no room at the full width. */
+  const slim = new Set<string>();
   /** Nets that had routes ripped up for them: they go to the front of the queue. */
   const urgent = new Set<string>();
   const relay = () => {
@@ -432,6 +469,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const settled = new Uint8Array(plane * L); // popped once already: its distance is final
   const self = new Uint8Array(plane * L); // 1 = own copper in the source cluster, 2 = own copper elsewhere (a goal)
   const thru = new Uint8Array(plane); // own plated hole: change layer here without a new via
+  const noise = new Float32Array(plane);
   const inNeckZone = new Uint8Array(plane);
   const openNeckZone = (x: number, y: number) => {
     const i0 = Math.max(0, Math.ceil((x - NECK_RANGE - x0) / g)), i1 = Math.min(W - 1, Math.floor((x + NECK_RANGE - x0) / g));
@@ -507,9 +545,32 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     return 2 ** ((((h ^ (h >>> 13)) >>> 0) / 4294967296 - 0.5) * JITTER);
   };
 
+  const conn0 = analyzeConnectivity({ ...work, board: { ...work.board, zones: [] } }, items);
   const attempted = new Set<string>();
+  const retaken = new Map<string, number>();
   let nextId = 0;
   const newId = (p: string) => `${p}ar${Date.now().toString(36)}${(nextId++).toString(36)}`;
+
+  // A fine pin on the same net as the big pad under its own chip is joined to that pad straight
+  // away, by a track of a millimetre on ground no other net has a use for. Left to its turn, with
+  // the other ground connections at the very end, it is shut in by then: the signals' vias stand
+  // round the inside of the pin row. Like any other route it can be ripped up again.
+  for (const pin of items) {
+    if (!pin.net || !isFine(pin) || (opts.nets && !opts.nets.includes(pin.net))) continue;
+    const base = items.find((it) => it.id === pin.id && it.net === pin.net && it.kind === 'pad' && it.layers.length === 1 && Math.min(it.bbox.x2 - it.bbox.x1, it.bbox.y2 - it.bbox.y1) > BIG_PAD);
+    if (!base || primGap(base.prim, pin.prim) < 0.005 || conn0.cluster.get(base.key) === conn0.cluster.get(pin.key)) continue;
+    const { ux, uy } = padAxis(pin.prim);
+    const way = (base.x - pin.x) * ux + (base.y - pin.y) * uy > 0 ? 1 : -1;
+    let reach = 0;
+    while (reach < 4 && primPointGap(base.prim, pin.x + way * ux * reach, pin.y + way * uy * reach) > 1e-6) reach += 0.05;
+    if (reach >= 4) continue;
+    reach += neck;
+    const t: Track = { id: newId('t'), net: pin.net, layer: pin.layers[0], width: neck, x1: pin.x, y1: pin.y, x2: pin.x + way * ux * reach, y2: pin.y + way * uy * reach };
+    if (items.some((it) => it.net !== pin.net && it.layers.includes(t.layer) && primGap(it.prim, trackPrim(t)) < rules.clearance - 4e-4)) continue;
+    routes.push({ key: `stub|${pin.key}`, net: pin.net, heavy: false, tracks: [t], vias: [] });
+    laid.add(t.id);
+  }
+  if (routes.length) relay();
 
   for (let guard = 0; guard < 2000; guard++) {
     if (Date.now() - started > budget) {
@@ -518,16 +579,28 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     }
     const queue = (ratsnest: RatLine[]) => ratsnest
       .filter((r) => !opts.nets || opts.nets.includes(r.net))
-      .map((r) => ({ r, key: `${r.net}|${r.x1.toFixed(3)},${r.y1.toFixed(3)}|${r.x2.toFixed(3)},${r.y2.toFixed(3)}`, len: Math.hypot(r.x2 - r.x1, r.y2 - r.y1) * shuffle(r.net, r.from, r.to) }))
+      .map((r) => ({ r, rank: rankOf(r), key: `${r.net}|${r.x1.toFixed(3)},${r.y1.toFixed(3)}|${r.x2.toFixed(3)},${r.y2.toFixed(3)}`, len: Math.hypot(r.x2 - r.x1, r.y2 - r.y1) * shuffle(r.net, r.from, r.to) }))
       .filter((t) => !attempted.has(t.key))
-      // Nets that got boxed in go first, then those that failed in earlier rounds, then shortest first.
-      .sort((a, b) => Number(urgent.has(b.r.net)) - Number(urgent.has(a.r.net)) || (failures.get(b.r.net) ?? 0) - (failures.get(a.r.net) ?? 0) || a.len - b.len);
+      // Nets that got boxed in go first, then those that failed in earlier rounds, then the currents of a regulator, then shortest first.
+      .sort((a, b) => Number(urgent.has(b.r.net)) - Number(urgent.has(a.r.net)) || (failures.get(b.r.net) ?? 0) - (failures.get(a.r.net) ?? 0) || b.rank - a.rank || a.len - b.len);
     // Nets with a pour go last: they mostly need a via dropped somewhere free, which is easy to
     // find once the signals are in place, whereas an early via beside a pad can block its
     // neighbours' way out. It also means the pours, which take long to work out, need not be
     // refilled after every signal track: until their turn comes they are simply left out.
-    let conn = analyzeConnectivity(poured.size ? { ...work, board: { ...work.board, zones: [] } } : work, items);
+    const unpoured = poured.size ? { ...work, board: { ...work.board, zones: [] } } : work;
+    let conn = analyzeConnectivity(unpoured, items);
     let todo = queue(conn.ratsnest.filter((r) => !poured.has(r.net)));
+    let trunkOnly = false;
+    if (todo.length && heavyNets.size) {
+      // The power parts of a regulator are joined to each other first, as if nothing else were on
+      // their nets. Otherwise the shortest way from coil to connector may lead over the pad of
+      // some resistor, and the whole current with it.
+      const trunk = queue(analyzeConnectivity(unpoured, items.filter((it) => it.kind !== 'pad' || (heavyNets.has(it.net) && isPowerPad(it.net, it.label)))).ratsnest.filter((r) => !poured.has(r.net)));
+      if (trunk.length) {
+        todo = trunk;
+        trunkOnly = true;
+      }
+    }
     if (!todo.length && poured.size) {
       conn = analyzeConnectivity(work, items);
       if (poursStale) samplePours(zoneFills(work));
@@ -535,15 +608,18 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       todo = queue(conn.ratsnest.filter((r) => poured.has(r.net)));
     }
     if (!todo.length) break;
-    const { r, key } = todo[0];
+    const { r, key, rank } = todo[0];
     attempted.add(key);
     const id = idOf(r.net);
-    const w = widthOf(r.net);
+    // A width set by the person always holds.
+    const heavy = rank > 0 && rules.netWidths?.[r.net] === undefined && !slim.has(key);
+    const w = heavy ? powerWidth : widthOf(r.net);
     const owner = owners.get(w)!;
-    const nw = Math.min(neck, w);
+    const mine = items.filter((it) => it.net === r.net && !(trunkOnly && it.kind === 'pad' && !isPowerPad(it.net, it.label)));
+    // Beside its pads a wide track may shrink to the ordinary width, or to the neck width if they are fine.
+    const nw = Math.min(heavy && !mine.some(isFine) ? rules.trackWidth : neck, w);
     const neckOwner = owners.get(nw)!;
     const passable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
-    const mine = items.filter((it) => it.net === r.net);
     const srcItem = mine.find((it) => it.label === r.from && Math.abs(it.x - r.x1) < 1e-6 && Math.abs(it.y - r.y1) < 1e-6) ?? mine.find((it) => it.label === r.from);
     if (!srcItem || id === BLOCKED) {
       result.failed.push({ net: r.net, from: r.from, to: r.to });
@@ -580,6 +656,19 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const now = new Map<number, Escape>(), bare = new Map<number, Escape>();
     const foreign = items.filter((it) => it.net !== r.net);
     const foreignFixed = routes.length ? foreign.filter((it) => !laid.has(it.id)) : foreign;
+    if (heavy) for (const it of mine) if (it.kind === 'pad') openNeckZone(it.x, it.y);
+    const quiet = feedbackNets.has(r.net);
+    if (quiet) {
+      noise.fill(0);
+      const loud = (prim: Prim, reach: number) => {
+        const b = primBBox(prim);
+        const i0 = Math.max(0, Math.ceil((b.x1 - reach - x0) / g)), i1 = Math.min(W - 1, Math.floor((b.x2 + reach - x0) / g));
+        const j0 = Math.max(0, Math.ceil((b.y1 - reach - y0) / g)), j1 = Math.min(H - 1, Math.floor((b.y2 + reach - y0) / g));
+        for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (primPointGap(prim, cx(i), cy(j)) < reach) noise[j * W + i] = NOISE_COST / viaScale;
+      };
+      for (const it of items) if (switchNets.has(it.net)) loud(it.prim, NOISE_REACH);
+      for (const b of coils) loud({ pts: [b.x1, b.y1, b.x2, b.y1, b.x2, b.y2, b.x1, b.y2], r: 0 }, 0.01);
+    }
     for (const it of mine) {
       const li = it.layers.map((l) => layers.indexOf(l)).filter((l) => l >= 0);
       const inSource = conn.cluster.get(it.key) === srcCluster;
@@ -592,8 +681,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
           for (const e of escapes(it, li[0], id, w, nw, against, maps)) if (!found.has(e.at)) found.set(e.at, { ...e, value: inSource ? 1 : 2 });
         }
       }
-      if (!covered && !fine) {
+      if (!covered && !fine && it.kind !== 'track') {
         // A pad narrower than the grid: use the nearest cell so it can still be reached or left.
+        // Not so a short track between the grid lines: a route that ended there would not touch it.
         const i = Math.round((it.x - x0) / g), j = Math.round((it.y - y0) / g);
         if (i >= 0 && j >= 0 && i < W && j < H && Math.hypot(cx(i) - it.x, cy(j) - it.y) <= g) {
           for (const l of li) self[l * plane + j * W + i] = inSource ? 1 : 2;
@@ -675,6 +765,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
           if (self[nat] === 0 && zoneNet[nat] !== 0 && zoneNet[nat] !== id) step += toll[nat];
           if (self[nat] === 0 && !passable(rip ? fixedOwner : owner, nat)) step += NECK_COST;
           step += contested[nat];
+          if (quiet) step += noise[nj * W + ni];
           if (rip && !open(nat)) step += RIP_COST;
           const nd = d0 + step;
           if (nd < dist[nat]) {
@@ -690,7 +781,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
             if (nl === l) continue;
             const nat = nl * plane + c;
             if (!pass(nat)) continue;
-            let nd = d0 + contested[nat] + (free ? 0.01 : ((zoneNet[nat] === id ? VIA_TO_POUR_COST : VIA_COST) + (onSmdPad[c] ? VIA_IN_PAD_COST : 0)) * viaScale);
+            let nd = d0 + contested[nat] + (free ? 0.01 : ((zoneNet[nat] === id ? VIA_TO_POUR_COST : switchNets.has(r.net) ? VIA_COST * SWITCH_VIA : VIA_COST) + (onSmdPad[c] ? VIA_IN_PAD_COST : 0)) * viaScale);
             if (rip && ((!free && !viaOk(c)) || !open(nat))) nd += RIP_COST;
             if (nd < dist[nat]) {
               dist[nat] = nd;
@@ -703,6 +794,12 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       return -1;
     };
     const goal = search(false);
+    if (goal < 0 && heavy) {
+      opts.trace?.(`${r.net} ${r.from} > ${r.to}: no room for a ${w} mm track, trying the ordinary width`);
+      slim.add(key);
+      attempted.delete(key);
+      continue;
+    }
     if (goal < 0 && routes.length && rips < MAX_RIPS && (ripsBy.get(key) ?? 0) < RIPS_EACH) {
       // Boxed in. Find the cheapest way through what the router laid itself and take those routes out.
       ripsBy.set(key, (ripsBy.get(key) ?? 0) + 1);
@@ -861,7 +958,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       continue;
     }
 
-    routes.push({ key, net: r.net, tracks: newTracks, vias: newVias });
+    // The search ends at the first copper of the net it meets, which need not be the pad this
+    // connection was after. If that is so it has to come round again.
+    if ((retaken.get(key) ?? 0) < 4) {
+      retaken.set(key, (retaken.get(key) ?? 0) + 1);
+      attempted.delete(key);
+    }
+    routes.push({ key, net: r.net, heavy: rank > 0 && rules.netWidths?.[r.net] === undefined, tracks: newTracks, vias: newVias });
     urgent.delete(r.net);
     opts.trace?.(`${r.net} ${r.from} > ${r.to}: routed with ${newTracks.length} segments and ${newVias.length} vias`);
     work = { ...work, board: { ...work.board, tracks: [...work.board.tracks, ...newTracks], vias: [...work.board.vias, ...newVias] } };
@@ -877,6 +980,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   result.tracks = routes.flatMap((rt) => rt.tracks);
   result.vias = routes.flatMap((rt) => rt.vias);
   result.routed = routes.length;
+  if (switchers.length) result.power = routes.filter((rt) => rt.heavy).flatMap((rt) => rt.tracks.map((t) => t.id));
 
   // Whatever is still unconnected and was tried is reported once.
   const left = analyzeConnectivity(work, items).ratsnest.filter((r) => !opts.nets || opts.nets.includes(r.net));

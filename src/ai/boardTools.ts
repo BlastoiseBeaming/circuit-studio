@@ -59,7 +59,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'auto_place',
-    description: 'Place parts automatically: keeps connected parts close, puts each bypass capacitor beside the chip supply pin it serves, sends mounting holes to the corners and connectors to the edges, with no overlaps. By default it places only the parts still parked off the board and leaves placed ones alone. Returns the positions and any part that did not fit.',
+    description: 'Place parts automatically: keeps connected parts close, puts each bypass capacitor beside the chip supply pin it serves, groups the parts of a switching regulator tightly round its chip, sends mounting holes to the corners and connectors to the edges, with no overlaps. By default it places only the parts still parked off the board and leaves placed ones alone. Returns the positions and any part that did not fit.',
     input_schema: obj({
       refs: { type: 'array', items: { type: 'string' }, description: 'Place only these parts (they are moved even if already on the board)' },
       rearrange: { type: 'boolean', description: 'Move every part, including placed ones, except those in keep' },
@@ -90,7 +90,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'set_net_width',
-    description: 'Set the track width the router uses for given nets, for example wider tracks for supply nets that carry current (calculate track_width gives the width for a current). Set it before autoroute: tracks already laid keep their width. The router narrows a wide track by itself for the last stretch to a pad that is too small for it; where that stretch would carry high current, use a copper pour instead.',
+    description: 'Set the track width the router uses for given nets, for example wider tracks for supply nets that carry current (calculate track_width gives the width for a current). Not needed for the nets of a switching regulator, whose tracks the router sizes itself as far as there is room. Set it before autoroute: tracks already laid keep their width. The router narrows a wide track by itself for the last stretch to a pad that is too small for it; where that stretch would carry high current, use a copper pour instead.',
     input_schema: obj({
       nets: { type: 'array', items: { type: 'string' }, description: 'Net names, e.g. ["VBUS", "+5V"]' },
       width: num('Track width in mm'),

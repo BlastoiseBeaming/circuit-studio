@@ -10,11 +10,12 @@ import { sampleProject } from '../core/sample';
 import { addComponent, addWire, connectPinToNet, isGroundNetName } from '../core/build';
 import { buildNetlist, componentPins, runErc } from '../core/netlist';
 import { boardDrift } from '../core/drc';
-import { pointOnSeg } from '../core/geom';
+import { pointOnSeg, ptKey } from '../core/geom';
 import { findSymbol } from '../library';
 import { executeTool, newToolContext } from '../ai/tools';
 import type { Project, Sheet } from '../core/types';
 import { arrangeSheet, type Arrangement } from './arrange';
+import { SUPPLIES, stepDown, stepDownDiode } from '../examples/supplies';
 import { applyMove, componentBBox, fieldBoxes, labelBBox, planMove, tidyWires } from './schgeom';
 
 beforeAll(() => {
@@ -47,6 +48,9 @@ const CIRCUITS: Record<string, () => Promise<Project>> = {
   'a switching supply with an LED': () => blocks(BUCK, LED),
   'USB-C, a linear regulator and an LED': () => blocks(['usb_c_power', { data: 'no' }], LDO, LED),
   'a supply with two inputs': () => blocks(['usb_c_power', { vbus_net: 'VBUS1', data: 'no' }], ['usb_c_power', { vbus_net: 'VBUS2', data: 'no' }], ['power_mux_tps2121', { in1_net: 'VBUS1', in2_net: 'VBUS2' }]),
+  'a step-down converter drawn from right to left': async () => stepDown(),
+  'a step-down converter with a diode': async () => stepDownDiode(),
+  'a step-up converter': async () => SUPPLIES['step-up'](),
   'the RP2040 board': () => blocks(['usb_c_power', {}], LDO, ['rp2040_minimal', {}], LED),
 };
 
@@ -120,6 +124,14 @@ describe('arranging a schematic', () => {
       expect(list.length, list.join('; ')).toBeLessThanOrEqual(Math.floor(r.refs.length / 12));
     });
 
+    it('runs no wire through a reference or a value', () => {
+      const net = buildNetlist(r.project).wireNet;
+      const texts = after.components.flatMap((c) => fieldBoxes(c, findSymbol(r.project, c.symbolId)!).map((b) => ({ ref: c.ref, b })));
+      const struck = after.wires.flatMap((w) => texts.filter((t) =>
+        Math.max(w.x1, w.x2) > t.b.x1 + 0.1 && Math.min(w.x1, w.x2) < t.b.x2 - 0.1 && Math.max(w.y1, w.y2) > t.b.y1 + 0.1 && Math.min(w.y1, w.y2) < t.b.y2 - 0.1).map((t) => `${net[w.id]} over ${t.ref}`));
+      expect(struck).toEqual([]);
+    });
+
     it('joins parts with wires, not just names', () => {
       const signals = buildNetlist(before).netlist.nets.filter((n) => n.pins.length > 1 && !isGroundNetName(n.name));
       expect(r.wired.length).toBeGreaterThan(signals.length * 0.5);
@@ -135,6 +147,50 @@ describe('arranging a schematic', () => {
       });
       expect(wrong.length, wrong.map((c) => c.ref).join()).toBeLessThanOrEqual(Math.ceil(r.refs.length / 9));
     });
+  });
+
+  it('draws a supply from left to right, turning the chip round if need be', () => {
+    const p = stepDown();
+    const r = arrangeSheet(p, p.sheets[0].id)!;
+    const s = r.project.sheets[0];
+    const x = (ref: string) => {
+      const b = componentBBox(r.project, s.components.find((c) => c.ref === ref)!);
+      return (b.x1 + b.x2) / 2;
+    };
+    // This chip's symbol has its input on the right and its switch pin on the left.
+    expect(s.components.find((c) => c.ref === 'U1')!.mirror).toBe(true);
+    expect(x('J1')).toBeLessThan(x('U1'));
+    for (const c of ['C1', 'C2', 'C3']) expect(x(c), c).toBeLessThan(x('U1'));
+    expect(x('U1')).toBeLessThan(x('L1'));
+    expect(x('L1')).toBeLessThan(x('FB1'));
+    expect(x('FB1')).toBeLessThan(x('J2'));
+    // One that is the right way round already stays so.
+    const q = SUPPLIES['step-up']();
+    expect(arrangeSheet(q, q.sheets[0].id)!.project.sheets[0].components.find((c) => c.ref === 'U1')!.mirror).toBeUndefined();
+  });
+
+  it('leaves the output capacitors of a converter with it, whatever it feeds', async () => {
+    const p = await blocks(['buck_tps54202', { vin_max: '12', vout: '3.3', iout: '1.5', in_net: '+12V', out_net: '+3V3' }], ['rp2040_minimal', {}]);
+    const r = arrangeSheet(p, p.sheets[0].id)!;
+    const s = r.project.sheets[0];
+    const part = (f: (c: (typeof s.components)[number]) => boolean) => s.components.filter(f).map((c) => ({ c }));
+    const coil = part((c) => c.symbolId === 'L')[0];
+    const out = part((c) => c.value.startsWith('22u'));
+    expect(out).toHaveLength(2);
+    // In one row with the inductor, joined to it by wire.
+    const lines = s.wires.map((w) => [ptKey(w.x1, w.y1), ptKey(w.x2, w.y2)]);
+    const reach = (ref: string): Set<string> => {
+      const seen = new Set(componentPins(r.project, s.components.find((c) => c.ref === ref)!).map((q) => ptKey(q.x, q.y)));
+      for (let n = -1; n !== seen.size;) {
+        n = seen.size;
+        for (const [a, b] of lines) if (seen.has(a) || seen.has(b)) seen.add(a).add(b);
+      }
+      return seen;
+    };
+    const joined = reach(coil.c.ref);
+    for (const c of out) expect(componentPins(r.project, c.c).some((q) => joined.has(ptKey(q.x, q.y))), c.c.ref).toBe(true);
+    // And the 1 uF that belongs to the microcontroller is not among them.
+    for (const c of part((k) => k.value === '1u')) expect(componentPins(r.project, c.c).some((q) => joined.has(ptKey(q.x, q.y))), c.c.ref).toBe(false);
   });
 
   it('gives the same drawing every time', async () => {

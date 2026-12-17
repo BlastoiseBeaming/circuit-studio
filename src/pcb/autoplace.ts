@@ -12,7 +12,9 @@
 //   (tying it to "the nearest pad on the net" instead lets capacitors satisfy
 //   each other in a chain, far from the chip);
 // - any other pad on a supply or ground net costs a little of the distance to
-//   the nearest pad of that net, since a pour or a wide track will join them.
+//   the nearest pad of that net, since a pour or a wide track will join them;
+// - the parts of a switching regulator are tied to each other pad by pad (see
+//   switcher.ts): there a few millimetres decide between quiet and noisy.
 //
 // It builds a first placement greedily, biggest parts first, then improves it
 // with a seeded random search (shift, turn, swap, jump towards the parts it
@@ -23,14 +25,14 @@
 // opening faces outward and pushed flush with the edge.
 //
 // The board may have any shape and cutouts. The result is a starting point to
-// adjust by hand, not a finished layout: it knows nothing about heat, noise or
-// which connector belongs on which side.
+// adjust by hand, not a finished layout: it knows nothing about heat, about noise
+// outside switching regulators, or which connector belongs on which side.
 import type { BoardComponent, FootprintDef, Project } from '../core/types';
 import { type BBox, fpToWorld, outlineBBox, outlineToPoly, pointInPoly, polyArea } from '../core/geom';
 import { courtyardBBox } from '../core/board';
 import { placedPads, primBBox } from '../core/shapes';
 import { isGroundNetName, isPowerNetName } from '../core/build';
-import { parsePassiveQuery } from '../parts/passives';
+import { faradsOf, findSwitchers, ownCaps, type StorageCap } from '../core/switcher';
 import { findFootprint } from '../library';
 import { componentBBox } from '../schematic/schgeom';
 
@@ -73,7 +75,26 @@ const GRID = 0.25;
 const BYPASS_GAP = 0.8;
 /** Pull of a capacitor towards its pin, per mm, where a signal net costs 1: small ones work only if close. */
 const SMALL_BYPASS = 1.3, BULK_BYPASS = 0.8;
+/**
+ * The same for the parts of a switching regulator. HOT: both pads of the capacitors whose current
+ * is chopped, at the pads it flows through; more capacitors on the same net matter less once the
+ * first is in place. SMOOTH: the capacitors on the quiet side of the inductor.
+ */
+const HOT_TIE = 3, MORE_HOT_TIE = 1.2, SMOOTH_TIE = 1;
+/** The inductor at the switch pin of the chip, on the side where the pin points. */
+const SWITCH_TIE = 1.5, SWITCH_LEAD = 1.5;
+/** Weight of the wire length of the switch node and of the feedback net, where a signal net counts 1. */
+const SWITCH_NET = 3, FEEDBACK_NET = 2;
+/** The feedback parts keep this far from the inductor, mm, at this cost per mm short of it. */
+const QUIET_GAP = 2.5, QUIET_PUSH = 2;
 const snap = (v: number): number => Math.round(v / GRID) * GRID;
+
+/**
+ * Wants pad `pad` of this part close to the nearest of `targets`, pads of another part. With a
+ * `lead` the distance is taken from a point that far in front of the target, on the side where a
+ * track leaves it: a spot behind the pin looks just as near, but the track has to go round the chip.
+ */
+interface Tie { pad: number; part: number; targets: number[]; weight: number; lead?: number }
 
 interface LocalPad { x: number; y: number; net: number }
 
@@ -98,8 +119,14 @@ interface Part {
   signalNets: number[];
   /** Gap other large parts keep from this one, when it needs a ring of bypass capacitors. */
   halo: number;
-  /** For a bypass capacitor: its supply pad, the chip pad it serves, and how strongly it is pulled there. */
-  bypass: { pad: number; part: number; target: number; weight: number } | null;
+  /** For a bypass capacitor: from its supply pad to the chip pad it serves. For parts of a switching regulator: see `assignSwitchers`. */
+  ties: Tie[];
+  /** The chip this part belongs beside, or -1. Its group may stand closer together and is moved as one. */
+  chip: number;
+  /** Order in which the small parts of a group are first placed: higher goes earlier. */
+  rank: number;
+  /** A part to keep away from, or -1. */
+  shun: number;
 }
 
 function mulberry32(seed: number): () => number {
@@ -138,27 +165,88 @@ function copperBox(c: BoardComponent, fp: FootprintDef): BBox {
 /** Supply names the plain list does not cover: VBUS1, VCC_IO, +5V_USB, VOUT... */
 const SUPPLY_RE = /^(\+|V(BUS|CC|DD|IN|OUT|BAT|SYS|REF|PP))/i;
 
+type Apart = (a: string, b: string) => number;
+
+/** Distance between two parts on the schematic, from edge to edge: the symbol of a big chip reaches far out from its centre. */
+function drawnApart(project: Project): Apart {
+  const drawn = new Map<string, { s: number; b: BBox }>();
+  project.sheets.forEach((sheet, s) => sheet.components.forEach((c) => drawn.set(c.ref, { s, b: componentBBox(project, c) })));
+  return (a, b) => {
+    const p = drawn.get(a), q = drawn.get(b);
+    if (!p || !q || p.s !== q.s) return 1e4;
+    return Math.hypot(Math.max(0, p.b.x1 - q.b.x2, q.b.x1 - p.b.x2), Math.max(0, p.b.y1 - q.b.y2, q.b.y1 - p.b.y2));
+  };
+}
+
+/**
+ * Tie the parts of each switching regulator together, pad to pad. Of the
+ * capacitors on its supply nets it takes those drawn closer to it than to any
+ * other chip on that net, and the nearest large one in any case.
+ * Returns the weight of the nets that count for more than others.
+ */
+function assignSwitchers(project: Project, parts: Part[], padNumbers: string[][], apart: Apart): Map<string, number> {
+  const weights = new Map<string, number>();
+  const index = new Map(parts.map((p, i) => [p.c.ref, i]));
+  for (const s of findSwitchers(project)) {
+    const chip = index.get(s.chip), coil = index.get(s.inductor);
+    if (chip === undefined || coil === undefined) continue;
+    const pads = (ref: string, numbers: string[]): number[] => padNumbers[index.get(ref)!].flatMap((n, i) => (numbers.includes(n) ? [i] : []));
+    const join = (ref: string, rank: number, ties: Tie[] = []): void => {
+      const p = parts[index.get(ref)!];
+      p.ties.push(...ties);
+      p.chip = chip;
+      p.rank = Math.max(p.rank, rank);
+    };
+    const tie = (cap: string, pad: string, ref: string, to: string[], weight: number): Tie => ({ pad: pads(cap, [pad])[0], part: index.get(ref)!, targets: pads(ref, to), weight });
+    const own = (net: string, caps: StorageCap[], anchors: string[], bulkOnly: boolean): StorageCap[] =>
+      ownCaps(project.board.components, s, net, caps.filter((c) => parts[index.get(c.ref)!].chip < 0), anchors, apart, bulkOnly);
+    for (const n of s.switchNets) weights.set(n, SWITCH_NET);
+    for (const loop of s.hot) {
+      const caps = own(loop.net, loop.caps, [s.chip, loop.at.ref], false);
+      // The first large one and the first small one carry the chopped current between them.
+      const first = [caps[0], caps.find((c) => c.farads <= 0.9e-6)];
+      for (const c of caps) {
+        const w = first.includes(c) ? HOT_TIE : MORE_HOT_TIE;
+        join(c.ref, 60 + w, [tie(c.ref, c.pad, loop.at.ref, loop.at.pads, w), tie(c.ref, c.groundPad, loop.ground.ref, loop.ground.pads, w * 0.8)]);
+      }
+    }
+    if (s.diode) join(s.diode, 60);
+    join(s.inductor, 50, s.switchNets.map((net) => {
+      const on = (ref: string): string[] => Object.entries(parts[index.get(ref)!].c.padNets).filter(([, n]) => n === net).map(([p]) => p);
+      return { ...tie(s.inductor, on(s.inductor)[0], s.chip, on(s.chip), SWITCH_TIE), lead: SWITCH_LEAD };
+    }));
+    for (const b of s.boot) join(b, 40);
+    if (s.smooth) {
+      const ground = s.hot[0].ground;
+      for (const c of own(s.smooth.net, s.smooth.caps, [s.chip, s.inductor], true)) {
+        join(c.ref, 30, [tie(c.ref, c.pad, s.inductor, [s.smooth.pad], SMOOTH_TIE), tie(c.ref, c.groundPad, ground.ref, ground.pads, SMOOTH_TIE * 0.5)]);
+      }
+    }
+    if (s.feedback) {
+      weights.set(s.feedback.net, FEEDBACK_NET);
+      for (const r of s.feedback.parts) {
+        join(r, 20);
+        parts[index.get(r)!].shun = coil;
+      }
+    }
+    parts[chip].chip = chip;
+  }
+  return weights;
+}
+
 /**
  * Tie each bypass capacitor (supply to ground) to a chip supply pin. Every
  * supply pin takes one capacitor before any takes a second; which chip a
  * capacitor goes to follows the schematic, nearest first.
  */
-function assignBypass(project: Project, parts: Part[], netPads: { part: number; pad: number }[][], ground: boolean[], supply: boolean[]): void {
-  const drawn = new Map<string, { s: number; b: BBox }>();
-  project.sheets.forEach((sheet, s) => sheet.components.forEach((c) => drawn.set(c.ref, { s, b: componentBBox(project, c) })));
-  // From edge to edge: the symbol of a big chip reaches far out from its centre.
-  const apart = (a: string, b: string): number => {
-    const p = drawn.get(a), q = drawn.get(b);
-    if (!p || !q || p.s !== q.s) return 1e4;
-    return Math.hypot(Math.max(0, p.b.x1 - q.b.x2, q.b.x1 - p.b.x2), Math.max(0, p.b.y1 - q.b.y2, q.b.y1 - p.b.y2));
-  };
+function assignBypass(parts: Part[], netPads: { part: number; pad: number }[][], ground: boolean[], supply: boolean[], apart: Apart): void {
   const caps: { i: number; pad: number; net: number; farads: number }[] = [];
   parts.forEach((p, i) => {
     const pads = p.pads[0];
-    if (pads.length !== 2 || !/^C/i.test(p.c.ref)) return;
+    if (pads.length !== 2 || !/^C/i.test(p.c.ref) || p.ties.length) return;
     const pad = pads.findIndex((q) => q.net >= 0 && supply[q.net]);
     if (pad < 0 || pads[1 - pad].net < 0 || !ground[pads[1 - pad].net]) return;
-    caps.push({ i, pad, net: pads[pad].net, farads: parsePassiveQuery(p.c.value.split(/[\s/]/)[0], 'capacitor')?.value ?? 1e-6 });
+    caps.push({ i, pad, net: pads[pad].net, farads: faradsOf(p.c.value) });
   });
   for (const net of new Set(caps.map((c) => c.net))) {
     const on = (kind: Part['kind']) => {
@@ -182,11 +270,12 @@ function assignBypass(project: Project, parts: Part[], netPads: { part: number; 
       const room = (q: number): number => Math.min(...taken.map((t) => Math.hypot(at[t].x - at[q].x, at[t].y - at[q].y)));
       const target = (free.length ? free : chips.get(part)!).reduce((a, q) => (taken.length && room(q) > room(a) ? q : a));
       taken.push(target);
-      parts[cap.i].bypass = { pad: cap.pad, part, target, weight: cap.farads < 0.9e-6 ? SMALL_BYPASS : BULK_BYPASS };
+      const weight = cap.farads < 0.9e-6 ? SMALL_BYPASS : BULK_BYPASS;
+      Object.assign(parts[cap.i], { ties: [{ pad: cap.pad, part, targets: [target], weight }], chip: part, rank: weight });
     };
     for (const round of [0, 1]) {
       for (const { cap, part } of pairs) {
-        if (parts[cap.i].bypass || (round === 0 && used.get(part)!.length >= chips.get(part)!.length)) continue;
+        if (parts[cap.i].ties.length || (round === 0 && used.get(part)!.length >= chips.get(part)!.length)) continue;
         take(cap, part);
       }
     }
@@ -367,6 +456,7 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
     return id;
   };
   const parts: Part[] = [];
+  const padNumbers: string[][] = [];
   for (const c of board.components) {
     const fp = findFootprint(project, c.footprintId);
     // A locked part is never moved, not even when it is named.
@@ -386,22 +476,28 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
     parts.push({
       c, movable, box, pads, x: c.x, y: c.y, k: 0, placed: !movable,
       kind: isHole(fp) ? 'hole' : isConnector(c, fp) ? 'connector' : 'part',
-      front: frontOf(c, fp), onEdge: false, smd: fp.pads.every((q) => q.type === 'smd'), area: (box[0].x2 - box[0].x1) * (box[0].y2 - box[0].y1), signalNets: [], halo: 0, bypass: null,
+      front: frontOf(c, fp), onEdge: false, smd: fp.pads.every((q) => q.type === 'smd'), area: (box[0].x2 - box[0].x1) * (box[0].y2 - box[0].y1), signalNets: [], halo: 0, ties: [], chip: -1, rank: 0, shun: -1,
     });
+    padNumbers.push(fp.pads.filter((p) => p.type !== 'npth').map((p) => p.number));
   }
   const movable = parts.map((_, i) => i).filter((i) => parts[i].movable);
   if (!movable.length) return result;
 
   const netPads: { part: number; pad: number }[][] = Array.from({ length: netIds.size }, () => []);
   parts.forEach((p, i) => p.pads[0].forEach((pad, j) => pad.net >= 0 && netPads[pad.net].push({ part: i, pad: j })));
-  const ground: boolean[] = [], supply: boolean[] = [], signal: boolean[] = [];
+  const ground: boolean[] = [], supply: boolean[] = [], signal: boolean[] = [], netWeight: number[] = [];
+  const apart = drawnApart(project);
+  const weights = assignSwitchers(project, parts, padNumbers, apart);
   for (const [name, n] of netIds) {
+    netWeight[n] = weights.get(name) ?? 1;
     ground[n] = isGroundNetName(name);
-    supply[n] = !ground[n] && (isPowerNetName(name) || SUPPLY_RE.test(name) || netPads[n].length > 8);
+    supply[n] = !ground[n] && !weights.has(name) && (isPowerNetName(name) || SUPPLY_RE.test(name) || netPads[n].length > 8);
     signal[n] = !ground[n] && !supply[n] && new Set(netPads[n].map((e) => e.part)).size >= 2;
   }
   for (const p of parts) p.signalNets = [...new Set(p.pads[0].map((pad) => pad.net).filter((n) => n >= 0 && signal[n]))];
-  assignBypass(project, parts, netPads, ground, supply);
+  assignBypass(parts, netPads, ground, supply, apart);
+  /** The parts of each chip's group, without the chip. */
+  const groupOf: number[][] = parts.map((_, i) => parts.flatMap((q, j) => (q.chip === i && j !== i ? [j] : [])));
 
   // With room to spare the parts stand further apart, which leaves the tracks somewhere to go.
   const usable = Math.abs(polyArea(poly)) - cutouts.reduce((a, c) => a + Math.abs(polyArea(c)), 0);
@@ -418,17 +514,17 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
   // Room for a ring of bypass capacitors round a chip that has several: without it the other
   // large parts, which are placed first, press up against the chip and shut the capacitors out.
   for (const p of parts) {
-    const caps = parts.filter((q) => q.bypass && parts[q.bypass.part] === p);
+    const caps = parts.filter((q) => q !== p && q.ties.length && parts[q.chip] === p);
     if (caps.length >= 3) p.halo = Math.max(...caps.map((q) => Math.min(q.box[0].x2 - q.box[0].x1, q.box[0].y2 - q.box[0].y1))) + BYPASS_GAP + spacing;
   }
 
   /** Parts being moved together: they do not block each other's way. */
   const lifted = new Uint8Array(parts.length);
-  /** Gap between two parts. A bypass capacitor may sit closer to its chip, and to the others round the same chip. */
+  /** Gap between two parts. One that belongs to a chip may sit closer to it, and to the others round the same chip. */
   const gapOf = (a: Part, b: Part): number => {
-    const chip = a.bypass?.part ?? b.bypass?.part;
+    const chip = a.chip >= 0 && parts[a.chip] !== a ? a.chip : b.chip >= 0 && parts[b.chip] !== b ? b.chip : undefined;
     if (chip === undefined) return Math.max(spacing, a.halo && b.pads[0].length > 2 ? a.halo : 0, b.halo && a.pads[0].length > 2 ? b.halo : 0);
-    const belongs = (p: Part): boolean => p.bypass?.part === chip || parts[chip] === p;
+    const belongs = (p: Part): boolean => p.chip === chip || parts[chip] === p;
     return belongs(a) && belongs(b) ? Math.min(spacing, BYPASS_GAP) : spacing;
   };
   const clash = (i: number, b: BBox): boolean => {
@@ -460,23 +556,48 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
       y2 = Math.max(y2, y);
       count++;
     }
-    return count < 2 ? 0 : x2 - x1 + (y2 - y1);
+    return count < 2 ? 0 : (x2 - x1 + (y2 - y1)) * netWeight[n];
   };
-  /** Distance from a bypass capacitor to the pin it serves. */
-  const bypassCost = (i: number): number => {
-    const t = parts[i].bypass;
-    if (!t || !parts[i].placed || !parts[t.part].placed) return 0;
-    const own = { part: i, pad: t.pad }, pin = { part: t.part, pad: t.target };
-    return t.weight * (Math.abs(padX(own) - padX(pin)) + Math.abs(padY(own) - padY(pin)));
+  /** Distance from the tied pads of a part to the pads they belong at, weighted; only those of one other part when it is given. */
+  const tieCost = (i: number, to = -1): number => {
+    const p = parts[i];
+    if (!p.ties.length || !p.placed) return 0;
+    let total = 0;
+    for (const t of p.ties) {
+      const q = parts[t.part];
+      if ((to >= 0 && t.part !== to) || !q.placed) continue;
+      const own = p.pads[p.k][t.pad], x = p.x + own.x, y = p.y + own.y;
+      let near = Infinity;
+      for (const n of t.targets) {
+        const at = q.pads[q.k][n];
+        let tx = q.x + at.x, ty = q.y + at.y;
+        if (t.lead) {
+          const b = q.box[q.k], mx = at.x - (b.x1 + b.x2) / 2, my = at.y - (b.y1 + b.y2) / 2;
+          if (Math.abs(mx) / (b.x2 - b.x1) > Math.abs(my) / (b.y2 - b.y1)) tx += Math.sign(mx) * t.lead;
+          else ty += Math.sign(my) * t.lead;
+        }
+        near = Math.min(near, Math.abs(x - tx) + Math.abs(y - ty));
+      }
+      total += t.weight * near;
+    }
+    return total;
   };
-  /** The bypass capacitors that serve each part: moving a chip away from them costs as much as moving them away from it. */
-  const servedBy: number[][] = parts.map((_, i) => parts.flatMap((q, j) => (q.bypass?.part === i ? [j] : [])));
+  /** The parts tied to each part: moving a chip away from them costs as much as moving them away from it. */
+  const tiedTo: number[][] = parts.map((_, i) => parts.flatMap((q, j) => (q.ties.some((t) => t.part === i) ? [j] : [])));
+  /** The parts that keep away from each part. */
+  const shunnedBy: number[][] = parts.map((_, i) => parts.flatMap((q, j) => (q.shun === i ? [j] : [])));
+  const shunCost = (i: number): number => {
+    const p = parts[i], q = parts[p.shun];
+    if (!q?.placed || !p.placed) return 0;
+    const a = boxAt(p, p.x, p.y, p.k), b = boxAt(q, q.x, q.y, q.k);
+    return QUIET_PUSH * Math.max(0, QUIET_GAP - Math.hypot(Math.max(0, a.x1 - b.x2, b.x1 - a.x2), Math.max(0, a.y1 - b.y2, b.y1 - a.y2)));
+  };
   /** The part's other pads on supply and ground nets. */
   const powerCost = (i: number): number => {
     const p = parts[i];
     let total = 0;
     p.pads[p.k].forEach((pad, j) => {
-      if (pad.net < 0 || signal[pad.net] || (p.bypass && j === p.bypass.pad)) return;
+      if (pad.net < 0 || signal[pad.net] || p.ties.some((t) => t.pad === j)) return;
       const x = p.x + pad.x, y = p.y + pad.y;
       let best = Infinity;
       for (const e of netPads[pad.net]) {
@@ -494,7 +615,8 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
     const b = boxAt(p, p.x, p.y, p.k);
     return 0.8 * Math.max(0, Math.min(b.x1 - bb.x1, bb.x2 - b.x2, b.y1 - bb.y1, bb.y2 - b.y2) - edgeMargin);
   };
-  const partCost = (i: number): number => parts[i].signalNets.reduce((a, n) => a + signalCost(n), 0) + bypassCost(i) + servedBy[i].reduce((a, j) => a + bypassCost(j), 0) + powerCost(i) + edgeCost(i);
+  const partCost = (i: number): number =>
+    parts[i].signalNets.reduce((a, n) => a + signalCost(n), 0) + tieCost(i) + tiedTo[i].reduce((a, j) => a + tieCost(j, i), 0) + powerCost(i) + edgeCost(i) + shunCost(i) + shunnedBy[i].reduce((a, j) => a + shunCost(j), 0);
 
   // ---- mounting holes into the corners
   const corners: [number, number][] = [[bb.x1, bb.y1], [bb.x2, bb.y1], [bb.x1, bb.y2], [bb.x2, bb.y2]];
@@ -516,8 +638,8 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
 
   // ---- greedy construction, then random improvement, for a set of parts
   const run = (set: number[]): void => {
-    // Chips and connectors first, then the bypass capacitors while the spots beside the pins are free, then the rest.
-    const rank = (p: Part): number => (p.bypass ? 1000 * p.bypass.weight : p.pads[0].length > 2 ? 1e6 + p.pads[0].length : 0);
+    // Chips and connectors first, then the parts that belong beside their pins while those spots are free, then the rest.
+    const rank = (p: Part): number => (p.pads[0].length > 2 ? 1e6 + p.pads[0].length : 1000 * p.rank);
     const order = [...set].sort((a, b) => rank(parts[b]) - rank(parts[a]) || parts[b].pads[0].length - parts[a].pads[0].length || parts[b].area - parts[a].area || parts[a].c.ref.localeCompare(parts[b].c.ref, undefined, { numeric: true }));
     const step = Math.max(0.5, snap(Math.min(bb.x2 - bb.x1, bb.y2 - bb.y1) / 64));
     for (const i of order) {
@@ -561,9 +683,9 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
       const i = live[Math.floor(rnd() * live.length)];
       const p = parts[i];
       const kind = rnd();
-      if (kind > 0.93 && servedBy[i].length) {
-        // Shift a chip together with the capacitors round it.
-        const group = [i, ...servedBy[i].filter((j) => live.includes(j))];
+      if (kind > 0.93 && groupOf[i].length) {
+        // Shift a chip together with the parts that belong to it.
+        const group = [i, ...groupOf[i].filter((j) => live.includes(j))];
         const reach = 1 + 5 * (1 - s / steps);
         const dx = snap((rnd() * 2 - 1) * reach), dy = snap((rnd() * 2 - 1) * reach);
         for (const j of group) lifted[j] = 1;
@@ -596,7 +718,7 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
             sy += padY(e);
             n++;
           };
-          if (p.bypass) pull({ part: p.bypass.part, pad: p.bypass.target });
+          if (p.ties.length) for (const t of p.ties) for (const pad of t.targets) pull({ part: t.part, pad });
           else for (const net of p.signalNets) netPads[net].forEach(pull);
           if (!n) continue;
           nx = snap(sx / n + (rnd() * 2 - 1) * 2);
@@ -676,7 +798,7 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
     else result.unplaced.push(p.c.ref);
   }
   for (let n = 0; n < netPads.length; n++) if (signal[n]) result.wireLength += signalCost(n);
-  for (let i = 0; i < parts.length; i++) if (parts[i].placed) result.wireLength += bypassCost(i) + powerCost(i);
+  for (let i = 0; i < parts.length; i++) if (parts[i].placed) result.wireLength += tieCost(i) + powerCost(i) + shunCost(i);
   result.wireLength = Math.round(result.wireLength * 10) / 10;
   return result;
 }

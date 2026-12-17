@@ -2,11 +2,12 @@
 // be refused by the manufacturer, or differ from the schematic it came from.
 import { produce } from 'immer';
 import type { BoardComponent, CopperLayer, Project, Side, Violation } from './types';
-import { type BBox, bboxOverlap, fpRot, fpToWorld, pointInPoly } from './geom';
+import { type BBox, bboxOverlap, fpRot, fpToWorld, pointInPoly, polyArea } from './geom';
 import { type Prim, padHole, placedPads, primBBox, primGap, primSegGap } from './shapes';
 import { analyzeConnectivity, boardPolygons, candidatePairs, copperItems, type CopperItem, courtyardBBox, sharesLayer, syncBoard } from './board';
 import { placedGraphics } from './labels';
 import { strokeWidth, textStrokes } from './strokeFont';
+import { switcherProblems } from './switcherCheck';
 import { pointInFill, zoneFills } from './zones';
 import { findFootprint } from '../library';
 
@@ -146,7 +147,7 @@ export function runDrc(project: Project): Violation[] {
     if (t.net && !padNets.has(t.net)) out.push({ severity: 'warning', code: 'stale-net', message: `Track belongs to net ${t.net}, which no longer has any pads`, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, layer: t.layer, ids: [t.id] });
   }
 
-  out.push(...holeProblems(project, items), ...looseCopper(project, items), ...silkProblems(project), ...boardDrift(project));
+  out.push(...holeProblems(project, items), ...looseCopper(project, items), ...silkProblems(project), ...switcherProblems(project, items), ...boardDrift(project));
   return out;
 }
 
@@ -216,7 +217,7 @@ function holeProblems(project: Project, items: CopperItem[]): Violation[] {
 // ----------------------------------------------------------- loose copper
 
 /** Tracks that stop in the middle of nowhere and vias that join nothing. */
-function looseCopper(project: Project, items: CopperItem[]): Violation[] {
+export function looseCopper(project: Project, items: CopperItem[]): Violation[] {
   const { tracks, vias, zones } = project.board;
   if (!tracks.length && !vias.length) return [];
   const touch = 0.005;
@@ -239,7 +240,11 @@ function looseCopper(project: Project, items: CopperItem[]): Violation[] {
       if (t.net !== z.net || t.layer !== z.layer) continue;
       for (const e of ends.get(t.id)!) if (!e.ok && pointInFill(fill, e.x, e.y) >= 0) e.ok = true;
     }
-    for (const v of vias) if (v.net === z.net && pointInFill(fill, v.x, v.y) >= 0) joined.get(v.id)!.add(z.layer);
+    for (const v of vias) {
+      const k = v.net === z.net ? pointInFill(fill, v.x, v.y) : -1;
+      // Amid another net's pour a via has a scrap of its own pour round it, no larger than itself.
+      if (k >= 0 && Math.abs(polyArea(fill[k][0])) > 2 * v.dia * v.dia) joined.get(v.id)!.add(z.layer);
+    }
   }
   const out: Violation[] = [];
   for (const t of tracks) {

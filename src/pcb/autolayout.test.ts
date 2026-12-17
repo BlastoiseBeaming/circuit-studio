@@ -16,7 +16,7 @@ const parked = (w = 30, h = 24): Project =>
   });
 
 const result = (unplaced: number, open: number, wire: number, seed = 1): LayoutResult => ({
-  seed, place: { placed: [], unplaced: Array(unplaced).fill('R1'), wireLength: wire },
+  seed, faults: 0, place: { placed: [], unplaced: Array(unplaced).fill('R1'), wireLength: wire },
   route: { tracks: [], vias: [], routed: 0, timedOut: false, failed: Array(open).fill({ net: 'A', from: '', to: '' }) },
 });
 

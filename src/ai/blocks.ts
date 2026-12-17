@@ -433,7 +433,7 @@ const buckTps54202: BlockDef = {
         `${l.ref} (${des.inductorUh} uH) has no footprint yet. Choose a shielded power inductor rated for at least ${sat} A saturation current (ripple is about ${des.ripple.toFixed(2)} A, peak about ${des.peak.toFixed(2)} A) in the Parts tab and place or assign it; its size sets the footprint.`,
         `Capacitor values include the voltage rating to buy: at least ${rating(vin)} V on the input and ${rating(vout)} V on the output, X5R or X7R ceramic.`,
         'EN is left unconnected, which turns the regulator on whenever input power is present. Add a divider from the input to EN only if you need an undervoltage lockout.',
-        'Layout matters for a switching regulator: put the 10 uF input capacitor right at the VIN and GND pins, keep the switch node (SW, inductor, boot capacitor) small, route the feedback trace away from the inductor, and give the ground pin a solid ground plane.',
+        'Layout matters for a switching regulator: the 10 uF input capacitor belongs right at the VIN and GND pins, the switch node (SW, inductor, boot capacitor) must be small, the feedback trace away from the inductor, and the ground pin on a solid ground plane. Automatic layout does this and the board check warns where it is not so; keep to it when moving these parts by hand.',
         'Check the result against the TPS54202 datasheet before ordering, including the thermal limit at your input voltage and load.',
       ],
       ...b.size(),

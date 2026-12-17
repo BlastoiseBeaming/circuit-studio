@@ -11,6 +11,7 @@ import { findFootprint } from '../library';
 import { zoneFills } from '../core/zones';
 import { describeCall, executeTool, newToolContext, TOOLS, type ToolContext } from './tools';
 import { BOARD_TOOLS } from './boardTools';
+import { powerInductor } from '../examples/supplies';
 
 beforeAll(() => {
   vi.stubGlobal('fetch', async (input: string) => {
@@ -137,7 +138,7 @@ describe('the RP2040 board', () => {
     const usb = { ...part('USBC1') };
     const out = await call<{ did_not_fit?: string[]; still_unrouted: string[]; problems?: string[] }>('auto_layout', { seed: 6 });
     // The app tries several arrangements side by side. Here they run one after another, so the
-    // test starts at the first one that is known to come out complete (of 1 to 16 those are 6, 8, 9 and 13).
+    // test starts at the first one that is known to come out complete (of 1 to 16 those are all but 2, 8, 9, 11 and 13).
     expect(out.did_not_fit).toBeUndefined();
     expect(out.problems).toBeUndefined();
     expect(out.still_unrouted).toEqual([]);
@@ -155,6 +156,39 @@ describe('the RP2040 board', () => {
       expect(near, `${pin.label} (${pin.net})`).toBeLessThan(6);
     }
   }, 240_000);
+});
+
+describe('a switching supply', () => {
+  it('goes from "5 V to 3.3 V with a power LED, low noise" to a board its datasheet would accept', async () => {
+    const buck = await call<{ components: string[]; tell_the_user: string[] }>('place_block', { block: 'buck_tps54202', params: { vin_max: '5.5', vout: '3.3', iout: '1.5', in_net: '+5V', out_net: '+3V3' } });
+    await call('place_block', { block: 'led_indicator', params: { from_net: '+3V3' } });
+    for (const [value, net] of [['5V IN', '+5V'], ['3V3 OUT', '+3V3']]) {
+      const j = await call<{ ref: string }>('add_component', { device: 'Conn_01x02', value });
+      await call('connect', { net, pins: [`${j.ref}.1`] });
+      await call('connect', { net: 'GND', pins: [`${j.ref}.2`] });
+    }
+    // The block leaves the inductor open; the assistant would import a real one here.
+    const coil = buck.components.find((r) => /^L/.test(r))!;
+    doc.update((d) => {
+      d.footprints.L_4x4 = powerInductor(4);
+      d.sheets[0].components.find((c) => c.ref === coil)!.footprintId = 'L_4x4';
+    });
+    const up = await call<{ size_that_fits_everything_mm: [number, number] }>('update_board');
+    const [width, height] = up.size_that_fits_everything_mm;
+    await call('set_board_outline', { shape: 'rectangle', width, height });
+    for (const layer of ['B.Cu', 'F.Cu']) await call('add_copper_pour', { net: 'GND', layer });
+    const out = await call<{ still_unrouted: string[]; did_not_fit?: string[] }>('auto_layout');
+    expect(out.still_unrouted).toEqual([]);
+    expect(out.did_not_fit).toBeUndefined();
+    expect(await call('check_board')).toMatchObject({ ready: true, errors: [], warnings: [], unrouted: [] });
+    // Moved away by hand, the capacitors are missed at once, and by name.
+    const caps = buck.components.filter((r) => /^C/.test(r) && part(r).value.startsWith('10u'));
+    expect(caps).toHaveLength(1);
+    const u = part(buck.components.find((r) => /^U/.test(r))!);
+    const moved = await call<{ problems?: string[] }>('place_part', { ref: caps[0], x: u.x > width / 2 ? 3 : width - 3, y: u.y > height / 2 ? 3 : height - 3 });
+    expect(moved.problems!.join()).toMatch(new RegExp(`${caps[0]}, the closest large capacitor on \\+5V, is \\d+\\.\\d mm from`));
+    expect((await call<{ ready: boolean; warnings: string[] }>('check_board')).warnings.join()).toMatch(/closest large capacitor/);
+  }, 60_000);
 });
 
 describe('board tools', () => {

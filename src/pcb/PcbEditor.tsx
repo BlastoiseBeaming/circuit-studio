@@ -365,7 +365,8 @@ export function PcbEditor() {
       if (open) {
         const fine = tooFineForRules(now);
         toast(`Laid out with ${open} connection${open === 1 ? '' : 's'} left open. ${fine.length ? `${fine.slice(0, 3).join(', ')} has pads only 0.4 mm apart: set Clearance to ${FINE_PITCH_RULES.clearance} and Track width to ${FINE_PITCH_RULES.trackWidth} in the board properties and try again.` : 'Route what is left by hand, or try again on a slightly larger board.'}`, 'info');
-      } else toast('Placed and routed everything. Look it over: it knows nothing about heat or noise.', 'ok');
+      } else if (r.faults) toast('Placed and routed everything, but the switching regulator could be laid out better. The Checks panel says where.', 'info');
+      else toast('Placed and routed everything. Look it over: it knows nothing about heat.', 'ok');
     } catch (err) {
       toast(`Auto-layout failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
