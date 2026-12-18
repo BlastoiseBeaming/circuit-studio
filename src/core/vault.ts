@@ -79,6 +79,8 @@ const explain = (err: unknown): string => {
   if (name === 'SecurityError' || name === 'InvalidStateError' || name === 'NotAllowedError') return 'this browser window does not allow storage';
   return err instanceof Error && err.message ? err.message : 'the browser refused to store it';
 };
+/** Why the browser did not store something, in words. */
+export const storageProblem = explain;
 
 export class Vault {
   readonly state = new Store<SaveState>({ status: 'blank' });
@@ -91,6 +93,8 @@ export class Vault {
   private savedAt: number | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running: Promise<void> | null = null;
+  /** Told when a project was deleted, with its id: what is kept beside it (the assistant's conversation) goes too. */
+  onRemoved: ((id: string) => void) | null = null;
 
   constructor(private doc: DocStore, private env: VaultEnv) {
     this.clean = doc.get();
@@ -98,6 +102,11 @@ export class Vault {
 
   get currentId(): string {
     return this.id;
+  }
+
+  /** The project on screen has a record. A new, empty one gets it with its first change. */
+  get stored(): boolean {
+    return this.savedAt !== null;
   }
 
   /** The project on screen has changes that are not in the database. */
@@ -192,6 +201,7 @@ export class Vault {
     try {
       await this.env.backend.remove(id);
       this.env.shared?.removeItem(RESCUE + id);
+      this.onRemoved?.(id);
     } finally {
       release();
     }

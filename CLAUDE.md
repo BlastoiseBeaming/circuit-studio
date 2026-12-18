@@ -51,6 +51,12 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   worker in the browser). Only what the person changed is kept, in `project.sim` (`editSim`). Units there are V, A, s,
   F, H; node `'0'` is ground. A new chip gets a model in `chips.ts`, its datasheet figures in `identify.ts`, and is
   recognised in `chip()` of `plan.ts`; switching regulators come from `findSwitchers` like everywhere else.
+- The assistant's conversations (`src/ai/conversations.ts`, rules tested without a browser; `browserChats.ts` is the
+  browser side): one for each project, kept under the vault's project id in an IndexedDB database of their own
+  (`circuit-studio-chat`), never in the project file. An empty project without a record has none: what is said there
+  is held under `LOOSE` and becomes the project's once it is kept. A turn works on the `Talk` it began in
+  (`chats.push(t, ...)`, `chats.tell(t, ...)` for what goes to the model), never on `chats.current`: its project may
+  leave the screen while it runs. Those calls also write to storage; `chat.ts` never has to ask for that.
 - Copper-free areas come from `keepoutAreas` (`src/core/keepout.ts`): footprints (`keepouts`, antennas) and zones with
   `keepout`. Code that goes over `board.zones` has to skip the latter.
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
@@ -65,15 +71,15 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 - `src/parts` — supplier search and CAD import
 - `src/print` — PDF writer and the printed pages
 - `src/sim` — circuit simulator: solver, part and chip models, schematic to simulation, the Simulation page
-- `src/ai` — assistant chat and design tools
+- `src/ai` — assistant chat (kept per project, exported as text or PDF) and design tools
 - `src/ui` — shared widgets
 - `e2e` — click-through tests
 - `checks` — scripts that work out reference values for tests independently
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-17. `npm test`: 808 passing,
-`npm run test:ui`: 27 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-17. `npm test`: 840 passing,
+`npm run test:ui`: 31 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -208,6 +214,31 @@ Done on 2026-12-17 (the user chose these from a list of gaps):
 - Blocks (`src/ai/moreBlocks.ts`): ESP32-S3 module, TP4056 charger, DRV8833 motor driver, BME280 sensor, MOSFET switch.
   Pinouts and values read from the makers' datasheets on 2026-12-17. None has been built. A radio module is seated at
   the edge with its antenna beyond it.
+
+Assistant conversations kept and exported (2026-12-17, asked for by the user):
+- Every project has its own conversation, and it is there again after the program was closed, together with what the
+  model is sent (so the assistant can go on). It is written within a second while a reply runs and at once when it
+  ends. A reply cut off by closing the program comes back mended (`mend`, `whole`: no action without its result, no
+  tool left running), with a note for the person and one for the model. Opening another project stops a running
+  reply, says so, and shows that project's conversation. Deleting a project deletes its conversation
+  (`vault.onRemoved`). New chat asks first: it removes the conversation for good. If storage fails the chat goes on
+  and the panel says that it is not being kept.
+- Not kept anywhere else: not in the `.circuit.json` file, not in the backup copies. Two tabs that both show an empty
+  new project share the one conversation held for no project; the last to write wins.
+- "Undo changes" under a reply is offered only while that reply is still the latest edit (`doc.undoTarget`), so never
+  after a restart. Before, it was offered after any later edit and then took back that edit instead.
+- A conversation that lives on gets long: above 300 000 characters the results of actions from earlier turns are let
+  go, oldest first (`slim`); what was said stays. When the model still refuses it as too long, the message says to
+  export and start a new chat.
+- Export in the chat head (`chatExport.ts`): a text file with the replies as written (UTF-8 with the mark Windows
+  programs need), or a PDF on upright pages with headings, lists, bold and code set as in the chat. Both hold one line
+  per action and no tool results. The PDF writer learned Greek letters, more arrows, ticks and crosses (Zapf Dingbats)
+  and `printable`, which puts what the standard fonts lack the nearest way and drops emoji; other alphabets still
+  come out as question marks there (the text file keeps everything).
+- Checked: by tests without a browser (`conversations.test.ts`, `chatExport.test.ts`), in the browser against the
+  scripted API (reload in the middle of a reply and after one, project switch, both downloads), by looking at a
+  sample PDF, and by breaking 54 rules one at a time: all noticed in the end, 8 of them only after tests were added.
+  Not checked: a real conversation with the live API across a restart.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors

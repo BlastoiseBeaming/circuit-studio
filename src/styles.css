@@ -357,6 +357,8 @@ textarea.input { resize: vertical; min-height: 60px; }
 /* ------------------------------------------------------------ chat */
 .chat { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 .chat-head { display: flex; align-items: center; gap: 4px; padding: 8px 10px 6px 12px; }
+.chat-head .menu { top: 30px; left: auto; right: 0; min-width: 200px; }
+.chat-unkept { margin: 0 10px 8px; }
 .btn.ghost.on { background: var(--bg-4); }
 .chat-settings { margin: 0 10px 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); display: flex; flex-direction: column; gap: 8px; }
 .chat-settings p { margin: 0; }

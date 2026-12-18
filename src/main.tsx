@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { doc, ui } from './core/store';
 import { startVault } from './core/browserVault';
+import { startChats } from './ai/browserChats';
 import { toast } from './ui/dialogs';
 import './styles.css';
 
@@ -14,6 +15,8 @@ if (import.meta.env.DEV) {
 
 // The project comes out of the browser's database first, so the app never shows an empty one by mistake.
 void startVault().then((note) => {
+  // Each project has its conversation with the assistant; the one of this project comes back with it.
+  startChats();
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <App />

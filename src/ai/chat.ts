@@ -2,7 +2,8 @@
 // browser. The key is read from this browser's storage and sent only to the
 // Anthropic API.
 import Anthropic from '@anthropic-ai/sdk';
-import { doc, Store, ui } from '../core/store';
+import { doc, ui } from '../core/store';
+import { chats, slim } from './conversations';
 import { arrangeLoose } from './draw';
 import { describeCall, executeTool, newToolContext, TOOLS } from './tools';
 import { projectGone } from './toolkit';
@@ -85,62 +86,37 @@ Writing style
 - Be direct and concrete. Use plain sentences and short lists; give component values with units.
 - When you have built or changed something, end with a short summary: what was added, the nets the person should connect to, and the checks they need to do.`;
 
-export interface ChatTool {
-  id: string;
-  label: string;
-  status: 'running' | 'ok' | 'error';
-  detail?: string;
-}
+export type { ChatItem, ChatState, ChatTool } from './conversations';
 
-export interface ChatItem {
-  id: number;
-  role: 'user' | 'assistant' | 'notice';
-  text: string;
-  tools?: ChatTool[];
-  /** True when this assistant turn changed the design (one undo step). */
-  changed?: boolean;
-  undone?: boolean;
-  tone?: 'error' | 'info';
-}
+/** The conversation of the project on screen. */
+export const chat = chats.state;
 
-export interface ChatState {
-  items: ChatItem[];
-  busy: boolean;
-  /** Short note on what the assistant is doing right now. */
-  activity: string;
-}
-
-export const chat = new Store<ChatState>({ items: [], busy: false, activity: '' });
-
-let history: Anthropic.Beta.BetaMessageParam[] = [];
-let nextId = 1;
-let abort: AbortController | null = null;
-
-const push = (item: Omit<ChatItem, 'id'>): number => {
-  const id = nextId++;
-  chat.set((s) => ({ ...s, items: [...s.items, { ...item, id }] }));
-  return id;
-};
-const patchItem = (id: number, fn: (i: ChatItem) => ChatItem): void => {
-  chat.set((s) => ({ ...s, items: s.items.map((i) => (i.id === id ? fn(i) : i)) }));
-};
-
+/** Start a new conversation. The one on screen is removed, from this browser too. */
 export function clearChat(): void {
-  stopChat();
-  history = [];
-  chat.set({ items: [], busy: false, activity: '' });
+  chats.clear();
 }
 
 export function stopChat(): void {
-  abort?.abort();
+  chats.current.stop?.('asked');
 }
 
-/** Undo the design changes made by one assistant turn (only valid while it is the latest edit). */
+/**
+ * True while undoing would revert exactly what this reply did: it is still the latest edit.
+ * Never after the program was closed in between, when the steps to undo are gone.
+ */
+export function canUndoTurn(itemId: number): boolean {
+  const step = chats.current.steps.get(itemId);
+  return !!step && doc.undoTarget() === step;
+}
+
+/** Undo the design changes made by one assistant turn. */
 export function undoTurn(itemId: number): void {
+  const t = chats.current;
+  if (!canUndoTurn(itemId)) return;
   doc.undo();
-  patchItem(itemId, (i) => ({ ...i, undone: true }));
+  chats.patch(t, itemId, (i) => ({ ...i, undone: true }));
   // Tell the model on its next turn, so it does not assume its work is still there.
-  history.push({ role: 'user', content: '(The user pressed Undo: the design changes from your previous turn were reverted. Call get_design before assuming anything about the current design.)' });
+  chats.tell(t, { role: 'user', content: '(The user pressed Undo: the design changes from your previous turn were reverted. Call get_design before assuming anything about the current design.)' });
 }
 
 function explain(err: unknown): string {
@@ -148,30 +124,49 @@ function explain(err: unknown): string {
   if (err instanceof Anthropic.PermissionDeniedError) return 'This API key is not allowed to use the selected model. Try another model in the settings.';
   if (err instanceof Anthropic.NotFoundError) return 'The selected model is not available for this API key. Try another model in the settings.';
   if (err instanceof Anthropic.RateLimitError) return 'The API rate limit was reached. Wait a moment and try again.';
+  if (err instanceof Anthropic.BadRequestError && /prompt is too long|context (window|length)|too many tokens/i.test(err.message)) return 'This conversation has become too long for the model. Export it to keep a copy, then start a new chat; the design stays as it is.';
   if (err instanceof Anthropic.BadRequestError) return `The request was rejected: ${err.message}`;
   if (err instanceof Anthropic.APIConnectionError) return 'Could not reach the Anthropic API. Check your internet connection.';
   if (err instanceof Anthropic.APIError) return `The API returned an error (${err.status ?? 'unknown'}): ${err.message}`;
   return err instanceof Error ? err.message : String(err);
 }
 
+/** What the model is told when a conversation goes on after the program was closed. */
+const LATER = '(The program was closed and opened again since the last message. The person may have changed the design meanwhile: call get_design before assuming anything about it.)';
+const LATER_CUT = '(The program was closed in the middle of your previous turn and has been opened again. Some of what you were doing may be missing, and parts you added may still lie unarranged: call get_design before assuming anything about the design.)';
+const LEFT = 'Stopped, because another project was opened. What was done until then is in this project.';
+
 const MAX_STEPS = 60;
 
 /** Send one user message and run the assistant until it finishes its turn. */
 export async function sendMessage(text: string, settings: AiSettings): Promise<void> {
-  if (chat.get().busy) return;
+  // The turn belongs to the conversation it began in, also when another one takes its place on screen.
+  const t = chats.current;
+  if (t.busy || t.loading) return;
   if (!settings.apiKey.trim()) {
-    push({ role: 'notice', tone: 'error', text: 'Add your Anthropic API key in the assistant settings first.' });
+    chats.push(t, { role: 'notice', tone: 'error', text: 'Add your Anthropic API key in the assistant settings first.' });
     return;
   }
-  push({ role: 'user', text });
-  history.push({ role: 'user', content: text });
-  const assistantId = push({ role: 'assistant', text: '', tools: [] });
-  chat.patch({ busy: true, activity: 'Thinking…' });
-  abort = new AbortController();
+  chats.push(t, { role: 'user', text });
+  if (t.resumed) {
+    chats.tell(t, { role: 'user', content: t.resumed === 'cut' ? LATER_CUT : LATER });
+    t.resumed = false;
+  }
+  chats.tell(t, { role: 'user', content: text });
+  t.history = slim(t.history);
+  const assistantId = chats.push(t, { role: 'assistant', text: '', tools: [] });
+  chats.work(t, true, 'Thinking…');
+  const abort = new AbortController();
   const signal = abort.signal;
+  let left = false;
+  t.stop = (why) => {
+    left = why === 'left';
+    abort.abort();
+  };
   const ctx = newToolContext();
   // Roll the conversation back to here if the turn dies before the model answers.
-  const historyMark = history.length;
+  const historyMark = t.history.length;
+  const stepBefore = doc.undoTarget();
   let produced = false;
 
   const client = new Anthropic({ apiKey: settings.apiKey.trim(), dangerouslyAllowBrowser: true });
@@ -180,7 +175,7 @@ export async function sendMessage(text: string, settings: AiSettings): Promise<v
     for (let step = 0; step < MAX_STEPS; step++) {
       // Another project on screen means this turn's work has lost its subject.
       if (projectGone(ctx)) {
-        push({ role: 'notice', tone: 'info', text: 'Stopped, because another project was opened. What was done so far is in the project it was asked for.' });
+        chats.push(t, { role: 'notice', tone: 'info', text: LEFT });
         break;
       }
       const stream = client.beta.messages.stream(
@@ -193,14 +188,14 @@ export async function sendMessage(text: string, settings: AiSettings): Promise<v
           betas: ['server-side-fallback-2026-07-01'],
           fallbacks: 'default',
           tools: TOOLS,
-          messages: history,
+          messages: t.history,
         },
         { signal },
       );
       stream.on('text', (delta) => {
         produced = true;
-        patchItem(assistantId, (i) => ({ ...i, text: i.text + delta }));
-        chat.patch({ activity: 'Writing…' });
+        chats.patch(t, assistantId, (i) => ({ ...i, text: i.text + delta }));
+        chats.work(t, true, 'Writing…');
       });
 
       let message: Anthropic.Beta.BetaMessage;
@@ -215,47 +210,51 @@ export async function sendMessage(text: string, settings: AiSettings): Promise<v
       }
 
       if (message.stop_reason === 'refusal') {
-        history.push({ role: 'assistant', content: message.content });
-        push({ role: 'notice', tone: 'info', text: 'The model declined to continue with this request.' });
+        chats.tell(t, { role: 'assistant', content: message.content });
+        chats.push(t, { role: 'notice', tone: 'info', text: 'The model declined to continue with this request.' });
         break;
       }
       if (message.stop_reason === 'pause_turn') {
-        history.push({ role: 'assistant', content: message.content });
+        chats.tell(t, { role: 'assistant', content: message.content });
         continue;
       }
       const toolUses = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
       if (toolUses.length === 0) {
-        history.push({ role: 'assistant', content: message.content });
-        if (message.stop_reason === 'max_tokens') push({ role: 'notice', tone: 'info', text: 'The reply was cut off at the length limit. Ask it to continue.' });
+        chats.tell(t, { role: 'assistant', content: message.content });
+        if (message.stop_reason === 'max_tokens') chats.push(t, { role: 'notice', tone: 'info', text: 'The reply was cut off at the length limit. Ask it to continue.' });
         break;
       }
       // A tool call cut off by the length limit may parse as a valid but incomplete input: do not run it.
       if (message.stop_reason === 'max_tokens') {
-        push({ role: 'notice', tone: 'error', text: 'The reply was cut off in the middle of an action, so that action was not carried out. Ask for a smaller step.' });
+        chats.push(t, { role: 'notice', tone: 'error', text: 'The reply was cut off in the middle of an action, so that action was not carried out. Ask for a smaller step.' });
         break;
       }
 
-      history.push({ role: 'assistant', content: message.content });
       produced = true;
       const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
       for (const call of toolUses) {
         const label = describeCall(call.name, call.input);
-        chat.patch({ activity: `${label}…` });
-        patchItem(assistantId, (i) => ({ ...i, tools: [...(i.tools ?? []), { id: call.id, label, status: 'running' }] }));
-        const out = signal.aborted ? { content: 'Cancelled by the user.', isError: true } : await executeTool(call.name, call.input, ctx);
-        patchItem(assistantId, (i) => ({
+        chats.work(t, true, `${label}…`);
+        chats.patch(t, assistantId, (i) => ({ ...i, tools: [...(i.tools ?? []), { id: call.id, label, status: 'running' }] }));
+        const out = signal.aborted ? { content: left ? 'Not carried out: another project was opened.' : 'Cancelled by the user.', isError: true } : await executeTool(call.name, call.input, ctx);
+        chats.patch(t, assistantId, (i) => ({
           ...i,
           tools: (i.tools ?? []).map((t) => (t.id === call.id ? { ...t, status: out.isError ? 'error' : 'ok', detail: out.isError ? out.content : undefined } : t)),
         }));
         results.push({ type: 'tool_result', tool_use_id: call.id, content: out.content, ...(out.isError ? { is_error: true } : {}) });
       }
-      history.push({ role: 'user', content: results });
-      if (signal.aborted) break;
-      chat.patch({ activity: 'Thinking…' });
-      if (step === MAX_STEPS - 1) push({ role: 'notice', tone: 'info', text: 'Stopped after many steps. Say "continue" if there is more to do.' });
+      // What was asked for and what came of it go into the history together: one without the other
+      // is a conversation the model does not accept, should the program be closed right now.
+      chats.tell(t, { role: 'assistant', content: message.content }, { role: 'user', content: results });
+      if (signal.aborted) {
+        chats.push(t, { role: 'notice', tone: 'info', text: left ? LEFT : 'Stopped.' });
+        break;
+      }
+      chats.work(t, true, 'Thinking…');
+      if (step === MAX_STEPS - 1) chats.push(t, { role: 'notice', tone: 'info', text: 'Stopped after many steps. Say "continue" if there is more to do.' });
     }
     if (ctx.loose.size && !signal.aborted && !projectGone(ctx)) {
-      chat.patch({ activity: 'Arranging and wiring the schematic…' });
+      chats.work(t, true, 'Arranging and wiring the schematic…');
       try {
         await arrangeLoose(ctx);
         ui.patch({ fit: Date.now() });
@@ -265,24 +264,26 @@ export async function sendMessage(text: string, settings: AiSettings): Promise<v
     }
   } catch (err) {
     if (signal.aborted) {
-      push({ role: 'notice', tone: 'info', text: 'Stopped.' });
+      chats.push(t, { role: 'notice', tone: 'info', text: left ? LEFT : 'Stopped.' });
     } else {
-      push({ role: 'notice', tone: 'error', text: explain(err) });
+      chats.push(t, { role: 'notice', tone: 'error', text: explain(err) });
     }
     // Keep the conversation valid: a turn that produced nothing is dropped whole.
-    if (!produced) history.length = historyMark - 1;
-    else if (history[history.length - 1]?.role === 'user' && history.length === historyMark) history.length = historyMark - 1;
+    if (!produced) t.history.length = historyMark - 1;
+    else if (t.history[t.history.length - 1]?.role === 'user' && t.history.length === historyMark) t.history.length = historyMark - 1;
   } finally {
     // Everything the assistant changed in this turn becomes one undo step.
     const gone = projectGone(ctx);
     if (!gone) doc.commit();
-    if (ctx.changed && !gone) patchItem(assistantId, (i) => ({ ...i, changed: true }));
-    chat.set((s) => ({
-      ...s,
-      busy: false,
-      activity: '',
-      items: s.items.filter((i) => !(i.id === assistantId && !i.text && !(i.tools ?? []).length)),
-    }));
-    abort = null;
+    if (ctx.changed && !gone) {
+      chats.patch(t, assistantId, (i) => ({ ...i, changed: true }));
+      // Undo is offered for as long as that step is the latest one.
+      const step = doc.undoTarget();
+      if (step && step !== stepBefore) t.steps.set(assistantId, step);
+    }
+    chats.drop(t, (i) => i.id === assistantId && !i.text && !(i.tools ?? []).length);
+    t.stop = null;
+    // The end of the turn writes the conversation to storage.
+    chats.work(t, false, '');
   }
 }

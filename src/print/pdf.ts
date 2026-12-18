@@ -54,14 +54,22 @@ export const circle = (cx: number, cy: number, r: number): Seg[] => arc(cx, cy, 
 const SANS = [278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584];
 const BOLD = [278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584];
 /** Characters outside Latin-1 that the standard text encoding has anyway. */
-const CODES: Record<string, number> = { '€': 0x80, '‚': 0x82, '„': 0x84, '…': 0x85, '‰': 0x89, '‘': 0x91, '’': 0x92, '“': 0x93, '”': 0x94, '•': 0x95, '–': 0x96, '—': 0x97, '™': 0x99, 'μ': 0xb5, '−': 0x2d, '\t': 0x20 };
+const CODES: Record<string, number> = { '€': 0x80, '‚': 0x82, '„': 0x84, '…': 0x85, '‰': 0x89, '‘': 0x91, '’': 0x92, '“': 0x93, '”': 0x94, '•': 0x95, '–': 0x96, '—': 0x97, '™': 0x99, 'μ': 0xb5, '−': 0x2d, '\t': 0x20, '\u2010': 0x2d, '\u2011': 0x2d, '\u2009': 0x20, '\u202f': 0x20 };
 /** Widths of the Latin-1 characters that differ much from a digit. */
 const WIDE: Record<number, number> = { 0x80: 556, 0x85: 1000, 0x91: 222, 0x92: 222, 0x93: 333, 0x94: 333, 0x95: 350, 0x97: 1000, 0x99: 1000, 0xa0: 278, 0xb0: 400, 0xb2: 333, 0xb3: 333, 0xb5: 556, 0xb7: 278, 0xb9: 333, 0xcc: 278, 0xcd: 278, 0xce: 278, 0xcf: 278, 0xec: 278, 0xed: 278, 0xee: 278, 0xef: 278 };
 /** The ohm sign, Greek letters and arrows live in the Symbol font: character, its code there and its width. */
-const GREEK: Record<number, [code: number, width: number]> = { 0x3a9: [0x57, 768], 0x2126: [0x57, 768], 0x394: [0x44, 612], 0x3b1: [0x61, 631], 0x3b2: [0x62, 549], 0x3c0: [0x70, 549], 0x3b8: [0x71, 521], 0x3bb: [0x6c, 549], 0x3c6: [0x66, 521], 0x2264: [0xa3, 549], 0x2265: [0xb3, 549], 0x2248: [0xbb, 549], 0x221a: [0xd6, 549], 0x2190: [0xac, 987], 0x2192: [0xae, 987], 0x2194: [0xab, 1042] };
+const GREEK: Record<number, [code: number, width: number]> = {
+  0x3a9: [0x57, 768], 0x2126: [0x57, 768], 0x394: [0x44, 612], 0x2206: [0x44, 612], 0x393: [0x47, 603], 0x398: [0x51, 741], 0x39b: [0x4c, 686], 0x3a0: [0x50, 768], 0x3a3: [0x53, 592], 0x3a6: [0x46, 763], 0x3a8: [0x59, 795],
+  0x3b1: [0x61, 631], 0x3b2: [0x62, 549], 0x3b3: [0x67, 411], 0x3b4: [0x64, 494], 0x3b5: [0x65, 439], 0x3b6: [0x7a, 494], 0x3b7: [0x68, 603], 0x3b8: [0x71, 521], 0x3ba: [0x6b, 549], 0x3bb: [0x6c, 549], 0x3bd: [0x6e, 521], 0x3be: [0x78, 493],
+  0x3c0: [0x70, 549], 0x3c1: [0x72, 549], 0x3c3: [0x73, 603], 0x3c4: [0x74, 439], 0x3c6: [0x66, 521], 0x3c7: [0x63, 549], 0x3c8: [0x79, 686], 0x3c9: [0x77, 686],
+  0x2264: [0xa3, 549], 0x2265: [0xb3, 549], 0x2248: [0xbb, 549], 0x2260: [0xb9, 549], 0x2261: [0xba, 549], 0x221e: [0xa5, 713], 0x221d: [0xb5, 713], 0x2202: [0xb6, 494], 0x2211: [0xe5, 713], 0x221a: [0xd6, 549], 0x22c5: [0xd7, 250],
+  0x2190: [0xac, 987], 0x2191: [0xad, 603], 0x2192: [0xae, 987], 0x2193: [0xaf, 603], 0x2194: [0xab, 1042], 0x21d2: [0xde, 987], 0x21d4: [0xdb, 1042],
+};
+/** Ticks and crosses live in the Zapf Dingbats font. */
+const MARKS: Record<number, [code: number, width: number]> = { 0x2713: [0x33, 755], 0x2714: [0x34, 846], 0x2715: [0x35, 762], 0x2716: [0x36, 761], 0x2717: [0x37, 571], 0x2718: [0x38, 677] };
 
 interface Run {
-  font: Font | 'symbol';
+  font: Font | 'symbol' | 'marks';
   codes: number[];
   /** In thousandths of the size. */
   width: number;
@@ -83,6 +91,10 @@ function runs(text: string, font: Font): Run[] {
       add('symbol', ...GREEK[cp]);
       continue;
     }
+    if (MARKS[cp]) {
+      add('marks', ...MARKS[cp]);
+      continue;
+    }
     const code = CODES[ch] ?? (cp >= 0x20 && cp < 0x7f || cp >= 0xa0 && cp <= 0xff ? cp : 0x3f);
     const table = font === 'bold' ? BOLD : SANS;
     add(font, code, font === 'mono' ? 600 : table[code - 0x20] ?? WIDE[code] ?? (code >= 0xc0 && code <= 0xde ? 722 : 556));
@@ -92,6 +104,41 @@ function runs(text: string, font: Font): Run[] {
 
 /** Width of a text, mm. */
 export const textWidth = (text: string, size: number, font: Font = 'sans'): number => (runs(text, font).reduce((s, r) => s + r.width, 0) / 1000) * size;
+
+/** What stands in for characters that none of the built-in fonts has. One for one where a drawing made of them must stay in line. */
+const NEAREST: Record<string, string> = {
+  '✅': '✓', '☑': '✓', '❌': '✗', '❎': '✗', '⚠': '(!)', '❗': '!', '❓': '?', '➜': '→', '➡': '→', '➔': '→', '⟶': '→', '⟵': '←', '⬅': '←', '⬆': '↑', '⬇': '↓', '▶': '>', '►': '>', '◀': '<',
+  '≪': '<<', '≫': '>>', '∼': '~', '≃': '≈', '≅': '≈', '⩽': '≤', '⩾': '≥', '∥': '||', '′': "'", '″': '"', '‒': '-', '―': '—', '⁄': '/', '∙': '·', '∶': ':', '℃': '°C', '℉': '°F', '№': 'No.', 'ℓ': 'l',
+  '₀': '0', '₁': '1', '₂': '2', '₃': '3', '₄': '4', '₅': '5', '₆': '6', '₇': '7', '₈': '8', '₉': '9', '⁰': '0', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9', '⁺': '+', '⁻': '-',
+  '│': '|', '┃': '|', '║': '|', '─': '-', '━': '-', '═': '=', '┌': '+', '┐': '+', '└': '+', '┘': '+', '├': '+', '┤': '+', '┬': '+', '┴': '+', '┼': '+', '╭': '+', '╮': '+', '╰': '+', '╯': '+',
+  '\u2002': ' ', '\u2003': ' ', '\u2004': ' ', '\u2005': ' ', '\u2006': ' ', '\u2007': ' ', '\u2008': ' ', '\u200a': ' ',
+};
+const canWrite = (ch: string): boolean => {
+  const cp = ch.codePointAt(0)!;
+  return (cp >= 0x20 && cp < 0x7f) || (cp >= 0xa0 && cp <= 0xff) || ch in CODES || !!GREEK[cp] || !!MARKS[cp];
+};
+
+/**
+ * A text as the built-in fonts can write it: characters they lack are put the nearest way they do
+ * have, and little pictures that have none are left out. Letters of other alphabets stay, and come
+ * out as question marks.
+ */
+export function printable(text: string): string {
+  let out = '', dropped = false;
+  for (const ch of text) {
+    // Marks that only change how the character before them looks.
+    if (/[\u200b-\u200d\u2060\ufe00-\ufe0f\ufeff]/.test(ch)) continue;
+    if (dropped && ch === ' ') {
+      dropped = false;
+      continue;
+    }
+    dropped = false;
+    if (NEAREST[ch] !== undefined) out += NEAREST[ch];
+    else if (ch === '\n' || canWrite(ch) || !/\p{Extended_Pictographic}|\p{Emoji_Modifier}|\p{Regional_Indicator}/u.test(ch)) out += ch;
+    else dropped = true;
+  }
+  return out;
+}
 
 /** Cut a text so that it fits, with three dots where it was cut. */
 export function clip(text: string, size: number, width: number, font: Font = 'sans'): string {
@@ -109,7 +156,7 @@ const n = (v: number): string => {
   return s.replace(/\.?0+$/, '');
 };
 const rgb = (hex: string): string => [1, 3, 5].map((i) => n(parseInt(hex.slice(i, i + 2), 16) / 255)).join(' ');
-const FONT_NAMES: Record<Run['font'], string> = { sans: 'F1', bold: 'F2', mono: 'F3', symbol: 'F4' };
+const FONT_NAMES: Record<Run['font'], string> = { sans: 'F1', bold: 'F2', mono: 'F3', symbol: 'F4', marks: 'F5' };
 
 /** Where a text starts, and the direction it runs in, for its anchor and rotation. */
 function textStart(t: Extract<Item, { kind: 'text' }>, width: number): { x: number; y: number; ux: number; uy: number } {
@@ -195,12 +242,15 @@ export function toPdf(pages: Page[], info: { title: string; date?: Date }): Uint
   object(6, '<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>');
   const d = info.date ?? new Date(), two = (v: number): string => String(v).padStart(2, '0');
   object(7, `<< /Title ${pdfText(info.title)} /Creator (Circuit Studio) /Producer (Circuit Studio) /CreationDate (D:${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}) >>`);
+  // The font for ticks and crosses comes after the pages, so that everything before keeps its number.
+  const marks = first + pages.length * 2;
   pages.forEach((p, i) => {
     const data = zlibSync(strToU8(content(p), true), { level: 6 });
-    object(pageId(i), `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${n(p.w * K)} ${n(p.h * K)}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> /Contents ${pageId(i) + 1} 0 R >>`);
+    object(pageId(i), `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${n(p.w * K)} ${n(p.h * K)}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 ${marks} 0 R >> >> /Contents ${pageId(i) + 1} 0 R >>`);
     object(pageId(i) + 1, `<< /Length ${data.length} /Filter /FlateDecode >>`, data);
   });
-  const start = size, count = first + pages.length * 2;
+  object(marks, '<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>');
+  const start = size, count = marks + 1;
   put(`xref\n0 ${count}\n0000000000 65535 f \n${Array.from({ length: count - 1 }, (_, i) => `${String(offsets[i + 1]).padStart(10, '0')} 00000 n \n`).join('')}`);
   put(`trailer\n<< /Size ${count} /Root 1 0 R /Info 7 0 R >>\nstartxref\n${start}\n%%EOF\n`);
   const out = new Uint8Array(size);

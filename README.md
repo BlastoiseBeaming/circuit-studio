@@ -21,6 +21,7 @@ It is a personal project, shared as it is.
   symbol and footprint.
 - **Assistant**: a chat that can draw circuits and lay out boards with the program's own tools. It
   needs your own Anthropic API key, which stays in your browser and is billed to your account.
+  Every project keeps its conversation in the browser, and it can be saved as a text file or PDF.
 - **Printing**: schematic sheets, the board to scale and the parts list as PDF.
 
 ## Running it
@@ -35,7 +36,8 @@ npm run dev
 Then open http://127.0.0.1:5173. On Windows, `start.cmd` does both and opens the browser.
 
 Projects are kept in the browser you work in. `File > Save` writes one `.circuit.json` file that holds
-the whole design and opens on any computer that runs the program.
+the whole design and opens on any computer that runs the program. The conversation with the assistant
+is not in that file: use Export in the assistant panel to take it along.
 
 ## Before you rely on it
 

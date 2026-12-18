@@ -100,6 +100,8 @@ export class DocStore extends Store<Project> {
     this.historyVersion++;
   }
 
+  /** The state Undo would bring back. It tells whether a given edit is still the latest one. */
+  undoTarget = (): Project | undefined => this.undoStack[this.undoStack.length - 1];
   canUndo = (): boolean => this.undoStack.length > 0;
   canRedo = (): boolean => this.redoStack.length > 0;
 
