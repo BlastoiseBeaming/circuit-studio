@@ -24,7 +24,7 @@ import { findFootprint, findSymbol } from '../library';
 /** Air around the board, C: a warm room, or a box that is not closed. */
 export const AMBIENT = 30;
 /** From here on a chip is called too hot. They stop working, or switch off, at 125 to 150 C inside. */
-const HOT = 110;
+export const HOT = 110;
 /** What a switching regulator of this size typically delivers of what it takes, and how much of the loss is in the chip rather than the coil. */
 const EFFICIENCY = 0.9, IN_CHIP = 0.6;
 /** Converter chips have their die soldered to the leads, which lets a small package do better than with a linear regulator in it. */
@@ -93,7 +93,7 @@ export function packageOf(fp: FootprintDef | undefined): Package | null {
 }
 
 /** Power chip resistors and the usual axial ones take at 70 C, W. */
-const RESISTOR_WATTS: [RegExp, string, number][] = [
+export const RESISTOR_WATTS: [RegExp, string, number][] = [
   [/0201/, '0201', 0.05], [/0402/, '0402', 0.063], [/0603/, '0603', 0.1], [/0805/, '0805', 0.125], [/1206/, '1206', 0.25], [/1210/, '1210', 0.5], [/2512/, '2512', 1], [/Axial/i, 'axial', 0.25],
 ];
 

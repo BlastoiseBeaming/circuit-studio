@@ -21,6 +21,7 @@ import { fetchLcscPart } from '../parts/easyeda';
 import { BlockError, BLOCKS, findBlock, formatOhms, nearestStandard, SERIES } from './blocks';
 import { isOnBoard } from '../pcb/autoplace';
 import { BOARD_TOOLS, boardHandlers } from './boardTools';
+import { SIM_TOOLS, simHandlers } from './simTools';
 import { edit, type Handler, type Input, num, obj, type Schema, str, type ToolContext, ToolError } from './toolkit';
 import type { CadPart } from '../parts/types';
 
@@ -146,6 +147,7 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
     description: 'Run the electrical rule check on the schematic and return the problems found. Run this after making changes and fix what you caused.',
     input_schema: obj({}),
   },
+  ...SIM_TOOLS,
   ...BOARD_TOOLS,
 ].map((t) => ({ ...t, eager_input_streaming: true }));
 
@@ -638,6 +640,7 @@ const handlers: Record<string, Handler> = {
     };
   },
 
+  ...simHandlers,
   ...boardHandlers,
 };
 
@@ -686,6 +689,7 @@ export function describeCall(name: string, input: unknown): string {
     case 'choose_parts': return 'Choosing real parts for the generic values';
     case 'calculate': return `Calculating (${i.kind ?? ''})`;
     case 'run_checks': return 'Running the electrical rule check';
+    case 'simulate': return i.frequency ? 'Simulating the circuit by frequency' : 'Simulating the circuit';
     case 'update_board': return 'Updating the board from the schematic';
     case 'get_board': return 'Reading the board';
     case 'set_board_outline': return `Setting the board outline (${i.shape ?? ''})`;

@@ -74,6 +74,7 @@ export function normalizeProject(raw: unknown): Project {
     footprints: p.footprints ?? {},
     sheets,
     board,
+    ...(p.sim ? { sim: p.sim } : {}),
   };
 }
 

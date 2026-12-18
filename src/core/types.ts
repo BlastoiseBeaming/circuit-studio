@@ -408,6 +408,37 @@ export interface Board {
 
 // ---------------------------------------------------------------- project
 
+/** How a voltage goes over time. */
+export type Wave =
+  | { kind: 'steady'; volts: number }
+  /** From `low` to `high` and back, high for `duty` of each period (0 to 1). */
+  | { kind: 'pulse'; low: number; high: number; period: number; duty: number }
+  | { kind: 'sine'; offset: number; amplitude: number; hertz: number };
+
+/** Choices for the simulation, by net name or reference. What is missing is worked out (sim/plan.ts). */
+export interface SimSettings {
+  mode?: 'time' | 'frequency';
+  /** How long to simulate, s. */
+  duration?: number;
+  /** Begin with everything discharged and the supplies coming on (default), or with the circuit settled. */
+  start?: 'off' | 'settled';
+  /** Supplies from outside: volts, or off; `offAt` unplugs one while running, s. */
+  supplies?: Record<string, { volts?: number; off?: boolean; offAt?: number }>;
+  /** Current drawn from a net, A; from `stepAt` seconds on `stepTo`. */
+  loads?: Record<string, { amps: number; stepAt?: number; stepTo?: number }>;
+  /** Signals fed into nets; null for none. */
+  signals?: Record<string, Wave | null>;
+  /** Buttons pressed at a time, for some time, s. */
+  buttons?: Record<string, { at: number; for: number }>;
+  /** Curves shown: net names, or references for the current through a part. */
+  probes?: string[];
+  /** Range of a frequency response, Hz. */
+  from?: number;
+  to?: number;
+  /** Net the signal goes in at, for a frequency response. */
+  input?: string;
+}
+
 export interface Project {
   format: 'circuit-studio';
   version: 1;
@@ -417,6 +448,8 @@ export interface Project {
   footprints: Record<string, FootprintDef>;
   sheets: Sheet[];
   board: Board;
+  /** What the person set up for simulating the circuit. Everything else is worked out from the schematic. */
+  sim?: SimSettings;
 }
 
 // ---------------------------------------------------------------- netlist

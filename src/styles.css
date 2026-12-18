@@ -478,3 +478,71 @@ textarea.input { resize: vertical; min-height: 60px; }
 .pcb-keepout { stroke: #e08a3c; stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 3 3; }
 .pcb-keepout.selected { stroke: #fff; }
 #pcb-keepout line { stroke: #e08a3c; stroke-width: 0.12; opacity: 0.65; }
+
+/* ------------------------------------------------------ simulation */
+.left.wide { width: 300px; }
+.sim { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.sim-sch { flex: 0 0 44%; min-height: 120px; border-bottom: 1px solid var(--line); }
+.sim-sch.full { flex: 1 1 auto; }
+.sim-sch.full + .sim-curves { flex: 0 0 150px; }
+.sim-sch .canvas { cursor: pointer; }
+.sim-wire { stroke-width: 3; vector-effect: non-scaling-stroke; stroke-linecap: round; fill: none; pointer-events: none; }
+.sim-part { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; pointer-events: none; }
+.sim-badge rect { fill: rgba(27, 30, 37, 0.94); stroke: var(--line); stroke-width: 1; }
+.sim-badge text { fill: var(--text); }
+.sim-curves { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); }
+/* While it runs again the last result stays, dimmed, so that nothing jumps. */
+.sim-curves.busy .sim-plots, .sim-curves.busy .sim-legend { opacity: 0.45; }
+.sim-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--bg-2); flex: none; }
+.sim-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-3); font-size: 12px; white-space: nowrap; }
+.sim-chip strong { font-family: var(--mono); font-weight: 600; color: #fff; min-width: 62px; text-align: right; }
+.sim-at { min-width: 96px; text-align: right; font-family: var(--mono); }
+.sim-chip-x { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 2px; display: grid; place-items: center; border-radius: 50%; }
+.sim-chip-x:hover { color: #fff; background: var(--bg-4); }
+.sim-add { width: auto; max-width: 150px; padding: 2px 6px; font-size: 12px; }
+.sim-plots { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.plot { position: relative; flex: 1 1 0; min-height: 70px; }
+.plot svg { display: block; position: absolute; inset: 0; outline: none; touch-action: none; user-select: none; cursor: crosshair; }
+.plot svg:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.plot-grid { stroke: #1f232c; stroke-width: 1; shape-rendering: crispEdges; }
+.plot-grid.zero { stroke: #3a4150; }
+.plot-tick, .plot-unit, .plot-title, .plot-name { font-size: 11px; fill: var(--muted); font-family: var(--mono); }
+.plot-title { font-family: inherit; }
+.plot-name { fill: var(--text); font-family: inherit; }
+.plot-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.plot-hair { stroke: #c9cdd6; stroke-width: 1; shape-rendering: crispEdges; }
+.plot-pin { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.plot-dot { stroke: var(--canvas); stroke-width: 2; }
+.plot-select { fill: rgba(76, 154, 255, 0.14); stroke: var(--accent); stroke-width: 1; }
+.plot-tip { position: absolute; z-index: 6; pointer-events: none; background: var(--bg-3); border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; font-size: 12px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45); white-space: nowrap; }
+.plot-tip-at { color: var(--muted); font-family: var(--mono); margin-bottom: 3px; }
+.plot-tip-row { display: flex; align-items: center; gap: 7px; }
+.plot-tip-row strong { font-family: var(--mono); color: #fff; min-width: 64px; }
+.plot-tip-row span:last-child { color: var(--muted); }
+.plot-key { display: inline-block; width: 12px; height: 2px; border-radius: 1px; flex: none; vertical-align: middle; }
+.sim-wait { margin: auto; max-width: 460px; padding: 24px; color: var(--muted); text-align: center; }
+.sim-busy { position: absolute; top: 44px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; padding: 5px 8px 5px 12px; background: var(--bg-3); border: 1px solid var(--line); border-radius: 999px; font-size: 12px; z-index: 7; }
+.sim-setup .btn-group .btn { flex: 1; }
+.sim-row { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); padding: 7px 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.sim-row > .input, .sim-fields, .sim-why { flex: 1 0 100%; }
+.sim-net { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
+.sim-row .check.inline { color: var(--text); }
+.grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+.sim-fields .input { padding: 3px 6px; font-size: 12px; }
+.sim-reset { margin-left: auto; border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 2px; display: grid; place-items: center; border-radius: 4px; }
+.sim-reset:hover { color: #fff; background: var(--bg-4); }
+.sim-with-reset { display: flex; align-items: center; gap: 4px; }
+.sim-addnet { font-size: 12px; padding: 3px 6px; color: var(--muted); }
+.sim-notes { margin: 0; padding-left: 16px; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+.sim-finding { cursor: default; }
+.sim-finding[title] { cursor: pointer; }
+.sim-finding.bad .icon { color: var(--err); }
+.sim-finding.warn .icon { color: var(--warn); }
+.sim-finding.good .icon { color: var(--ok); }
+.sim-finding.info .icon { color: var(--muted); }
+.sim-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.sim-table th { text-align: right; font-weight: 400; color: var(--muted); padding: 3px 4px; border-bottom: 1px solid var(--line); }
+.sim-table th:first-child, .sim-table td:first-child { text-align: left; }
+.sim-table td { text-align: right; padding: 4px; border-bottom: 1px dashed var(--line); font-family: var(--mono); vertical-align: top; }
+.sim-table td:first-child { font-family: inherit; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

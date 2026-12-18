@@ -22,12 +22,16 @@ const PcbEditor = lazy(() => import('./pcb/PcbEditor').then((m) => ({ default: m
 const LayersPanel = lazy(() => import('./pcb/LayersPanel').then((m) => ({ default: m.LayersPanel })));
 const Viewer3D = lazy(() => import('./view3d/Viewer3D').then((m) => ({ default: m.Viewer3D })));
 const PrintDialog = lazy(() => import('./print/PrintDialog').then((m) => ({ default: m.PrintDialog })));
+const SimView = lazy(() => import('./sim/SimView').then((m) => ({ default: m.SimView })));
+const SimSetup = lazy(() => import('./sim/SimSetup').then((m) => ({ default: m.SimSetup })));
+const SimResults = lazy(() => import('./sim/SimResults').then((m) => ({ default: m.SimResults })));
 const FabView = lazy(() => import('./fab/FabView').then((m) => ({ default: m.FabView })));
 const PartsPanel = lazy(() => import('./parts/PartsPanel').then((m) => ({ default: m.PartsPanel })));
 const AssistantPanel = lazy(() => import('./ai/AssistantPanel').then((m) => ({ default: m.AssistantPanel })));
 
 const VIEWS: { id: View; label: string; icon: string }[] = [
   { id: 'schematic', label: 'Schematic', icon: 'schematic' },
+  { id: 'sim', label: 'Simulation', icon: 'wave' },
   { id: 'pcb', label: 'PCB', icon: 'board' },
   { id: '3d', label: '3D', icon: 'cube' },
   { id: 'fab', label: 'Fabrication', icon: 'factory' },
@@ -39,6 +43,8 @@ const PANELS: { id: SidePanel; label: string; icon: string }[] = [
   { id: 'parts', label: 'Parts', icon: 'parts' },
   { id: 'assistant', label: 'Assistant', icon: 'bot' },
 ];
+/** Beside the simulation: what it found, and the assistant. Nothing can be edited there. */
+const SIM_PANELS: typeof PANELS = [{ id: 'results', label: 'Results', icon: 'wave' }, { id: 'assistant', label: 'Assistant', icon: 'bot' }];
 
 function useChecks(): void {
   const project = useDoc((p) => p);
@@ -47,7 +53,7 @@ function useChecks(): void {
     const t = setTimeout(() => {
       const erc = runErc(project);
       // The board check is only worth running while the board is on screen.
-      const drc = view === 'schematic' ? ui.get().drc : runDrc(project);
+      const drc = view === 'schematic' || view === 'sim' ? ui.get().drc : runDrc(project);
       ui.patch({ erc, drc });
     }, 350);
     return () => clearTimeout(t);
@@ -208,10 +214,17 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const problems = view === 'schematic' ? erc : drc;
+  const problems = view === 'schematic' || view === 'sim' ? erc : drc;
   const errCount = problems.filter((v) => v.severity === 'error').length;
   const warnCount = problems.length - errCount;
-  const setView = (v: View) => ui.patch({ view: v, selection: [], highlightNet: null, schTool: 'select', placing: null, pcbTool: 'select' });
+  const setView = (v: View) => {
+    const now = ui.get().panel;
+    // The simulation has a panel of its own for what it found; elsewhere that panel means nothing.
+    const side: SidePanel = v === 'sim' ? (now === 'assistant' ? now : 'results') : now === 'results' ? 'properties' : now;
+    ui.patch({ view: v, panel: side, selection: [], highlightNet: null, schTool: 'select', placing: null, pcbTool: 'select' });
+  };
+  const panels = view === 'sim' ? SIM_PANELS : PANELS;
+  const shownPanel: SidePanel = panels.some((p) => p.id === panel) ? panel : panels[0].id;
 
   return (
     <div className="app">
@@ -229,17 +242,19 @@ export function App() {
         <div className="spacer" />
         <button className="btn ghost icon-btn" title="Undo (Ctrl+Z)" disabled={!doc.canUndo()} onClick={() => doc.undo()}><Icon name="undo" /></button>
         <button className="btn ghost icon-btn" title="Redo (Ctrl+Y)" disabled={!doc.canRedo()} onClick={() => doc.redo()}><Icon name="redo" /></button>
-        <button className={`btn ghost checks-btn${errCount ? ' has-error' : warnCount ? ' has-warn' : ''}`} title="Open the checks panel" onClick={() => ui.patch({ panel: 'checks' })}>
+        <button className={`btn ghost checks-btn${errCount ? ' has-error' : warnCount ? ' has-warn' : ''}`} title="Open the checks panel" onClick={() => ui.patch(view === 'sim' ? { view: 'schematic', panel: 'checks' } : { panel: 'checks' })}>
           <Icon name={errCount || warnCount ? 'warn' : 'check'} size={16} />
           {errCount ? `${errCount} error${errCount === 1 ? '' : 's'}` : warnCount ? `${warnCount} warning${warnCount === 1 ? '' : 's'}` : 'No problems'}
         </button>
       </header>
       <div className="body">
         {view === 'schematic' && <aside className="left"><LibraryPanel /></aside>}
+        {view === 'sim' && <aside className="left wide"><div className="panel-body"><Suspense fallback={<Fallback />}><SimSetup /></Suspense></div></aside>}
         {view === 'pcb' && <aside className="left narrow"><Suspense fallback={<Fallback />}><LayersPanel /></Suspense></aside>}
         <main className="main">
           <Suspense fallback={<Fallback />}>
             {view === 'schematic' && <SchematicEditor />}
+            {view === 'sim' && <SimView />}
             {view === 'pcb' && <PcbEditor />}
             {view === '3d' && <Viewer3D />}
             {view === 'fab' && <FabView />}
@@ -247,18 +262,19 @@ export function App() {
         </main>
         <aside className="right">
           <div className="panel-tabs">
-            {PANELS.map((p) => (
-              <button key={p.id} className={`panel-tab${panel === p.id ? ' active' : ''}`} onClick={() => ui.patch({ panel: p.id })} title={p.label}>
+            {panels.map((p) => (
+              <button key={p.id} className={`panel-tab${shownPanel === p.id ? ' active' : ''}`} onClick={() => ui.patch({ panel: p.id })} title={p.label}>
                 <Icon name={p.icon} size={15} /> {p.label}
               </button>
             ))}
           </div>
           <div className="panel-body">
             <Suspense fallback={<Fallback />}>
-              {panel === 'properties' && <PropertiesPanel />}
-              {panel === 'checks' && <ChecksPanel />}
-              {panel === 'parts' && <PartsPanel />}
-              {panel === 'assistant' && <AssistantPanel />}
+              {shownPanel === 'properties' && <PropertiesPanel />}
+              {shownPanel === 'checks' && <ChecksPanel />}
+              {shownPanel === 'parts' && <PartsPanel />}
+              {shownPanel === 'assistant' && <AssistantPanel />}
+              {shownPanel === 'results' && <SimResults />}
             </Suspense>
           </div>
         </aside>

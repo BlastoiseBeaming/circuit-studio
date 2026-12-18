@@ -97,6 +97,7 @@ const P: Record<string, ReactNode> = {
   layers: <path d="M12 3l9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5" />,
   play: <path d="M7 4l12 8-12 8z" />,
   print: <path d="M7 8V3h10v5M7 17H4V8h16v9h-3M7 14h10v7H7z" />,
+  wave: <path d="M3 12h3l2-7 4 14 3-10 2 3h4" />,
   save: <path d="M5 3h11l3 3v15H5zM8 3v6h7V3M8 21v-7h8v7" />,
 };
 

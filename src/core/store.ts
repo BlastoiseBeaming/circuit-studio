@@ -139,8 +139,8 @@ export const doc = new DocStore(newProject());
 
 // ------------------------------------------------------------------- ui
 
-export type View = 'schematic' | 'pcb' | '3d' | 'fab';
-export type SidePanel = 'properties' | 'parts' | 'assistant' | 'checks';
+export type View = 'schematic' | 'sim' | 'pcb' | '3d' | 'fab';
+export type SidePanel = 'properties' | 'parts' | 'assistant' | 'checks' | 'results';
 export type SchTool = 'select' | 'wire' | 'label' | 'noconnect' | 'junction' | 'text' | 'place';
 export type PcbTool = 'select' | 'route' | 'via' | 'zone' | 'outline' | 'measure';
 

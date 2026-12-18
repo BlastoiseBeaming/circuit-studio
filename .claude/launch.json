@@ -6,6 +6,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev"],
       "port": 5173
+    },
+    {
+      "name": "circuit-studio-check",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set VITE_CACHE=node_modules/.vite-check&& set CIRCUIT_BACKUPS=node_modules/.cache/check-backups&& npx vite --port 5188 --bypass-lock"],
+      "port": 5188
     }
   ]
 }

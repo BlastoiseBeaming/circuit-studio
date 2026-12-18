@@ -1,7 +1,7 @@
 # Circuit Studio
 
-Browser-based EDA tool: schematic capture -> PCB layout -> 3D view -> fabrication files, with supplier
-parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyond the dev-server proxy.
+Browser-based EDA tool: schematic capture -> simulation -> PCB layout -> 3D view -> fabrication files, with
+supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyond the dev-server proxy.
 
 ## Commands
 
@@ -12,6 +12,8 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 - `npm run test:ui` — click-through tests in the installed Edge (`e2e/`, Playwright; own server on port
   5199, no outside network, the Anthropic API is played by a script). `UI_BROWSER=chrome` for Chrome.
 - `npm run typecheck` — `tsc --noEmit`
+- `python checks/sim_reference.py` — reference values for two of the simulator's tests, worked out a second way
+  (plain Runge-Kutta, no shared code). Only needed when those tests change.
 
 ## Conventions (read `src/core/types.ts` first — it is the source of truth)
 
@@ -43,6 +45,12 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
   numbers). Placer, router, rule check and schematic arranger all go by it: teach it, not each of them.
 - Voltages are read from net names (`src/core/volts.ts`); currents are stated per net in `rules.netCurrents`. Width of
   new tracks: `trackWidthOf` in `src/core/heat.ts`, never `rules.netWidths` directly.
+- Simulation (`src/sim`): `planSimulation(project)` works everything out from the schematic as plain data (which part
+  is what: `identify.ts`; supplies, loads, input signals, how long to look), `runPlan` / `runResponse` run it,
+  `findingsOf` says in words what came out. The page and the assistant both go through `simulate` in `session.ts` (a
+  worker in the browser). Only what the person changed is kept, in `project.sim` (`editSim`). Units there are V, A, s,
+  F, H; node `'0'` is ground. A new chip gets a model in `chips.ts`, its datasheet figures in `identify.ts`, and is
+  recognised in `chip()` of `plan.ts`; switching regulators come from `findSwitchers` like everywhere else.
 - Copper-free areas come from `keepoutAreas` (`src/core/keepout.ts`): footprints (`keepouts`, antennas) and zones with
   `keepout`. Code that goes over `board.zones` has to skip the latter.
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
@@ -56,14 +64,16 @@ parts search and an AI assistant. Vite + React 19 + TypeScript, no backend beyon
 - `src/fab` — Gerber, drill, BOM, pick-and-place
 - `src/parts` — supplier search and CAD import
 - `src/print` — PDF writer and the printed pages
+- `src/sim` — circuit simulator: solver, part and chip models, schematic to simulation, the Simulation page
 - `src/ai` — assistant chat and design tools
 - `src/ui` — shared widgets
 - `e2e` — click-through tests
+- `checks` — scripts that work out reference values for tests independently
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-17. `npm test`: 713 passing,
-`npm run test:ui`: 23 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-17. `npm test`: 808 passing,
+`npm run test:ui`: 27 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -150,7 +160,35 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-17. `n
   not part of the software and stay out of the repository). Open the project with `File > Open`.
   Its passives are generic values with no LCSC part numbers yet, so the BOM is not order-ready.
 
-Done on 2026-12-17 (the user chose these from a list of gaps; circuit simulation is put off until they bring it up):
+Circuit simulation (2026-12-17, asked for by the user; `src/sim`):
+- Solver of its own, no new dependency (`engine.ts`, `matrix.ts`): node equations as in SPICE, Newton's method, sparse
+  LU that keeps its order of elimination, the circuit at rest (plain, then with leaks, with rising supplies, and at
+  last by switching it on and waiting: `foundBy`), time steps by TR-BDF2 with error control, events located to the
+  moment (`watch`, `at`), small-signal response by frequency.
+- Parts (`devices.ts`): R, C with series resistance, L, beads, sources, loads, switches, diodes (LED, Zener, Schottky),
+  bipolar transistors, MOSFETs with body diode. Chips (`chips.ts`), by behaviour: linear regulators, op-amps and
+  comparators, 555, switching regulators (step-down, step-up, both; peak-current control with soft start, pulse
+  skipping, current limit), TPS2121, TP4056, DRV8833. Everything else only draws current.
+- `plan.ts` makes a simulation from a schematic without being told anything: supplies from net names and connectors
+  (guessed ones are marked), a load on regulator outputs that have none, signals for inputs nothing drives (gates,
+  bases, bridge inputs, op-amp inputs), a load on a connector that a transistor switches, how long to look.
+- The Simulation page (tab beside Schematic): runs by itself when the circuit or a setting changes; schematic with the
+  voltages written on it; curves with a hairline, zoom, one plot per unit (`Plot.tsx`, palette checked with the dataviz
+  validator); a click on a wire or part adds its curve; findings in words (`findings.ts`); figures of the curves; CSV.
+- Assistant tool `simulate` (`src/ai/simTools.ts`): what was assumed, problems, figures; cases such as a supply
+  unplugged or a load that jumps. The settings it uses are kept, so the page shows the same case.
+- Checked: against formulas (RC, RLC, dividers, 555 frequency, converter ripple, op-amp gain and bandwidth, filter
+  corners), against two nonlinear circuits integrated independently (`checks/sim_reference.py`, within 20 mV), energy
+  in and out, a tenth of the allowed error giving the same curves, every ready-made block and the dual USB-C design
+  (the second input takes over when the first is unplugged), and by breaking its rules one at a time: 82 deliberate
+  mistakes, all noticed by the tests in the end, 10 of them only after tests were added. That also turned up real
+  faults, since fixed: regulators in a row found no resting state, the charger stopped at a voltage instead of at a
+  tenth of its current, a switched load was counted twice. Speed in the browser: the 555 demo in 12 ms, a 1.5 MHz
+  converter for 5 ms (140 000 steps) in 1.5 s.
+- When a chip model is changed: its test in `chips.test.ts` states what the datasheet promises; keep it that way.
+  Circuits that are hard to start have their own tests in `engine.test.ts`, one for every kind of help.
+
+Done on 2026-12-17 (the user chose these from a list of gaps):
 - Backups: every project and the shelf of own parts are copied after a save, at most every 30 s, and on start whatever
   was missed. Copies thin out with age. File > Backups opens one beside the original. The endpoint answers only the
   app's own page.
@@ -206,12 +244,18 @@ Known gaps / next:
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`
   for double-clicks. Dialogs opened from a canvas press must focus on a timer (see `ui/dialogs.tsx`).
-- Browser checks: `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from
+- Browser checks: start the preview with the launch configuration `circuit-studio-check` (port 5188, its own backup
+  folder), never `circuit-studio`. `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from
   the console only shares module instances with the app right after a page reload.
 - KiCad schematic export and KiCad import; multi-unit symbols
 - JLCPCB placement: rotations are checked against EasyEDA drawings but no assembly order has been placed
 - EasyEDA throttles bursts (403) after some tens of requests; the app then uses the jlcsearch cache
-- Digi-Key / Mouser providers (need the user's API keys); circuit simulation (put off by the user on 2026-12-17); desktop packaging
+- Simulation leaves out: what microcontrollers and other unmodelled chips do at their pins (they only draw current),
+  crystals, transformers, converters built from separate transistors, capacitors losing capacitance under voltage,
+  temperature, part tolerances (one typical part, no worst case), noise, and everything the board adds. Chip models are
+  made from datasheet figures; none was compared with a measurement or with the maker's own model. A cross-check
+  against ngspice would need a download (ask the user first).
+- Digi-Key / Mouser providers (need the user's API keys); desktop packaging
 - Decided by the user on 2026-12-06: this software is for their OWN USE ONLY, not to be shared or
   published. That is why the EasyEDA-based part import and the verbatim fixtures in
   `src/parts/fixtures/` are kept as they are. EasyEDA's API responses carry a licence notice (library

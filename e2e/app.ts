@@ -70,15 +70,15 @@ export async function menu(page: Page, item: string | RegExp): Promise<void> {
 }
 
 /** Go to a view and wait until it is there: all but the first are loaded on demand. */
-export async function tab(page: Page, name: 'Schematic' | 'PCB' | '3D' | 'Fabrication'): Promise<void> {
+export async function tab(page: Page, name: 'Schematic' | 'Simulation' | 'PCB' | '3D' | 'Fabrication'): Promise<void> {
   await page.locator('nav.views button', { hasText: name }).click();
-  await expect(page.locator({ Schematic: 'svg.canvas.sch', PCB: 'svg.canvas.pcb', '3D': 'main canvas', Fabrication: '.page-head' }[name]).first()).toBeVisible();
+  await expect(page.locator({ Schematic: '.editor svg.canvas.sch', Simulation: '.sim svg.canvas.sch', PCB: 'svg.canvas.pcb', '3D': 'main canvas', Fabrication: '.page-head' }[name]).first()).toBeVisible();
   // The editors fit their content to the window a moment after they appear; positions are only good after that.
   await page.evaluate(() => new Promise((r) => setTimeout(r, 120)));
 }
-export async function panel(page: Page, name: 'Properties' | 'Checks' | 'Parts' | 'Assistant'): Promise<void> {
+export async function panel(page: Page, name: 'Properties' | 'Checks' | 'Parts' | 'Assistant' | 'Results'): Promise<void> {
   await page.locator('.panel-tab', { hasText: name }).click();
-  await expect(page.locator({ Properties: '.props', Checks: '.check-summary', Parts: '.parts', Assistant: '.chat' }[name]).first()).toBeVisible();
+  await expect(page.locator({ Properties: '.props', Checks: '.check-summary', Parts: '.parts', Assistant: '.chat', Results: '.props' }[name]).first()).toBeVisible();
 }
 export const saved = (page: Page) => expect(page.locator('[data-save="saved"]')).toBeVisible();
 
