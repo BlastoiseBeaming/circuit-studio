@@ -47,6 +47,8 @@ export interface Talk {
   items: ChatItem[];
   history: Message[];
   nextId: number;
+  /** When something was last said in it, ms since 1970; 0 while nothing was. Tells the later of two copies. */
+  at: number;
   busy: boolean;
   activity: string;
   loading: boolean;
@@ -76,6 +78,7 @@ const KEEP_DELAY = 1000;
 interface Kept {
   format: typeof FORMAT;
   version: 1;
+  /** When something was last said in it. */
   savedAt: number;
   /** Written in the middle of a turn. */
   busy: boolean;
@@ -106,7 +109,7 @@ export function whole(history: Message[]): Message[] {
  * A conversation read back from storage, put right where the program was closed in the middle of
  * a turn. Null when the text is something else.
  */
-export function mend(text: string | undefined): { items: ChatItem[]; history: Message[]; cut: boolean } | null {
+export function mend(text: string | undefined): { items: ChatItem[]; history: Message[]; cut: boolean; at: number } | null {
   if (!text) return null;
   let k: Partial<Kept> | null;
   try {
@@ -130,7 +133,24 @@ export function mend(text: string | undefined): { items: ChatItem[]; history: Me
   const history = whole(k.history);
   if (history.length < k.history.length) cut = true;
   if (cut) items.push({ id: Math.max(0, ...items.map((i) => i.id)) + 1, role: 'notice', tone: 'info', text: CUT_NOTE });
-  return { items, history, cut };
+  return { items, history, cut, at: Number(k.savedAt) || 0 };
+}
+
+/**
+ * The text of a project file with a conversation put into it, under `chat`. The project in it is
+ * unchanged, and reading the file as a project leaves the conversation out.
+ */
+export function withChat(json: string, kept: string | undefined, space?: number): string {
+  if (!kept || !mend(kept)) return json;
+  return JSON.stringify({ ...(JSON.parse(json) as object), chat: JSON.parse(kept) as unknown }, null, space);
+}
+
+/** The conversation a project file brought along, as it is kept. Undefined when it has none that can be read. */
+export function chatIn(file: unknown): string | undefined {
+  const chat = file && typeof file === 'object' ? (file as { chat?: unknown }).chat : undefined;
+  if (!chat || typeof chat !== 'object') return undefined;
+  const text = JSON.stringify(chat);
+  return mend(text) ? text : undefined;
 }
 
 /** Above this many characters the results of earlier turns are let go, down to half of it. */
@@ -197,7 +217,7 @@ export class Chats {
   }
 
   private fresh(key: string): Talk {
-    return { key, items: [], history: [], nextId: 1, busy: false, activity: '', loading: false, resumed: false, stop: null, steps: new Map(), gone: false };
+    return { key, items: [], history: [], nextId: 1, at: 0, busy: false, activity: '', loading: false, resumed: false, stop: null, steps: new Map(), gone: false };
   }
 
   /** The conversation on screen. A turn keeps hold of the one it began in. */
@@ -220,6 +240,7 @@ export class Chats {
   push(t: Talk, item: Omit<ChatItem, 'id'>): number {
     const id = t.nextId++;
     t.items = [...t.items, { ...item, id }];
+    t.at = this.now();
     this.paint(t);
     this.keep(t, true);
     return id;
@@ -227,6 +248,7 @@ export class Chats {
 
   patch(t: Talk, id: number, fn: (i: ChatItem) => ChatItem): void {
     t.items = t.items.map((i) => (i.id === id ? fn(i) : i));
+    t.at = this.now();
     this.paint(t);
     this.keep(t, true);
   }
@@ -240,6 +262,7 @@ export class Chats {
   /** Add to what the model is sent with the next request. */
   tell(t: Talk, ...messages: Message[]): void {
     t.history.push(...messages);
+    t.at = this.now();
     this.keep(t, true);
   }
 
@@ -289,6 +312,7 @@ export class Chats {
       t.items = kept.items;
       t.history = kept.history;
       t.nextId = Math.max(0, ...kept.items.map((i) => i.id)) + 1;
+      t.at = kept.at;
       t.resumed = kept.cut ? 'cut' : 'later';
     }
     t.loading = false;
@@ -376,8 +400,59 @@ export class Chats {
     this.timers.delete(t);
     // Nothing of its own yet: what is in storage is all there is.
     if (t.loading) return;
-    const kept: Kept = { format: FORMAT, version: 1, savedAt: this.now(), busy: t.busy, items: t.items, history: t.history };
-    this.put(t.key, t.items.length || t.history.length ? JSON.stringify(kept) : null);
+    this.put(t.key, this.kept(t) ?? null);
+  }
+
+  /**
+   * A conversation as it is kept, also for putting it into a project file: the one on screen
+   * unless another is given. Undefined when nothing was said in it.
+   */
+  kept(t: Talk = this.talk): string | undefined {
+    if (t.loading || t.gone || !(t.items.length || t.history.length)) return undefined;
+    const kept: Kept = { format: FORMAT, version: 1, savedAt: t.at, busy: t.busy, items: t.items, history: t.history };
+    return JSON.stringify(kept);
+  }
+
+  /** The conversation of a project, on screen or not. Undefined when it has none, or it cannot be read. */
+  async keptOf(key: string): Promise<string | undefined> {
+    await this.idle();
+    const t = this.talks.get(key);
+    if (t && !t.loading) return this.kept(t);
+    try {
+      const text = await this.records?.read(key);
+      return mend(text) ? text : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * A conversation that came in a project file becomes the one of the project on screen. Where
+   * something was said here too, the later of the two stays: 'older' says that it was the one here,
+   * 'same' that both are one. 'none' when the text holds no conversation.
+   */
+  async receive(text: string): Promise<'taken' | 'same' | 'older' | 'none'> {
+    const got = mend(text);
+    if (!got || !(got.items.length || got.history.length)) return 'none';
+    await this.idle();
+    const t = this.talk;
+    if (t.gone) return 'none';
+    // A reply under way here is the latest there is.
+    if (t.busy) return 'older';
+    if (t.items.length || t.history.length) {
+      if (got.at === t.at) return 'same';
+      if (got.at < t.at) return 'older';
+    }
+    t.items = got.items;
+    t.history = got.history;
+    t.nextId = Math.max(0, ...got.items.map((i) => i.id)) + 1;
+    t.at = got.at;
+    // The model is told that time has passed, and what Undo would do here is not known.
+    t.resumed = got.cut ? 'cut' : 'later';
+    t.steps.clear();
+    this.paint(t);
+    this.keep(t);
+    return 'taken';
   }
 
   /** Write now what was waiting for its second to pass. */

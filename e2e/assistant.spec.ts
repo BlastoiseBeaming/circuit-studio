@@ -298,3 +298,72 @@ test('saves the conversation as a text file and as a PDF, and starts a new one o
   await panel(app, 'Assistant');
   await expect(app.locator('.chat-empty')).toBeVisible();
 });
+
+test('puts the conversation into the saved project file, and takes it from an opened one', async ({ app }) => {
+  const sent = await script(app, [
+    () => reply([{ type: 'text', text: 'About 5 mA.' }], 'end_turn'),
+    () => reply([{ type: 'text', text: 'Through R3.' }], 'end_turn'),
+  ]);
+  await demo(app);
+  await openChat(app);
+  await ask(app, 'How much current does the LED get?');
+  await expect(app.locator('.chat-msg.assistant').last()).toContainText('About 5 mA.');
+  await saved(app);
+  await kept(app, (k) => !k.busy && k.items.length === 2);
+
+  // Saved to a file, the project takes the conversation along, and the person is told that it is in there.
+  type File = { format: string; chat?: { items: { text: string }[]; history: unknown[] } };
+  const [file] = await Promise.all([app.waitForEvent('download'), menu(app, 'Save to file')]);
+  expect(file.suggestedFilename()).toBe('555_LED_blinker.circuit.json');
+  const text = readFileSync(await file.path(), 'utf8');
+  const { chat, ...design } = JSON.parse(text) as File;
+  expect(chat!.items.map((i) => i.text)).toEqual(['How much current does the LED get?', 'About 5 mA.']);
+  expect(chat!.history).toHaveLength(2);
+  // Beside it the file holds the project as it is, and never the key.
+  expect(design).toEqual(await project(app));
+  expect(text).not.toContain('test-key-not-real');
+  await expect(app.locator('.toast', { hasText: 'with the conversation with the assistant in the file' })).toBeVisible();
+
+  // It can be left out, for a file that goes to somebody else.
+  const [bare] = await Promise.all([app.waitForEvent('download'), menu(app, 'Save without the conversation')]);
+  expect(JSON.parse(readFileSync(await bare.path(), 'utf8'))).toEqual(await project(app));
+
+  // Saved from the list of projects it goes along as well.
+  await menu(app, 'Projects');
+  const list = app.getByRole('dialog', { name: 'Projects in this browser' });
+  const [listed] = await Promise.all([app.waitForEvent('download'), list.getByTitle('Save 555 LED blinker to a file').click()]);
+  expect((JSON.parse(readFileSync(await listed.path(), 'utf8')) as File).chat!.items).toHaveLength(2);
+  await list.getByRole('button', { name: 'Close' }).click();
+
+  // Where nothing of the conversation is kept (as on another computer; here after New chat), the file brings it.
+  await app.getByRole('button', { name: 'New chat' }).click();
+  await app.locator('.modal .btn.danger').click();
+  await expect(app.locator('.chat-msg')).toHaveCount(0);
+  await expect.poll(async () => Object.keys(await keptChats(app))).toEqual([]);
+  const open = async () => {
+    const [chooser] = await Promise.all([app.waitForEvent('filechooser'), menu(app, 'Open file')]);
+    await chooser.setFiles({ name: '555_LED_blinker.circuit.json', mimeType: 'application/json', buffer: Buffer.from(text) });
+  };
+  await open();
+  await expect(app.locator('.toast', { hasText: 'came along with the file' })).toBeVisible();
+  await expect(app.locator('.project-name')).toHaveText(/555/);
+  await expect(app.locator('.chat-msg')).toHaveCount(2);
+  await expect(app.locator('.chat-msg.assistant').last()).toContainText('About 5 mA.');
+
+  // The assistant goes on from it: the model gets what was said before, and is told that time has passed.
+  await ask(app, 'Through which resistor?');
+  await expect(app.locator('.chat-msg.assistant').last()).toContainText('Through R3.');
+  expect(sent[1].messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'user']);
+  expect(sent[1].messages[0].content).toBe('How much current does the LED get?');
+  expect(sent[1].messages[2].content).toMatch(/program was closed and opened again/);
+  expect(sent[1].messages[3].content).toBe('Through which resistor?');
+  await kept(app, (k) => !k.busy && k.items.some((i) => i.text === 'Through R3.'));
+
+  // By now the file is the older of the two: opening it again leaves what was said since, and says so.
+  await open();
+  await expect(app.locator('.toast', { hasText: 'older conversation' })).toBeVisible();
+  await expect(app.locator('.chat-msg')).toHaveCount(4);
+  // The file is not opened as one more project either.
+  await menu(app, 'Projects');
+  await expect(app.locator('.project-row')).toHaveCount(1);
+});

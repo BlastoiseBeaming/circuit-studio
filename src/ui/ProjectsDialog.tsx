@@ -1,6 +1,7 @@
 // The projects kept in this browser: open one, save it to a file, or delete it.
 import { useEffect, useRef, useState } from 'react';
 import { backups, vault } from '../core/browserVault';
+import { chats, withChat } from '../ai/conversations';
 import { askConfirm, downloadBlob, safeFileName, toast } from './dialogs';
 import { Icon } from './icons';
 
@@ -36,7 +37,8 @@ export function ProjectsDialog({ onOpen, onClose }: { onOpen: (id: string, name:
   const save = async (r: Row): Promise<void> => {
     const json = await vault.read(r.id).catch(() => undefined);
     if (json === undefined) toast(`"${r.name}" could not be read.`, 'error');
-    else downloadBlob(`${safeFileName(r.name)}.circuit.json`, json, 'application/json');
+    // Its conversation with the assistant goes into the file with it.
+    else downloadBlob(`${safeFileName(r.name)}.circuit.json`, withChat(json, await chats.keptOf(r.id)), 'application/json');
   };
   const remove = async (r: Row): Promise<void> => {
     if (!(await askConfirm({ title: 'Delete project', message: `"${r.name}" (${r.parts} part${r.parts === 1 ? '' : 's'}, saved ${when(r.savedAt)}) will be deleted from this browser. This cannot be undone here. ${backups.state.get().status === 'ok' ? 'Its backup copies stay under File > Backups, and files' : 'Files'} you saved yourself are not touched.`, okLabel: 'Delete', danger: true }))) return;
@@ -72,7 +74,7 @@ export function ProjectsDialog({ onOpen, onClose }: { onOpen: (id: string, name:
             ))}
           </div>
         )}
-        <p className="modal-text small">These are kept in this browser on this computer. Copies of earlier states are under File &gt; Backups. To move a project to another computer, save it to a file.</p>
+        <p className="modal-text small">These are kept in this browser on this computer. Copies of earlier states are under File &gt; Backups. To move a project to another computer, save it to a file: its conversation with the assistant goes along.</p>
         <div className="modal-actions"><button ref={close} className="btn" onClick={onClose}>Close</button></div>
       </div>
     </div>

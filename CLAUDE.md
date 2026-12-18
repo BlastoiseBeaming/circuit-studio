@@ -53,8 +53,9 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   recognised in `chip()` of `plan.ts`; switching regulators come from `findSwitchers` like everywhere else.
 - The assistant's conversations (`src/ai/conversations.ts`, rules tested without a browser; `browserChats.ts` is the
   browser side): one for each project, kept under the vault's project id in an IndexedDB database of their own
-  (`circuit-studio-chat`), never in the project file. An empty project without a record has none: what is said there
-  is held under `LOOSE` and becomes the project's once it is kept. A turn works on the `Talk` it began in
+  (`circuit-studio-chat`). A conversation is never part of `Project` (it must not get into undo or the stored
+  record); a saved file carries it beside the project under `chat` (`withChat`, `chatIn`, `chats.receive`). An empty
+  project without a record has none: what is said there is held under `LOOSE` and becomes the project's once it is kept. A turn works on the `Talk` it began in
   (`chats.push(t, ...)`, `chats.tell(t, ...)` for what goes to the model), never on `chats.current`: its project may
   leave the screen while it runs. Those calls also write to storage; `chat.ts` never has to ask for that.
 - Copper-free areas come from `keepoutAreas` (`src/core/keepout.ts`): footprints (`keepouts`, antennas) and zones with
@@ -78,8 +79,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-17. `npm test`: 840 passing,
-`npm run test:ui`: 31 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-18. `npm test`: 851 passing,
+`npm run test:ui`: 32 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -223,8 +224,17 @@ Assistant conversations kept and exported (2026-12-17, asked for by the user):
   reply, says so, and shows that project's conversation. Deleting a project deletes its conversation
   (`vault.onRemoved`). New chat asks first: it removes the conversation for good. If storage fails the chat goes on
   and the panel says that it is not being kept.
-- Not kept anywhere else: not in the `.circuit.json` file, not in the backup copies. Two tabs that both show an empty
-  new project share the one conversation held for no project; the last to write wins.
+- In the saved file too (2026-12-18, asked for by the user): File > Save to file and the save button in File >
+  Projects put the conversation into the `.circuit.json` beside the project (`chat`: what is shown and what the model
+  is sent), and a toast says so; File > Save without the conversation leaves it out. File > Open file takes it in
+  (`chats.receive`): it becomes the conversation of the opened project, and where something was said here too the one
+  said in last stays (`Talk.at`, the time something was last said, not the time of the last write). The assistant goes
+  on from it and is told that time has passed; replies that came with a file offer no Undo. Checked by tests without a
+  browser, by a click-through test (`e2e/assistant.spec.ts`), and by breaking 35 rules one at a time: all noticed in
+  the end, 5 only after tests were added.
+- Not in the backup copies. Two tabs that both show an empty new project share the one conversation held for no
+  project; the last to write wins. A file from somebody else can bring a made-up conversation, which the model would
+  then read as its own past: the toast on opening says that a conversation came along.
 - "Undo changes" under a reply is offered only while that reply is still the latest edit (`doc.undoTarget`), so never
   after a restart. Before, it was offered after any later edit and then took back that edit instead.
 - A conversation that lives on gets long: above 300 000 characters the results of actions from earlier turns are let

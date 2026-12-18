@@ -1,11 +1,11 @@
 // What is said to the assistant must still be there after the program was closed,
 // belong to the project it was said in, and never get in the way of talking.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { newProject } from '../core/project';
+import { newProject, normalizeProject } from '../core/project';
 import { sampleProject } from '../core/sample';
 import { DocStore } from '../core/store';
 import { type Backend, type ProjectInfo, type TextStorage, Vault, type VaultEnv } from '../core/vault';
-import { type ChatRecords, Chats, LOOSE, mend, type Message, slim, whole } from './conversations';
+import { chatIn, type ChatRecords, Chats, LOOSE, mend, type Message, slim, whole, withChat } from './conversations';
 
 /** Where conversations are kept: one for the whole browser, shared by every start of the program. */
 class Shelf implements ChatRecords {
@@ -518,5 +518,259 @@ describe('a long conversation', () => {
     const h = [...turn(1, 1000), ...turn(2, 200_000).slice(0, 3)];
     const out = slim(h, 100_000);
     expect(((out[6].content as { content: string }[])[0]).content).toHaveLength(200_000);
+  });
+});
+
+describe('a conversation travels in the project file', () => {
+  /** A program of its own with its own storage, and a clock that the others share. */
+  let time = 0;
+  const computer = async (key = 'p1') => {
+    const shelf = new Shelf(), c = new Chats(() => ++time);
+    c.use(shelf);
+    await c.show(key);
+    return { shelf, c };
+  };
+  beforeEach(() => { time = 0; });
+
+  it('goes into the file beside the project and comes out again, without becoming part of the project', async () => {
+    const b = new Browser();
+    const { doc, chats } = await b.start();
+    draw(doc);
+    await settle();
+    say(chats, 'Add an LED', 'Done: D1 and R1.');
+    const text = withChat(JSON.stringify(doc.get()), chats.kept(), 1);
+    const raw: unknown = JSON.parse(text);
+    // Read as a project, the file is the project it was: the conversation never gets into the design or its undo steps.
+    expect(normalizeProject(raw)).toEqual(doc.get());
+    expect(Object.keys(normalizeProject(raw))).not.toContain('chat');
+    expect(mend(chatIn(raw))).toMatchObject({ cut: false, items: [{ text: 'Add an LED' }, { text: 'Done: D1 and R1.' }], history: chats.current.history });
+    // Nothing said: the file is the project and not a character more.
+    const project = JSON.stringify(doc.get());
+    expect(withChat(project, new Chats().kept())).toBe(project);
+    expect(chatIn(JSON.parse(project))).toBeUndefined();
+    // Something else under that name is not taken for a conversation, and is not put into a file.
+    for (const chat of ['hello', 7, null, [], {}, { format: 'circuit-studio-chat' }, { format: 'other', items: [], history: [] }]) expect(chatIn({ ...doc.get(), chat })).toBeUndefined();
+    expect(withChat(project, 'not a conversation')).toBe(project);
+    expect(withChat(project, '{"format":"other","items":[],"history":[]}')).toBe(project);
+  });
+
+  it('is the conversation of the project on another computer, and stays there after a restart', async () => {
+    const a = new Browser();
+    const one = await a.start();
+    draw(one.doc);
+    await settle();
+    say(one.chats, 'Add an LED', 'Done: D1 and R1.');
+    const raw: unknown = JSON.parse(withChat(JSON.stringify(one.doc.get()), one.chats.kept()));
+
+    const b = new Browser();
+    const two = await b.start();
+    await two.vault.open(normalizeProject(raw));
+    await two.chats.idle();
+    expect(shown(two.chats)).toEqual([]);
+    expect(await two.chats.receive(chatIn(raw)!)).toBe('taken');
+    expect(shown(two.chats)).toEqual(['Add an LED', 'Done: D1 and R1.']);
+    const t = two.chats.current;
+    expect(t.key).toBe(two.vault.currentId);
+    // The model gets the conversation too, and is told that time has passed.
+    expect(t.history).toEqual(one.chats.current.history);
+    expect(t.resumed).toBe('later');
+    // New messages are numbered on, and it is in storage under the project it came with.
+    expect(two.chats.push(t, { role: 'user', text: 'And a button' })).toBe(3);
+    await two.chats.flush();
+    expect(b.shelf.items(two.vault.currentId)).toEqual(['Add an LED', 'Done: D1 and R1.', 'And a button']);
+    const again = await b.start(two.tab);
+    expect(again.vault.currentId).toBe(two.vault.currentId);
+    expect(shown(again.chats)).toEqual(['Add an LED', 'Done: D1 and R1.', 'And a button']);
+  });
+
+  it('offers no Undo for the replies that came with a file', async () => {
+    const { c: b } = await computer();
+    say(b, 'Hello', 'Hi.');
+    b.current.steps.set(2, newProject());
+    const { c: a } = await computer();
+    say(a, 'Add an LED', 'Done.');
+    // What Undo would take back here has nothing to do with the replies of the other conversation.
+    expect(await b.receive(a.kept()!)).toBe('taken');
+    expect(shown(b)).toEqual(['Add an LED', 'Done.']);
+    expect(b.current.steps.size).toBe(0);
+  });
+
+  it('lets the later of two conversations stay when something was said here too', async () => {
+    const { c: here, shelf } = await computer();
+    say(here, 'one', 'first answer');
+    await here.flush();
+    const early = here.kept()!;
+    // The very same conversation again changes nothing, and writes nothing.
+    let writes = shelf.writes;
+    expect(await here.receive(early)).toBe('same');
+    await here.flush();
+    expect(shelf.writes).toBe(writes);
+    say(here, 'two', 'second answer');
+    await here.flush();
+    const late = here.kept()!;
+    // An older copy in a file does not replace what was said since.
+    writes = shelf.writes;
+    expect(await here.receive(early)).toBe('older');
+    expect(shown(here)).toEqual(['one', 'first answer', 'two', 'second answer']);
+    await here.flush();
+    expect(shelf.items('p1')).toEqual(['one', 'first answer', 'two', 'second answer']);
+    expect(shelf.writes).toBe(writes);
+
+    // On the computer that only has the early one, the file with more in it takes its place, in storage too.
+    const { c: there, shelf: other } = await computer();
+    expect(await there.receive(early)).toBe('taken');
+    expect(await there.receive(late)).toBe('taken');
+    expect(shown(there)).toEqual(['one', 'first answer', 'two', 'second answer']);
+    await there.flush();
+    expect(other.items('p1')).toEqual(['one', 'first answer', 'two', 'second answer']);
+    expect(await there.receive(early)).toBe('older');
+    expect(await there.receive(late)).toBe('same');
+  });
+
+  it('counts when something was last said, not when it was last written', async () => {
+    const { c: first, shelf } = await computer();
+    say(first, 'one', 'first answer');
+    const early = first.kept()!;
+    // The window is closed in the middle of a reply; what there is was written as it came.
+    first.work(first.current, true, 'Thinking…');
+    await first.flush();
+    // Meanwhile the conversation goes on from the file on another computer.
+    const { c: there } = await computer();
+    await there.receive(early);
+    say(there, 'two', 'second answer');
+    const late = there.kept()!;
+    // Much later the first program starts again and puts its cut-off conversation right, which writes it anew.
+    time = 1000;
+    const again = new Chats(() => ++time);
+    again.use(shelf);
+    await again.show('p1');
+    await again.flush();
+    expect(again.current.resumed).toBe('cut');
+    // That did not make it the later one: the file from the other computer holds more, and is taken.
+    expect(await again.receive(late)).toBe('taken');
+    expect(shown(again)).toEqual(['one', 'first answer', 'two', 'second answer']);
+    // Nor does reading it back and showing it move its time: the same file again is the same conversation.
+    const third = new Chats(() => ++time);
+    third.use(shelf);
+    await again.flush();
+    await third.show('p1');
+    expect(await third.receive(late)).toBe('same');
+  });
+
+  it('moves its time on with everything that is said, and with nothing else', async () => {
+    const { c } = await computer();
+    const t = c.current, at = () => mend(c.kept())!.at;
+    c.push(t, { role: 'user', text: 'one' });
+    const first = at();
+    expect(first).toBeGreaterThan(0);
+    // A reply growing word by word, and what goes to the model, are things said as well.
+    c.patch(t, 1, (m) => ({ ...m, text: 'one more' }));
+    const second = at();
+    expect(second).toBeGreaterThan(first);
+    c.tell(t, { role: 'user', content: 'one more' });
+    const third = at();
+    expect(third).toBeGreaterThan(second);
+    // Saying what it is doing, or writing it once more, is not.
+    c.work(t, true, 'Thinking…');
+    c.work(t, false, '');
+    c.keep(t);
+    await c.flush();
+    expect(at()).toBe(third);
+  });
+
+  it('waits for the conversation kept here before it decides which one stays', async () => {
+    const { c: a } = await computer();
+    say(a, 'one', 'first answer');
+    const early = a.kept()!;
+    say(a, 'two', 'second answer');
+    const late = a.kept()!;
+    // The file is opened and its conversation handed over while the one kept here is still being fetched.
+    const shelf = new Shelf();
+    const empty = new Chats(() => ++time);
+    empty.use(shelf);
+    void empty.show('p1');
+    expect(empty.state.get().loading).toBe(true);
+    expect(await empty.receive(early)).toBe('taken');
+    expect(shown(empty)).toEqual(['one', 'first answer']);
+    // Where a later one is kept, that one is on screen in the end, not the one from the file.
+    shelf.map.set('p2', late);
+    const full = new Chats(() => ++time);
+    full.use(shelf);
+    void full.show('p2');
+    expect(await full.receive(early)).toBe('older');
+    expect(shown(full)).toEqual(['one', 'first answer', 'two', 'second answer']);
+  });
+
+  it('can still be put into a file when the browser does not store it', async () => {
+    const { c, shelf } = await computer();
+    shelf.fail = Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+    say(c, 'Hello', 'Hi.');
+    await c.flush();
+    expect(c.state.get().unkept).not.toBe('');
+    expect(mend(await c.keptOf('p1'))!.items.map((i) => i.text)).toEqual(['Hello', 'Hi.']);
+    expect(mend(c.kept())!.items).toHaveLength(2);
+  });
+
+  it('takes nothing while a reply is under way here, and nothing that is not a conversation', async () => {
+    const { c: a } = await computer();
+    say(a, 'Add an LED', 'Done.');
+    const { c: b, shelf } = await computer();
+    for (const junk of ['', 'not json', '{"hello":1}', 'null', '{"format":"circuit-studio-chat","version":1,"savedAt":5,"busy":false,"items":[],"history":[]}']) expect(await b.receive(junk)).toBe('none');
+    expect(shown(b)).toEqual([]);
+    say(b, 'Hello', 'Hi.');
+    b.work(b.current, true, 'Thinking…');
+    time = 500;
+    say(a, 'And a button', 'Done too.');
+    expect(await b.receive(a.kept()!)).toBe('older');
+    expect(shown(b)).toEqual(['Hello', 'Hi.']);
+    expect(b.state.get().busy).toBe(true);
+    await b.flush();
+    expect(shelf.items('p1')).toEqual(['Hello', 'Hi.']);
+  });
+
+  it('comes in mended when the file was saved in the middle of a reply', async () => {
+    const { c: a } = await computer();
+    say(a, 'Hello', 'Hi.');
+    const t = a.current;
+    a.push(t, { role: 'user', text: 'Add a regulator' });
+    a.tell(t, { role: 'user', content: 'Add a regulator' }, { role: 'assistant', content: [{ type: 'tool_use', id: 'x', name: 'get_design', input: {} }] });
+    a.push(t, { role: 'assistant', text: 'I will add it.', tools: [{ id: 'x', label: 'Reading the design', status: 'running' }] });
+    a.work(t, true, 'Reading the design…');
+    const { c: b } = await computer();
+    expect(await b.receive(a.kept()!)).toBe('taken');
+    const s = b.state.get();
+    expect(s.busy).toBe(false);
+    expect(s.items.map((i) => i.role)).toEqual(['user', 'assistant', 'user', 'assistant', 'notice']);
+    expect(s.items[3].tools).toMatchObject([{ id: 'x', status: 'error' }]);
+    // The model is not sent an action without its result, and is told the reply was cut off.
+    expect(b.current.history).toEqual(whole(b.current.history));
+    expect(b.current.history).toHaveLength(3);
+    expect(b.current.resumed).toBe('cut');
+  });
+
+  it('gives the conversation of a project that is not on screen, and the latest words of the one that is', async () => {
+    const b = new Browser();
+    const { vault, chats } = await b.start();
+    await vault.open(named('A'));
+    await chats.idle();
+    const idA = vault.currentId;
+    say(chats, 'In A', 'Yes, in A.');
+    chats.push(chats.current, { role: 'user', text: 'Not yet written' });
+    // Asked for at once, before the second in which it would be written has passed.
+    expect(mend(await chats.keptOf(idA))!.items.map((i) => i.text)).toEqual(['In A', 'Yes, in A.', 'Not yet written']);
+    await vault.open(named('B'));
+    await chats.idle();
+    expect(shown(chats)).toEqual([]);
+    expect(await chats.keptOf(vault.currentId)).toBeUndefined();
+    expect(mend(await chats.keptOf(idA))!.items).toHaveLength(3);
+    // A program that never had it on screen reads it from storage.
+    const other = new Chats();
+    other.use(b.shelf);
+    expect(mend(await other.keptOf(idA))!.items).toHaveLength(3);
+    expect(await other.keptOf('nobody')).toBeUndefined();
+    b.shelf.map.set('junk', 'not a conversation');
+    expect(await other.keptOf('junk')).toBeUndefined();
+    b.shelf.fail = new Error('the database is damaged');
+    expect(await other.keptOf(idA)).toBeUndefined();
   });
 });

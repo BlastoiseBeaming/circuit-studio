@@ -36,8 +36,9 @@ npm run dev
 Then open http://127.0.0.1:5173. On Windows, `start.cmd` does both and opens the browser.
 
 Projects are kept in the browser you work in. `File > Save` writes one `.circuit.json` file that holds
-the whole design and opens on any computer that runs the program. The conversation with the assistant
-is not in that file: use Export in the assistant panel to take it along.
+the whole design, with the conversation with the assistant beside it, and opens on any computer that
+runs the program. `File > Save without the conversation` leaves the conversation out, for a file you
+hand to somebody else.
 
 ## Before you rely on it
 

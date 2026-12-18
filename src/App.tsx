@@ -7,6 +7,7 @@ import { vault } from './core/browserVault';
 import { isBlank } from './core/vault';
 import type { Project } from './core/types';
 import { sampleProject } from './core/sample';
+import { chatIn, chats, withChat } from './ai/conversations';
 import { SchematicEditor } from './schematic/SchematicEditor';
 import { LibraryPanel } from './ui/LibraryPanel';
 import { PartEditorHost } from './ui/PartEditor';
@@ -70,13 +71,14 @@ async function mayLeave(): Promise<boolean> {
   });
 }
 
-/** Show another project. The one that was open stays in the browser, and the message says so. */
-async function show(p: Project, said: string): Promise<void> {
-  if (!(await mayLeave())) return;
+/** Show another project. The one that was open stays in the browser, and the message says so. False when the person stayed. */
+async function show(p: Project, said: string): Promise<boolean> {
+  if (!(await mayLeave())) return false;
   const before = doc.get(), kept = !isBlank(before) && !vault.unsaved;
   await vault.open(p);
   ui.patch({ ...FRESH_VIEW, sheetId: doc.get().sheets[0].id });
   toast(kept ? `${said} "${before.name}" is kept under File > Projects.` : said, 'ok');
+  return true;
 }
 
 const FRESH_VIEW = { selection: [], highlightNet: null, schTool: 'select', placing: null, pcbTool: 'select', drc: [] } as const satisfies Partial<ReturnType<typeof ui.get>>;
@@ -85,13 +87,20 @@ async function openProject(): Promise<void> {
   const file = await pickFile('.json,.circuit,application/json');
   if (!file) return;
   let p: Project;
+  let talk: string | undefined;
   try {
-    p = normalizeProject(JSON.parse(await file.text()));
+    const raw: unknown = JSON.parse(await file.text());
+    p = normalizeProject(raw);
+    // A file saved here carries the conversation with the assistant beside the project.
+    talk = chatIn(raw);
   } catch (err) {
     toast(`Could not open that file: ${err instanceof Error ? err.message : String(err)}`, 'error');
     return;
   }
-  await show(p, `Opened ${p.name}.`);
+  if (!(await show(p, `Opened ${p.name}.`)) || !talk) return;
+  const took = await chats.receive(talk);
+  if (took === 'taken') toast('The conversation with the assistant came along with the file.', 'ok');
+  else if (took === 'older') toast('The file holds an older conversation with the assistant than the one kept here, so the one here stays.', 'info');
 }
 
 /** Open a project that is kept in this browser. */
@@ -120,9 +129,14 @@ async function openCopy(json: string, when: string): Promise<boolean> {
   return true;
 }
 
-function saveProject(): void {
+/** Write the project to a file, and with it the conversation with the assistant unless told to leave it out. */
+async function saveProject(talk = true): Promise<void> {
+  if (talk) await chats.idle();
   const p = doc.get();
-  downloadBlob(`${safeFileName(p.name)}.circuit.json`, serializeProject(p), 'application/json');
+  const kept = talk ? chats.kept() : undefined;
+  downloadBlob(`${safeFileName(p.name)}.circuit.json`, withChat(serializeProject(p), kept, 1), 'application/json');
+  // Whoever gets the file can read it, so it is said.
+  if (kept) toast('Saved, with the conversation with the assistant in the file. File > Save without the conversation leaves it out.', 'ok');
 }
 
 function FileMenu() {
@@ -130,6 +144,7 @@ function FileMenu() {
   const [projects, setProjects] = useState(false);
   const [copies, setCopies] = useState(false);
   const [printing, setPrinting] = useState(false);
+  const talked = useStore(chats.state, (s) => s.items.length > 0);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'p') return;
@@ -161,7 +176,8 @@ function FileMenu() {
           {item('Backups…', 'undo', () => setCopies(true))}
           <div className="menu-sep" />
           {item('Open file…', 'folder', () => void openProject(), 'Ctrl+O')}
-          {item('Save to file', 'save', saveProject, 'Ctrl+S')}
+          {item('Save to file', 'save', () => void saveProject(), 'Ctrl+S')}
+          {talked && item('Save without the conversation', 'save', () => void saveProject(false))}
           {item('Print or save as PDF…', 'print', () => setPrinting(true), 'Ctrl+P')}
           <div className="menu-sep" />
           {item('Load demo: 555 blinker', 'play', () => void show(sampleProject(), 'Loaded the demo.').then(() => ui.patch({ view: 'schematic' })))}
@@ -197,7 +213,7 @@ export function App() {
       const behind = !!document.querySelector('.modal-backdrop');
       if (k === 's') {
         e.preventDefault();
-        saveProject();
+        void saveProject();
       } else if (k === 'o') {
         e.preventDefault();
         void openProject();
