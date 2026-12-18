@@ -256,10 +256,17 @@ Known gaps / next:
   made from datasheet figures; none was compared with a measurement or with the maker's own model. A cross-check
   against ngspice would need a download (ask the user first).
 - Digi-Key / Mouser providers (need the user's API keys); desktop packaging
-- Decided by the user on 2026-12-06: this software is for their OWN USE ONLY, not to be shared or
-  published. That is why the EasyEDA-based part import and the verbatim fixtures in
-  `src/parts/fixtures/` are kept as they are. EasyEDA's API responses carry a licence notice (library
-  copyright, attribution to "JLCEDA/EasyEDA Official Library", use "in JLCEDA/EasyEDA"); if the user
-  ever decides to share the project, raise this again before anything is published.
+- The repository is PUBLIC since 2026-12-17 (the user's decision; until then it was for their own use
+  only). A push publishes: nothing private, no keys, no boards or project files. The user does not
+  sell the software.
+- EasyEDA's part data (the import, and the verbatim files in `src/parts/fixtures/`) carries a notice
+  in its `license` field: the library belongs to JLCEDA/EasyEDA; whoever shows or passes on its data
+  must name the source prominently as "JLCEDA/EasyEDA Official Library" with links to easyeda.com and
+  lceda.cn, and must not remove that; commercial circuit designs are allowed "when used in
+  JLCEDA/EasyEDA". The user chose to keep the data and give the credit: `README.md`, the note in the
+  fixtures folder, and `LibraryCredit` (`src/parts/Credit.tsx`) in the Parts panel and in the
+  properties of a part with `source: 'easyeda'` (`e2e/parts.spec.ts` checks it). Keep the fixture
+  files unchanged and the credit wherever such data shows up. The notice asks for the credit; it is
+  not a licence that says copies may be handed on, and EasyEDA's terms of use were not read.
 
 User preference: if plan usage runs out, pause and resume on the same model (do not switch models).

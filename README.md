@@ -1,0 +1,60 @@
+# Circuit Studio
+
+A program for designing electronics in the browser: draw the schematic, try the circuit out, lay out
+the board, look at it in 3D and write the files a board manufacturer needs.
+
+It is a personal project, shared as it is.
+
+## What it does
+
+- **Schematic**: place parts, wire them, name nets, several sheets, an electrical rule check, and a
+  button that arranges a sheet and draws its wires.
+- **Simulation**: works out supplies, loads and input signals from the schematic and shows voltages
+  and currents over time or by frequency. Passive parts, diodes, transistors, regulators, the 555,
+  op-amps and a few named chips are modelled.
+- **Board**: placement, 45 degree routing with vias, copper pours, any outline (drawn or from DXF),
+  a design rule check, automatic placement and routing.
+- **3D**: the assembled board, exported as STEP, GLB, STL or OBJ.
+- **Fabrication**: Gerber, drill file, parts list, placement file, and a KiCad board file (that one
+  has not been opened in KiCad itself yet).
+- **Real parts**: search the JLCPCB / LCSC catalogue with stock and price, and import a part's own
+  symbol and footprint.
+- **Assistant**: a chat that can draw circuits and lay out boards with the program's own tools. It
+  needs your own Anthropic API key, which stays in your browser and is billed to your account.
+- **Printing**: schematic sheets, the board to scale and the parts list as PDF.
+
+## Running it
+
+You need [Node.js](https://nodejs.org) 22.12 or newer.
+
+```
+npm install
+npm run dev
+```
+
+Then open http://127.0.0.1:5173. On Windows, `start.cmd` does both and opens the browser.
+
+Projects are kept in the browser you work in. `File > Save` writes one `.circuit.json` file that holds
+the whole design and opens on any computer that runs the program.
+
+## Before you rely on it
+
+The program checks its own work with tests (`npm test`, `npm run test:ui`), but no board designed with
+it has been manufactured yet. Treat what it produces as a first draft: check pinouts, ratings and
+footprints against the datasheets, and look at the fabrication files in your manufacturer's viewer
+before ordering. Simulation results are for typical parts and say nothing about what the board adds.
+There is no warranty of any kind.
+
+## Credits
+
+- **Part symbols, footprints and 3D models**: what the program imports for a part number, and the part
+  files in `src/parts/fixtures/` that the tests use, come from the **JLCEDA/EasyEDA Official Library**.
+  The copyright and related rights of that library belong to JLCEDA/EasyEDA.
+  [easyeda.com](https://easyeda.com) · [lceda.cn](https://lceda.cn/)
+- **Part search, stock and prices**: the community [jlcsearch](https://jlcsearch.tscircuit.com) service
+  ([source](https://github.com/tscircuit/jlcsearch)), which serves the JLCPCB / LCSC catalogue.
+- **Built with**: React, three.js, clipper-lib, immer, fflate and the Anthropic SDK. The tests also use
+  tracespace's Gerber parser and occt-import-js.
+
+Circuit Studio is not affiliated with or endorsed by JLCPCB, LCSC, EasyEDA, Anthropic, KiCad or
+Autodesk.

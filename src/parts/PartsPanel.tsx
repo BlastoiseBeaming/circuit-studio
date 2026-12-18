@@ -9,6 +9,7 @@ import { toast } from '../ui/dialogs';
 import { Icon } from '../ui/icons';
 import { jlcProvider } from './jlcsearch';
 import { fetchLcscPart } from './easyeda';
+import { LibraryCredit } from './Credit';
 import type { PartResult } from './types';
 
 function packageHint(footprintId: string | undefined): string {
@@ -169,7 +170,10 @@ export function PartsPanel() {
           </div>
         ))}
       </div>
-      <div className="parts-foot muted small">Data from the community jlcsearch service and EasyEDA's part library. Imported footprints are converted automatically: check the pads against the datasheet before ordering.</div>
+      <div className="parts-foot muted small">
+        <LibraryCredit what="Symbols, footprints and 3D models of imported parts" /> Search, stock and prices: the community jlcsearch service.
+        Imported footprints are converted automatically: check the pads against the datasheet before ordering.
+      </div>
     </div>
   );
 }

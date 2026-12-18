@@ -12,6 +12,7 @@ import { zoneFills } from '../core/zones';
 import { allFootprints, embedDefs, findFootprint, findSymbol, libraryDevices } from '../library';
 import { moveItems, moveOfPart, moveWithTracks } from '../pcb/follow';
 import { importDxfOutline } from '../pcb/importOutline';
+import { LibraryCredit } from '../parts/Credit';
 import { reconnect } from '../pcb/reconnect';
 import { toast } from './dialogs';
 import { Icon } from './icons';
@@ -208,6 +209,9 @@ function SchematicProps() {
           })} />
         </Field>
         {fp && <div className="muted small">{fp.description}</div>}
+        {(sym?.source === 'easyeda' || fp?.source === 'easyeda') && (
+          <div className="muted small"><LibraryCredit what={sym?.source !== 'easyeda' ? 'Footprint' : fp?.source !== 'easyeda' ? 'Symbol' : 'Symbol and footprint'} /></div>
+        )}
         <button className="btn small" onClick={() => editPlaced(c.id)} title="Change the pins or the pads of this part. The library's own version stays as it is"><Icon name="edit" size={14} /> {sym?.source === 'custom' ? 'Edit this part…' : 'Make my own version…'}</button>
         <div className="props-sub">Real part</div>
         <PartCard part={c.part} onClear={() => edit(c.id, (x) => { delete x.part; })} />
@@ -464,6 +468,7 @@ function BoardProps() {
       <div className="props">
         <div className="props-head">{c.ref} <span className="muted">{c.value}</span></div>
         <div className="muted small">{fp?.description ?? c.footprintId}</div>
+        {fp?.source === 'easyeda' && <div className="muted small"><LibraryCredit what="Footprint" /></div>}
         <div className="grid2">
           <Field label="X"><NumInput value={c.x} step={0.25} onCommit={(v) => move({ x: v })} /></Field>
           <Field label="Y"><NumInput value={c.y} step={0.25} onCommit={(v) => move({ y: v })} /></Field>

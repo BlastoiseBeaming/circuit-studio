@@ -111,3 +111,36 @@ test('makes an own version of a placed part without touching the circuit', async
   const nets = (q: typeof p) => q.board.components.map((c) => [c.ref, c.padNets]);
   expect(nets(await project(app))).toEqual(nets(before));
 });
+
+// The supplier's library asks to be named wherever its drawings are shown.
+test('names the library that imported part drawings come from', async ({ app }) => {
+  const NAME = 'JLCEDA/EasyEDA Official Library';
+  const linked = async (where: import('@playwright/test').Locator) => {
+    await expect(where).toContainText(NAME);
+    for (const url of ['https://easyeda.com', 'https://lceda.cn/']) await expect(where.locator(`a[href="${url}"]`)).toBeVisible();
+  };
+  await panel(app, 'Parts');
+  await linked(app.locator('.parts-foot'));
+
+  // A part whose drawings came from there says so when it is selected, on the sheet and on the board.
+  await demo(app);
+  await panel(app, 'Properties');
+  const u = (await project(app)).sheets[0].components.find((c) => c.ref === 'U1')!;
+  await clickAt(app, u.x, u.y);
+  await expect(app.getByRole('button', { name: 'Make my own version' })).toBeVisible();
+  await expect(app.locator('.props .library-credit')).toHaveCount(0);
+  await app.evaluate(({ symbolId, footprintId }) => {
+    const { doc } = (window as unknown as { __circuit: { doc: { update(fn: (d: import('../src/core/types').Project) => void): void } } }).__circuit;
+    doc.update((d) => {
+      d.symbols[symbolId].source = 'easyeda';
+      d.footprints[footprintId].source = 'easyeda';
+    });
+  }, { symbolId: u.symbolId, footprintId: u.footprintId! });
+  await linked(app.locator('.props .library-credit'));
+  await expect(app.locator('.props .library-credit')).toContainText('Symbol and footprint:');
+  await tab(app, 'PCB');
+  const b = (await project(app)).board.components.find((c) => c.ref === 'U1')!;
+  await clickAt(app, b.x, b.y);
+  await linked(app.locator('.props .library-credit'));
+  await expect(app.locator('.props .library-credit')).toContainText('Footprint:');
+});
