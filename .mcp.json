@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "circuit-studio": {
+      "command": "node",
+      "args": ["${CLAUDE_PROJECT_DIR:-.}/server/mcp.mjs"]
+    }
+  }
+}

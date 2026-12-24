@@ -1,0 +1,1133 @@
+{
+ "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs.\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports. Never present a board with open connections as finished.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
+ "tools": [
+  {
+   "name": "app_status",
+   "description": "Whether Circuit Studio is open on this computer, which projects its tabs show, and which of them these tools work on. Call it first.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "use_project",
+   "description": "Choose which open project the tools work on, by name, when more than one tab of Circuit Studio is open. Without it they work on the tab the person looked at last.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Name of the project, as app_status lists it"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "new_project",
+   "description": "Start a new, empty project in the tab being worked in. The project that was open there is kept and stays listed under File > Projects in the app.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Name for the new project"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "show_view",
+   "description": "Bring a page of the app to the front, so that the person sees what was done: the schematic, the simulation, the board (pcb), the 3D view or the fabrication files.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "view": {
+      "type": "string",
+      "enum": [
+       "schematic",
+       "simulation",
+       "pcb",
+       "3d",
+       "fabrication"
+      ],
+      "description": "Which page"
+     }
+    },
+    "required": [
+     "view"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "get_design",
+   "description": "Read the current design: every component (reference, value, footprint, chosen supplier part), every net with the pins on it, the open electrical-rule problems, and the board status. Call this before making changes and whenever you need to know what exists.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "search_library",
+   "description": "Search the built-in parts library (generic resistors, capacitors, diodes, transistors, regulators, connectors, common ICs). Returns device ids to pass to add_component, with their pins and available footprints. Use search_parts instead when you need a specific real, orderable part.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string",
+      "description": "Words to look for, e.g. \"resistor\", \"ldo regulator\", \"connector 1x4\". Empty lists everything."
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "get_pins",
+   "description": "List the pins (number, name, electrical type) of a placed component (by reference, e.g. \"U1\") or of a library device (by device id). Always read the real pin numbers with this before connecting an IC; never rely on memory for pin numbers.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "Reference designator of a placed component"
+     },
+     "device": {
+      "type": "string",
+      "description": "Library device id from search_library"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "add_component",
+   "description": "Place a component on the schematic. Give either a library device id (from search_library) or an LCSC part number (from search_parts), which imports that exact part's symbol and footprint. Returns the reference assigned and the pin list. The part is placed in free space; connect it with connect.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "device": {
+      "type": "string",
+      "description": "Library device id, e.g. \"R\", \"C\", \"LED\", \"Conn_01x04\""
+     },
+     "lcsc": {
+      "type": "string",
+      "description": "LCSC part number, e.g. \"C2040\", to import a real part with its own symbol and footprint"
+     },
+     "value": {
+      "type": "string",
+      "description": "Value or part name shown on the schematic, e.g. \"10k\", \"100n\", \"AO3400\""
+     },
+     "footprint": {
+      "type": "string",
+      "description": "Footprint id to use instead of the default, e.g. \"R_0805\""
+     },
+     "ref": {
+      "type": "string",
+      "description": "Reference designator to use instead of the next free one"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "connect",
+   "description": "Connect pins to a named net. Each pin gets a short wire stub ending in a net label (or a power symbol for supply rails such as GND, +3V3, +5V, VBUS). All pins and labels sharing a net name are electrically connected. Pins are written REF.PIN using the pin NUMBER, e.g. \"U1.8\", \"R3.1\".",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "net": {
+      "type": "string",
+      "description": "Net name, e.g. \"GND\", \"+3V3\", \"SDA\", \"LED1_A\""
+     },
+     "pins": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Pins to put on this net, e.g. [\"U1.4\", \"C2.1\"]"
+     }
+    },
+    "required": [
+     "net",
+     "pins"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "disconnect",
+   "description": "Remove the wiring attached to the given pins (the stub and its label or power symbol), leaving the pins unconnected.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "pins": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Pins as REF.PIN"
+     }
+    },
+    "required": [
+     "pins"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "mark_no_connect",
+   "description": "Put a no-connect flag on pins that are intentionally left unused, which silences the unconnected-pin warning for them.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "pins": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Pins as REF.PIN"
+     }
+    },
+    "required": [
+     "pins"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "use_sheet",
+   "description": "Switch to a schematic sheet by name, creating it if there is none. Everything placed afterwards goes on that sheet. Nets with the same name are one net on all sheets, so nothing else is needed to connect them. Worth it for larger designs, for example one sheet for power and one for the microcontroller; a small circuit belongs on one sheet.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Sheet name, e.g. \"Power\""
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "edit_component",
+   "description": "Change a placed component's value, footprint or reference designator.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "Component to change"
+     },
+     "value": {
+      "type": "string",
+      "description": "New value"
+     },
+     "footprint": {
+      "type": "string",
+      "description": "New footprint id"
+     },
+     "new_ref": {
+      "type": "string",
+      "description": "New reference designator"
+     }
+    },
+    "required": [
+     "ref"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "remove_component",
+   "description": "Delete a component and the wiring stubs on its pins.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "Reference designator"
+     }
+    },
+    "required": [
+     "ref"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "list_blocks",
+   "description": "List the ready-made, verified sub-circuits (for example the complete RP2040 minimal system, or a regulator with its capacitors) and their parameters. Prefer a block over building the same circuit part by part.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "place_block",
+   "description": "Place a ready-made sub-circuit from list_blocks. Returns the components created, the nets it exposes and usage notes to pass on to the user.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "block": {
+      "type": "string",
+      "description": "Block id from list_blocks"
+     },
+     "params": {
+      "type": "object",
+      "description": "Block parameters as strings; omitted ones use their defaults",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "block"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "search_parts",
+   "description": "Search the JLCPCB / LCSC catalogue for real, orderable parts. Returns LCSC number, manufacturer part number, description, package, stock, unit price in USD and whether it is a JLCPCB \"basic\" part (no extra assembly fee). Use the LCSC number with add_component or assign_part.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string",
+      "description": "What to look for, e.g. \"10k 0603 1%\", \"TPS563201\", \"USB-C receptacle 16P\""
+     },
+     "package": {
+      "type": "string",
+      "description": "Package filter, e.g. \"0603\", \"SOT-23-6\""
+     },
+     "basic_only": {
+      "type": "boolean",
+      "description": "Only JLCPCB basic parts"
+     },
+     "limit": {
+      "type": "number",
+      "description": "Maximum results, default 8"
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "assign_part",
+   "description": "Attach a real supplier part (by LCSC number) to an already-placed component, so it appears in the bill of materials. Does not change the symbol or footprint: check that the part's package matches the footprint.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "Component reference"
+     },
+     "lcsc": {
+      "type": "string",
+      "description": "LCSC part number, e.g. \"C25804\""
+     }
+    },
+    "required": [
+     "ref",
+     "lcsc"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "choose_parts",
+   "description": "Give every generic chip resistor, ceramic capacitor and single-colour chip LED a real, orderable LCSC part by value, package and (for capacitors) voltage rating, preferring JLCPCB basic parts with plenty in stock. Parts that already have a supplier part are left alone unless named in refs. Returns what was chosen, what to check, and which parts it cannot decide (chips, connectors, inductors, crystals, electrolytics): choose those with search_parts and assign_part. Use it once the values are final.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "refs": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Only these parts (optional)"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "calculate",
+   "description": "Exact component-value arithmetic, so values are computed rather than estimated. kind \"standard_value\": nearest E-series value to `value`. kind \"feedback_divider\": resistor pair for a regulator feedback pin given `vout` and `vref` (Vout = Vref x (1 + Rtop / Rbottom)). kind \"led_resistor\": series resistor for `supply` volts, forward voltage `vf` and `current_ma`. kind \"rc\": time constant and -3 dB frequency for `r` ohms and `c` farads. kind \"track_width\": copper track width needed for `current_a` amps (IPC-2221, outer layer, 1 oz copper, 10 C rise unless given).",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "kind": {
+      "type": "string",
+      "enum": [
+       "standard_value",
+       "feedback_divider",
+       "led_resistor",
+       "rc",
+       "track_width"
+      ]
+     },
+     "value": {
+      "type": "number",
+      "description": "standard_value: the target value"
+     },
+     "series": {
+      "type": "string",
+      "enum": [
+       "E12",
+       "E24",
+       "E96"
+      ],
+      "description": "Preferred-number series, default E24 (E96 for feedback dividers)"
+     },
+     "vout": {
+      "type": "number",
+      "description": "feedback_divider: wanted output voltage"
+     },
+     "vref": {
+      "type": "number",
+      "description": "feedback_divider: reference (feedback pin) voltage from the datasheet"
+     },
+     "supply": {
+      "type": "number",
+      "description": "led_resistor: supply voltage"
+     },
+     "vf": {
+      "type": "number",
+      "description": "led_resistor: LED forward voltage"
+     },
+     "current_ma": {
+      "type": "number",
+      "description": "led_resistor: LED current in mA"
+     },
+     "r": {
+      "type": "number",
+      "description": "rc: resistance in ohms"
+     },
+     "c": {
+      "type": "number",
+      "description": "rc: capacitance in farads"
+     },
+     "current_a": {
+      "type": "number",
+      "description": "track_width: current in amps"
+     },
+     "temp_rise_c": {
+      "type": "number",
+      "description": "track_width: allowed temperature rise in degrees C, default 10"
+     },
+     "copper_oz": {
+      "type": "number",
+      "description": "track_width: copper weight in oz, default 1"
+     }
+    },
+    "required": [
+     "kind"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "arrange_schematic",
+   "description": "Arrange the parts you added in this turn and draw the wires between them, so that the schematic reads like one drawn by hand: related parts together, supplies up, grounds down, neighbours joined by wires, and names kept for grounds, the supplies of big chips and connections between separate blocks. It changes no connection. This happens by itself when you finish, so call it only to see the result before going on, or with everything: true when the person asks to tidy, arrange or wire the whole sheet (that moves their own parts too).",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "everything": {
+      "type": "boolean",
+      "description": "Rearrange the whole sheet, including parts that were there before. Default false."
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "run_checks",
+   "description": "Run the electrical rule check on the schematic and return the problems found. Run this after making changes and fix what you caused.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "simulate",
+   "description": "Simulate the schematic and report what happens: whether every supply reaches its voltage and how fast, ripple, overshoot, what each supply has to deliver, LED currents, parts that get more voltage, current or heat than they stand, how fast oscillators run. Everything is worked out from the circuit (supplies from net names such as +5V and from connectors, loads from stated net currents and from the chips, signals for inputs nothing drives), so call it without arguments first and read \"assumed\" in the answer; give arguments only to correct an assumption or to try a case, such as unplugging a supply or a load that jumps. It knows resistors, capacitors, inductors, beads, diodes, LEDs, Zener diodes, transistors and MOSFETs, linear regulators, switching regulators built round a chip with an inductor, the 555, op-amps and comparators, TPS2121, TP4056 and DRV8833. Microcontrollers, sensors, memories and other chips only draw current; their pins do nothing. Crystals do not oscillate. Parts follow typical datasheet figures, and the board (track resistance, noise from the layout) is not part of it: it shows how the circuit as drawn ought to behave, not that a built board will. The settings you give are kept, so the person sees the same case on the Simulation page.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "duration_ms": {
+      "type": "number",
+      "description": "How long to simulate, in milliseconds. Leave out to let it choose: long enough for start-up and a few periods of whatever repeats."
+     },
+     "start": {
+      "type": "string",
+      "enum": [
+       "off",
+       "settled"
+      ],
+      "description": "\"off\" (default): everything discharged, supplies come on at the start. \"settled\": begin when the circuit has settled, to look at an event."
+     },
+     "supplies": {
+      "type": "array",
+      "description": "Supplies from outside, to correct what was assumed or to unplug one",
+      "items": {
+       "type": "object",
+       "properties": {
+        "net": {
+         "type": "string",
+         "description": "Net the supply feeds"
+        },
+        "volts": {
+         "type": "number",
+         "description": "Its voltage"
+        },
+        "off": {
+         "type": "boolean",
+         "description": "Not connected at all"
+        },
+        "unplug_at_ms": {
+         "type": "number",
+         "description": "Moment it is unplugged"
+        }
+       },
+       "required": [
+        "net"
+       ],
+       "additionalProperties": false
+      }
+     },
+     "loads": {
+      "type": "array",
+      "description": "Current drawn from nets by whatever is connected there",
+      "items": {
+       "type": "object",
+       "properties": {
+        "net": {
+         "type": "string",
+         "description": "Net the current is drawn from"
+        },
+        "amps": {
+         "type": "number",
+         "description": "Current drawn"
+        },
+        "then_amps": {
+         "type": "number",
+         "description": "Current drawn later on"
+        },
+        "from_ms": {
+         "type": "number",
+         "description": "Moment it changes to then_amps"
+        }
+       },
+       "required": [
+        "net",
+        "amps"
+       ],
+       "additionalProperties": false
+      }
+     },
+     "signals": {
+      "type": "array",
+      "description": "Signals fed into inputs",
+      "items": {
+       "type": "object",
+       "properties": {
+        "net": {
+         "type": "string",
+         "description": "Net the signal is fed into"
+        },
+        "kind": {
+         "type": "string",
+         "enum": [
+          "none",
+          "steady",
+          "pulse",
+          "sine"
+         ]
+        },
+        "volts": {
+         "type": "number",
+         "description": "steady: the voltage"
+        },
+        "low": {
+         "type": "number",
+         "description": "pulse: low level, default 0"
+        },
+        "high": {
+         "type": "number",
+         "description": "pulse: high level"
+        },
+        "hertz": {
+         "type": "number",
+         "description": "pulse and sine: frequency"
+        },
+        "duty": {
+         "type": "number",
+         "description": "pulse: share of the time it is high, 0 to 1, default 0.5"
+        },
+        "offset": {
+         "type": "number",
+         "description": "sine: voltage it swings around"
+        },
+        "amplitude": {
+         "type": "number",
+         "description": "sine: how far it swings each way"
+        }
+       },
+       "required": [
+        "net",
+        "kind"
+       ],
+       "additionalProperties": false
+      }
+     },
+     "buttons": {
+      "type": "array",
+      "description": "Buttons pressed during the run",
+      "items": {
+       "type": "object",
+       "properties": {
+        "ref": {
+         "type": "string",
+         "description": "Reference of the push button"
+        },
+        "at_ms": {
+         "type": "number",
+         "description": "Moment it is pressed"
+        },
+        "for_ms": {
+         "type": "number",
+         "description": "How long it is held"
+        }
+       },
+       "required": [
+        "ref",
+        "at_ms",
+        "for_ms"
+       ],
+       "additionalProperties": false
+      }
+     },
+     "measure": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Nets (voltage) and part references (current) to report figures for. Default: supplies, outputs and signals."
+     },
+     "frequency": {
+      "type": "object",
+      "properties": {
+       "input": {
+        "type": "string",
+        "description": "Net the small signal goes in at"
+       },
+       "from_hz": {
+        "type": "number",
+        "description": "Lowest frequency, default 10"
+       },
+       "to_hz": {
+        "type": "number",
+        "description": "Highest frequency, default 1e6"
+       }
+      },
+      "required": [
+       "input"
+      ],
+      "additionalProperties": false
+     },
+     "try_only": {
+      "type": "boolean",
+      "description": "Do not keep these settings in the project. Default false."
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "update_board",
+   "description": "Bring the PCB in line with the schematic: adds footprints for new components (parked to the right of the board until they are placed), updates nets, removes deleted parts. Call it after any schematic change and before laying out. Returns what changed, parts that could not be carried over because they have no footprint, and a board size that would fit everything.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "get_board",
+   "description": "Read the PCB: outline and size, design rules, every part with its position, rotation, side and the box it occupies, which parts are still parked off the board, copper pours, net track widths and the number of unrouted connections. Board coordinates are millimetres with X to the right and Y DOWN; a rectangular board has its top-left corner at 0,0.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "set_board_outline",
+   "description": "Set the shape and size of the board. The top-left corner of the shape's extent is at 0,0. Parts already placed stay where they are, so set this before placing parts.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "shape": {
+      "type": "string",
+      "enum": [
+       "rectangle",
+       "circle",
+       "polygon"
+      ]
+     },
+     "width": {
+      "type": "number",
+      "description": "rectangle: width in mm"
+     },
+     "height": {
+      "type": "number",
+      "description": "rectangle: height in mm"
+     },
+     "corner_radius": {
+      "type": "number",
+      "description": "rectangle: corner radius in mm, default 0"
+     },
+     "diameter": {
+      "type": "number",
+      "description": "circle: diameter in mm"
+     },
+     "points": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      },
+      "description": "polygon: corner coordinates in order as a flat list x1, y1, x2, y2, ... in mm"
+     }
+    },
+    "required": [
+     "shape"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "place_part",
+   "description": "Put one part at a chosen place on the board. Either give x and y (the part's own origin, normally its centre), or give edge to set it against a board edge: a connector is turned so its opening faces outward and sits flush with the edge, and the nearest free spot to `along` is used. Use this for parts whose position matters (connectors, buttons, displays, mounting holes), then auto_place for the rest. Returns where it ended up and any problem it causes.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "ref": {
+      "type": "string",
+      "description": "Reference designator, e.g. \"J1\""
+     },
+     "x": {
+      "type": "number",
+      "description": "X of the part origin in mm"
+     },
+     "y": {
+      "type": "number",
+      "description": "Y of the part origin in mm (down is positive)"
+     },
+     "edge": {
+      "type": "string",
+      "enum": [
+       "left",
+       "right",
+       "top",
+       "bottom"
+      ],
+      "description": "Board edge to set the part against, instead of x and y"
+     },
+     "along": {
+      "type": "number",
+      "description": "With edge: position along that edge in mm (Y for left and right, X for top and bottom). Default: the middle"
+     },
+     "rotation": {
+      "type": "number",
+      "description": "Rotation in degrees, counter-clockwise. Default: unchanged, or chosen automatically with edge"
+     },
+     "side": {
+      "type": "string",
+      "enum": [
+       "top",
+       "bottom"
+      ],
+      "description": "Side of the board, default unchanged"
+     }
+    },
+    "required": [
+     "ref"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "auto_place",
+   "description": "Place parts automatically: keeps connected parts close, puts each bypass capacitor beside the chip supply pin it serves, groups the parts of a switching regulator tightly round its chip, sends mounting holes to the corners and connectors to the edges, with no overlaps. By default it places only the parts still parked off the board and leaves placed ones alone. Returns the positions and any part that did not fit.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "refs": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Place only these parts (they are moved even if already on the board)"
+     },
+     "rearrange": {
+      "type": "boolean",
+      "description": "Move every part, including placed ones, except those in keep"
+     },
+     "keep": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "With rearrange: parts that must not move"
+     },
+     "spacing": {
+      "type": "number",
+      "description": "Minimum gap between parts in mm. Default: chosen from the room available (0.4 to 1.2)"
+     },
+     "seed": {
+      "type": "number",
+      "description": "Any whole number; a different one gives a different arrangement, useful when routing the first one left connections open"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "auto_layout",
+   "description": "Place the parts and route the board in one go, trying several arrangements and keeping the one with the fewest open connections. This is the best way to finish a board: whether everything can be routed depends on the arrangement. It deletes all existing tracks. By default it moves only the parts still parked off the board. Set the outline, the design rules, net widths and copper pours first, and put connectors where they belong with place_part. Takes up to two minutes.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "rearrange": {
+      "type": "boolean",
+      "description": "Move every part, including placed ones, except those in keep"
+     },
+     "keep": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "With rearrange: parts that must not move"
+     },
+     "spacing": {
+      "type": "number",
+      "description": "Minimum gap between parts in mm. Default: chosen from the room available"
+     },
+     "seed": {
+      "type": "number",
+      "description": "Any whole number; a different one tries a different set of arrangements"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "set_design_rules",
+   "description": "Change the board-wide design rules: clearance between copper of different nets, default track width, via size. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Set the rules before routing.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "clearance": {
+      "type": "number",
+      "description": "Minimum gap between copper of different nets, mm"
+     },
+     "track_width": {
+      "type": "number",
+      "description": "Default track width, mm"
+     },
+     "via_diameter": {
+      "type": "number",
+      "description": "Via pad diameter, mm"
+     },
+     "via_drill": {
+      "type": "number",
+      "description": "Via hole diameter, mm"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "set_net_width",
+   "description": "Set the track width the router uses for given nets, for example wider tracks for supply nets that carry current (calculate track_width gives the width for a current). Not needed for the nets of a switching regulator, whose tracks the router sizes itself as far as there is room. Set it before autoroute: tracks already laid keep their width. The router narrows a wide track by itself for the last stretch to a pad that is too small for it; where that stretch would carry high current, use a copper pour instead.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "nets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Net names, e.g. [\"VBUS\", \"+5V\"]"
+     },
+     "width": {
+      "type": "number",
+      "description": "Track width in mm"
+     }
+    },
+    "required": [
+     "nets",
+     "width"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "set_net_current",
+   "description": "State the most a supply net has to deliver, in amps. The checks then work out how hot regulators and diodes get and whether the tracks are wide enough, and the router sizes new tracks of that net for it. Give it for the output of every regulator and for supplies that feed motors, LEDs or connectors; the current on the input side of a regulator follows from its output by itself. Use 0 to take a figure back. If you do not know the figure, ask or say what you assumed.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "nets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Net names, e.g. [\"+3V3\"]"
+     },
+     "amps": {
+      "type": "number",
+      "description": "Largest current in amps"
+     }
+    },
+    "required": [
+     "nets",
+     "amps"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "add_copper_pour",
+   "description": "Add a copper pour (plane) covering the whole board on one copper layer, connected to one net, typically GND on the bottom layer. The pour keeps clear of other nets automatically and connects every pad and via of its net that it reaches, which removes most ground routing. Run update_board first so the parts are on the board.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "net": {
+      "type": "string",
+      "description": "Net the pour connects to, e.g. \"GND\""
+     },
+     "layer": {
+      "type": "string",
+      "enum": [
+       "F.Cu",
+       "B.Cu",
+       "In1.Cu",
+       "In2.Cu"
+      ],
+      "description": "Copper layer, default B.Cu"
+     },
+     "relief": {
+      "type": "string",
+      "enum": [
+       "through-hole",
+       "all",
+       "none"
+      ],
+      "description": "Which pads get thermal relief spokes, so they can be soldered without the pour drawing the heat away. Default through-hole. Use none for a pour that carries high current into through-hole terminals or cools a part."
+     }
+    },
+    "required": [
+     "net"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "add_copper_free_area",
+   "description": "Reserve a rectangle on the board where no copper may be on any layer: pours flow round it, the router stays out and no part is placed in it. For antennas drawn on the board, capacitive sensors, or the gap between circuits that must stay apart. Radio modules imported from the supplier bring one for their antenna by themselves.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "x1": {
+      "type": "number",
+      "description": "Left edge in mm"
+     },
+     "y1": {
+      "type": "number",
+      "description": "Top edge in mm (down is positive)"
+     },
+     "x2": {
+      "type": "number",
+      "description": "Right edge in mm"
+     },
+     "y2": {
+      "type": "number",
+      "description": "Bottom edge in mm"
+     }
+    },
+    "required": [
+     "x1",
+     "y1",
+     "x2",
+     "y2"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "remove_copper_pour",
+   "description": "Remove the copper pours of a net, on one layer or on all.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "net": {
+      "type": "string",
+      "description": "Net of the pour"
+     },
+     "layer": {
+      "type": "string",
+      "enum": [
+       "F.Cu",
+       "B.Cu",
+       "In1.Cu",
+       "In2.Cu"
+      ],
+      "description": "Only this layer (optional)"
+     }
+    },
+    "required": [
+     "net"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "autoroute",
+   "description": "Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "nets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Route only these nets (optional)"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "clear_routing",
+   "description": "Delete tracks and vias, for all nets or only the given ones. Use it before routing again after parts were moved. It also deletes tracks the person drew, so ask first if the board had routing you did not make.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "nets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Only these nets (optional)"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "tidy_labels",
+   "description": "Move the printed part references (R1, C3...) clear of pads, parts, vias and each other, reading upright. auto_place and auto_layout already do this; run it again after moving parts by hand or routing. Returns any label there was no room for, which is then not printed.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "add_board_text",
+   "description": "Print text on the silkscreen, for example connector labels, polarity or the board name. If the same text is already on that side it is moved instead. Returns the area it covers and what it runs into.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "description": "The text, plain ASCII"
+     },
+     "x": {
+      "type": "number",
+      "description": "X of the text centre in mm"
+     },
+     "y": {
+      "type": "number",
+      "description": "Y of the text centre in mm"
+     },
+     "size": {
+      "type": "number",
+      "description": "Letter height in mm, default 1, at least 0.8 to print legibly"
+     },
+     "rotation": {
+      "type": "number",
+      "description": "Rotation in degrees, counter-clockwise, default 0"
+     },
+     "side": {
+      "type": "string",
+      "enum": [
+       "top",
+       "bottom"
+      ],
+      "description": "Default top"
+     },
+     "remove": {
+      "type": "boolean",
+      "description": "Remove this text instead of placing it; x and y are then not needed"
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "check_board",
+   "description": "Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  }
+ ]
+}

@@ -75,6 +75,19 @@ export class DocStore extends Store<Project> {
     this.emit();
   }
 
+  /**
+   * Finish a run of transient edits as part of the edit made last, so that both are undone
+   * together. For work that comes in pieces: each piece is safe as soon as it is done, and
+   * all of them are still one step.
+   */
+  extend(): void {
+    if (!this.pending) return;
+    this.pending = null;
+    this.redoStack = [];
+    this.historyVersion++;
+    this.emit();
+  }
+
   /** Add to the edit made last, so that both are undone together. For work that finishes a little after it. */
   amend(recipe: (draft: Project) => void): void {
     const after = produce(this.state, recipe);

@@ -44,6 +44,21 @@ the whole design, with the conversation with the assistant beside it, and opens 
 runs the program. `File > Save without the conversation` leaves the conversation out, for a file you
 hand to somebody else.
 
+## Using it from Claude (MCP)
+
+Circuit Studio brings an MCP server, so that Claude Code or the Claude desktop app can work on the project
+that is open in the app with the same tools as the assistant inside it: read the design, place parts and
+ready-made circuits, connect them, check, simulate, and lay out the board. You see every change in the
+app as it is made and can undo it there.
+
+- In this folder nothing has to be set up: `.mcp.json` names the server, and Claude asks once whether to
+  use it. Start a new session after that.
+- From anywhere else: `claude mcp add --scope user circuit-studio -- node <this folder>/server/mcp.mjs`
+- The app has to be running with its tab open in a browser. Claude works in the tab you used last; with
+  several projects open it can be told which one.
+
+The server needs nothing but Node, and it only talks to the app on this computer.
+
 ## Before you rely on it
 
 The program checks its own work with tests (`npm test`, `npm run test:ui`), but no board designed with

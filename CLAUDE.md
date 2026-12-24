@@ -66,6 +66,13 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   absolute (`footprint.ts`: local Y negated back, part turned half a turn more, which gives the library's footprint as
   seen from the top). Checked against KiCad 9's source (`FOOTPRINT::Flip`, `PAD::Flip`, the board writer,
   `SCH_SYMBOL::SetOrientation`). Whatever is left out goes through `Notes.add` and is shown to the person once.
+- Assistants outside the app (MCP): `server/mcp.mjs` is the MCP server (stdio, plain Node, no packages); it passes
+  calls to the app's own server (`server/bridge.ts`, under `/api/bridge`), where the open page asks for work
+  (`src/ai/bridge.ts`) and does it with the assistant's tools (`src/ai/outside.ts`). So the tools are the ones of
+  `src/ai/tools.ts`, plus four about the app itself (`outsideTools.ts`). The MCP server reads its tool list from
+  `server/mcp-tools.json`: after changing a tool or its description run
+  `WRITE_MCP_TOOLS=1 npx vitest run server/mcp.test.ts`, or that test fails. Calls that follow each other within
+  `TURN_PAUSE` are one turn: one undo step (`doc.extend`), arranged and wired when it ends.
 - Copper-free areas come from `keepoutAreas` (`src/core/keepout.ts`): footprints (`keepouts`, antennas) and zones with
   `keepout`. Code that goes over `board.zones` has to skip the latter.
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
@@ -83,13 +90,15 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 - `src/sim` — circuit simulator: solver, part and chip models, schematic to simulation, the Simulation page
 - `src/ai` — assistant chat (kept per project, exported as text or PDF) and design tools
 - `src/ui` — shared widgets
+- `server` — what runs beside the page in the app's own server (supplier proxy, backup copies, the bridge to
+  assistants outside), and the MCP server
 - `e2e` — click-through tests
 - `checks` — scripts that work out reference values for tests independently
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-23. `npm test`: 895 passing,
-`npm run test:ui`: 36 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-23. `npm test`: 917 passing,
+`npm run test:ui`: 37 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -295,6 +304,25 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
   files: `KICAD_FILES=<folder with the files of one design> npx vitest run src/kicad/real.test.ts --silent=false`
   (skipped without the folder). One design is not many: files of KiCad 6 to 8, four-layer boards, parts on the
   back and buses have only the hand-written tests behind them.
+
+MCP server (2026-12-23, asked for by the user: "to use it here too"):
+- `.mcp.json` registers `circuit-studio` for Claude Code sessions in this folder (the desktop app's Code tab reads
+  it too); tools show up as `mcp__circuit-studio__<name>`. 40 tools: the assistant's 36 and `app_status`,
+  `use_project`, `new_project`, `show_view`. The instructions it sends are `OUTSIDE_INSTRUCTIONS` (Claude Code shows
+  the first 4096 characters; a test keeps them shorter).
+- It works on the project in the open tab, live: the tab used last, or the one chosen with `use_project`. The page
+  shows a toast and the status bar says what is being done. While the assistant inside the app is in a turn, calls
+  from outside are refused. If the app is not running or has no tab open, the tool's answer says how to start it.
+- Who is let in: the page's requests carry the header only the app's own page can send (as for backups); the MCP
+  server's carry a word the app's server writes to `node_modules/.cache/circuit-studio/bridge-<port>.json` when it
+  starts, and no browser origin. `CIRCUIT_STUDIO_PORT` points the MCP server at another port (tests use 5199).
+- Checked: the protocol and the bridge by tests without a browser (`server/mcp.test.ts`, `server/bridge.test.ts`,
+  the real MCP process against a stand-in page), the whole chain through the real app page (`e2e/mcp.spec.ts`,
+  four at once), by hand against the check server (project started, regulator and LED placed, arranged, checked,
+  simulated, board laid out and routed, all through MCP), and 33 deliberate mistakes: all noticed in the end, 2 only
+  after tests were added. Claude Code's own `claude mcp list`, run in this folder, starts it from `.mcp.json`
+  and reports "Connected". NOT checked: its tools called from inside a Claude session (the session it was built in
+  began before `.mcp.json` existed, so a new one is needed), and the user's own running app.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
