@@ -58,6 +58,14 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   project without a record has none: what is said there is held under `LOOSE` and becomes the project's once it is kept. A turn works on the `Talk` it began in
   (`chats.push(t, ...)`, `chats.tell(t, ...)` for what goes to the model), never on `chats.current`: its project may
   leave the screen while it runs. Those calls also write to storage; `chat.ts` never has to ask for that.
+- KiCad files are read by `src/kicad` (`openKicad` for a design, `readKicadParts` for symbol and footprint files;
+  `sexpr.ts` reads the text format). Where KiCad differs from this program, in one place each: a symbol is drawn with
+  Y up (`symbol.ts` negates Y; a pin's angle carries over); a placed symbol is turned and THEN mirrored as it lies
+  (`schematic.ts`: mirror y = our mirror with minus the angle, mirror x = our mirror with 180 minus the angle); a part
+  on the back is stored flipped top to bottom with its angle negated, and pad and text angles in a board file are
+  absolute (`footprint.ts`: local Y negated back, part turned half a turn more, which gives the library's footprint as
+  seen from the top). Checked against KiCad 9's source (`FOOTPRINT::Flip`, `PAD::Flip`, the board writer,
+  `SCH_SYMBOL::SetOrientation`). Whatever is left out goes through `Notes.add` and is shown to the person once.
 - Copper-free areas come from `keepoutAreas` (`src/core/keepout.ts`): footprints (`keepouts`, antennas) and zones with
   `keepout`. Code that goes over `board.zones` has to skip the latter.
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
@@ -69,6 +77,7 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 - `src/library` — built-in symbols, parametric footprints (with 3D solids), device catalog, own parts (`custom.ts`, `ownParts.ts`)
 - `src/schematic`, `src/pcb`, `src/view3d` — the three editors / viewers
 - `src/fab` — Gerber, drill, BOM, pick-and-place
+- `src/kicad` — opening KiCad schematics, boards, symbol and footprint files (`sample.ts`: a hand-written design, tests only)
 - `src/parts` — supplier search and CAD import
 - `src/print` — PDF writer and the printed pages
 - `src/sim` — circuit simulator: solver, part and chip models, schematic to simulation, the Simulation page
@@ -79,8 +88,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-18. `npm test`: 851 passing,
-`npm run test:ui`: 32 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-23. `npm test`: 895 passing,
+`npm run test:ui`: 36 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -250,6 +259,43 @@ Assistant conversations kept and exported (2026-12-17, asked for by the user):
   sample PDF, and by breaking 54 rules one at a time: all noticed in the end, 8 of them only after tests were added.
   Not checked: a real conversation with the live API across a restart.
 
+KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file or KiCad design, several files at once):
+- A design: `.kicad_sch` (all sheets; a sheet used twice becomes two sheets with their own references), `.kicad_pcb`
+  and `.kicad_pro` (design rules) become one project. Symbols come with the schematic (units, hidden pins, power
+  symbols, derived symbols), footprints with the board (one per kind; a part changed on the board gets its own, a
+  moved or hidden reference label becomes the part's `label`). Tracks, curved tracks (as short pieces), vias, pours
+  per layer, areas without copper, outline with arcs and cutouts, silkscreen. The board is moved to the origin.
+- Nets: plain labels on sheets below the top one and hierarchical labels get their sheet's name in front; a net that
+  crosses sheets and has a name of its own takes that name on both sides (`settleNames`), so no net has two names.
+  The board takes the schematic's net names where a net of the one is exactly a net of the other (`matchNets`);
+  otherwise KiCad's name stays and the board check shows the difference. `PWR_FLAG` is dropped (as a power symbol it
+  would join the nets it sits on); a hidden supply pin gets a label of its name, as KiCad joins it by name.
+- A board alone gets a schematic drawn from its connections (`sheetFromBoard`: usual symbols for two-pad parts, boxes
+  with the pin names the board carries), so that "Update from schematic" leaves the board as it is. A schematic alone
+  gets footprints of this program's library where KiCad's standard names say which (`builtinFootprintFor`).
+- Part files: `.kicad_sym` (every symbol, chosen in a dialog; only what is placed goes into the project) and
+  `.kicad_mod`. A part of several units is placed once per unit; Properties has a Unit field for such symbols.
+- Left out, and said so in the list shown after opening: buses, blind and buried vias (taken as through), copper
+  layers beyond four, custom and trapezoid pad shapes (basic shape), holes in a pour's outline, zones inside
+  footprints, teardrops (KiCad keeps them as tiny pours), power flags with the wire stub that only led to them,
+  copper drawings, 3D models (a plain body is made), text boxes, the other way of drawing gates.
+- A hole that is not in the middle of its pad (`Pad.holeX` / `holeY`, in the pad's own frame; KiCad's hand-solder
+  footprints have them): `shapes.padHole` is where it is, so drill file, Gerber, 3D, router and checks follow; the ring
+  check counts the thin side; the KiCad export writes KiCad's `(drill d (offset x y))` and places the pad by its hole.
+- Checked: tests on hand-written files in KiCad 8 style and one KiCad 5 board (positions worked out by KiCad's
+  rules, not by the code), the board read back from this program's own KiCad export, the rules above against KiCad
+  9's source, four click-through tests, and 86 deliberate mistakes: all noticed in the end, 9 only after tests
+  were added.
+- Checked on a whole design made by KiCad 9 (2026-12-23): its demo `complex_hierarchy` (schematic of two files, one
+  used twice; board of 68 parts, 364 tracks; 1.1 MB), downloaded with the user's leave and kept OUTSIDE the
+  repository. All 168 pins lie on their wires, all 162 connected pads have the same net on the board as in the
+  schematic, nothing is left to route, no short, and both checks report no error (one warning: a label printed over a
+  pad). That run found the three things since fixed: teardrops read as 165 pours, pads centred on off-centre holes
+  (23 clearance errors), and wire stubs left hanging where power flags were dropped. To repeat it, or to try other
+  files: `KICAD_FILES=<folder with the files of one design> npx vitest run src/kicad/real.test.ts --silent=false`
+  (skipped without the folder). One design is not many: files of KiCad 6 to 8, four-layer boards, parts on the
+  back and buses have only the hand-written tests behind them.
+
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
    are tied to the chip supply pin they serve, read from schematic proximity; connectors with a front
@@ -288,7 +334,9 @@ Known gaps / next:
 - Browser checks: start the preview with the launch configuration `circuit-studio-check` (port 5188, its own backup
   folder), never `circuit-studio`. `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from
   the console only shares module instances with the app right after a page reload.
-- KiCad schematic export and KiCad import; multi-unit symbols
+- KiCad schematic export; multi-unit symbols can be placed and their unit chosen, but the library has none of its own
+- KiCad import: see "Left out" above. The KiCad board export still writes a part on the back mirrored left to right
+  with its own angle (the same copper, but KiCad's own convention is top to bottom with the angle negated)
 - JLCPCB placement: rotations are checked against EasyEDA drawings but no assembly order has been placed
 - EasyEDA throttles bursts (403) after some tens of requests; the app then uses the jlcsearch cache
 - Simulation leaves out: what microcontrollers and other unmodelled chips do at their pins (they only draw current),

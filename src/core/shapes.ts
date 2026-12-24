@@ -65,7 +65,9 @@ export const isSlot = (pad: Pad): boolean => !!pad.drill && !!pad.slotLength && 
  */
 export function padHole(c: BoardComponent, pad: Pad): Prim | null {
   if (!pad.drill || pad.type === 'smd') return null;
-  const ctr = fpToWorld(c, pad.x, pad.y);
+  // Most holes are in the middle of their pad; one that is not says how far off it is, in the pad's own frame.
+  const off = pad.holeX || pad.holeY ? rotatePt(pad.holeX ?? 0, pad.holeY ?? 0, pad.rot ?? 0) : { x: 0, y: 0 };
+  const ctr = fpToWorld(c, pad.x + off.x, pad.y + off.y);
   const r = pad.drill / 2;
   if (!isSlot(pad)) return { pts: [ctr.x, ctr.y], r };
   const half = (pad.slotLength! - pad.drill) / 2;

@@ -23,6 +23,10 @@ It is a personal project, shared as it is.
   needs your own Anthropic API key, which stays in your browser and is billed to your account.
   Every project keeps its conversation in the browser, and it can be saved as a text file or PDF.
 - **Printing**: schematic sheets, the board to scale and the parts list as PDF.
+- **KiCad files**: `File > Open` reads a KiCad design (its `.kicad_sch`, `.kicad_pcb` and `.kicad_pro` files, picked
+  together) as a project, and symbol and footprint files (`.kicad_sym`, `.kicad_mod`) as parts to place. It says
+  what it left out: buses, vias that do not go through the whole board, more than four copper layers and pads of
+  unusual shape are the main things.
 
 ## Running it
 
@@ -43,7 +47,9 @@ hand to somebody else.
 ## Before you rely on it
 
 The program checks its own work with tests (`npm test`, `npm run test:ui`), but no board designed with
-it has been manufactured yet. Treat what it produces as a first draft: check pinouts, ratings and
+it has been manufactured yet. The KiCad import was checked against KiCad's source code and by opening one
+whole design made in KiCad 9 (its demo "complex_hierarchy"); other KiCad versions and kinds of board have
+only hand-written test files behind them. Treat what it produces as a first draft: check pinouts, ratings and
 footprints against the datasheets, and look at the fabrication files in your manufacturer's viewer
 before ordering. Simulation results are for typical parts and say nothing about what the board adds.
 There is no warranty of any kind.

@@ -75,8 +75,10 @@ export function runDrc(project: Project): Violation[] {
     const fp = findFootprint(project, c.footprintId);
     for (const pad of fp?.pads ?? []) {
       if (pad.type !== 'thru' || !pad.drill) continue;
-      const long = Math.max(pad.w, pad.h), short = Math.min(pad.w, pad.h);
-      const ring = Math.min((short - pad.drill) / 2, (long - (pad.slotLength && pad.slotLength > pad.drill ? pad.slotLength : pad.drill)) / 2);
+      // Across and along the pad; a slot runs along the longer side, and a hole may sit off the middle.
+      const slot = pad.slotLength && pad.slotLength > pad.drill ? pad.slotLength : pad.drill;
+      const tall = pad.h >= pad.w;
+      const ring = Math.min(pad.w / 2 - Math.abs(pad.holeX ?? 0) - (tall ? pad.drill : slot) / 2, pad.h / 2 - Math.abs(pad.holeY ?? 0) - (tall ? slot : pad.drill) / 2);
       if (ring < rules.minAnnular - TOL) {
         const p = fpToWorld(c, pad.x, pad.y);
         out.push({ severity: 'error', code: 'annular', message: `${c.ref} pad ${pad.number} has a ${mm(ring)} copper ring around its hole, below the ${mm(rules.minAnnular)} minimum`, x: p.x, y: p.y, ids: [c.id] });

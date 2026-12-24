@@ -19,13 +19,21 @@ interface ConfirmReq {
   danger?: boolean;
   resolve: (v: boolean) => void;
 }
+/** Something to read and close: a sentence and a list. */
+interface ListReq {
+  kind: 'list';
+  title: string;
+  message?: string;
+  lines: string[];
+  resolve: () => void;
+}
 interface Toast {
   id: number;
   text: string;
   tone: 'info' | 'error' | 'ok';
 }
 interface DialogState {
-  req: PromptReq | ConfirmReq | null;
+  req: PromptReq | ConfirmReq | ListReq | null;
   toasts: Toast[];
 }
 
@@ -38,6 +46,11 @@ export function askText(o: { title: string; label?: string; value?: string; plac
 
 export function askConfirm(o: { title: string; message: string; okLabel?: string; danger?: boolean }): Promise<boolean> {
   return new Promise((resolve) => dialogs.patch({ req: { kind: 'confirm', ...o, resolve } }));
+}
+
+/** Show a list of things the person should know about, until they close it. */
+export function tell(o: { title: string; message?: string; lines: string[] }): Promise<void> {
+  return new Promise((resolve) => dialogs.patch({ req: { kind: 'list', ...o, resolve } }));
 }
 
 export function toast(text: string, tone: Toast['tone'] = 'info'): void {
@@ -134,6 +147,28 @@ function ConfirmDialog({ req }: { req: ConfirmReq }) {
   );
 }
 
+function ListDialog({ req }: { req: ListReq }) {
+  const close = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const t = setTimeout(() => close.current?.focus(), 40);
+    return () => clearTimeout(t);
+  }, []);
+  const done = () => {
+    dialogs.patch({ req: null });
+    req.resolve();
+  };
+  return (
+    <div className="modal-backdrop" onPointerDown={(e) => e.target === e.currentTarget && done()}>
+      <div className="modal wide" role="dialog" aria-label={req.title} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Escape') done(); }}>
+        <h3>{req.title}</h3>
+        {req.message && <p className="modal-text">{req.message}</p>}
+        <ul className="modal-list">{req.lines.map((l, i) => <li key={i}>{l}</li>)}</ul>
+        <div className="modal-actions"><button ref={close} className="btn primary" onClick={done}>Close</button></div>
+      </div>
+    </div>
+  );
+}
+
 export function DialogHost() {
   const req = useStore(dialogs, (s) => s.req);
   const toasts = useStore(dialogs, (s) => s.toasts);
@@ -141,6 +176,7 @@ export function DialogHost() {
     <>
       {req?.kind === 'prompt' && <PromptDialog key={req.title + req.value} req={req} />}
       {req?.kind === 'confirm' && <ConfirmDialog req={req} />}
+      {req?.kind === 'list' && <ListDialog key={req.title} req={req} />}
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.tone}`}>
@@ -180,6 +216,19 @@ export function pickFile(accept: string): Promise<File | null> {
     input.accept = accept;
     input.onchange = () => resolve(input.files?.[0] ?? null);
     input.addEventListener('cancel', () => resolve(null));
+    input.click();
+  });
+}
+
+/** Several files at once: a design that is kept in more than one. Empty when the person closed the window. */
+export function pickFiles(accept: string): Promise<File[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.multiple = true;
+    input.onchange = () => resolve([...(input.files ?? [])]);
+    input.addEventListener('cancel', () => resolve([]));
     input.click();
   });
 }

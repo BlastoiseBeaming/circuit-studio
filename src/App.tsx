@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { doc, ui, useDoc, useStore, useUi, type SidePanel, type View } from './core/store';
+import { doc, Store, ui, useDoc, useStore, useUi, type SidePanel, type View } from './core/store';
 import { runErc } from './core/netlist';
 import { runDrc } from './core/drc';
 import { newProject, normalizeProject, serializeProject } from './core/project';
@@ -16,7 +16,8 @@ import { ChecksPanel } from './ui/ChecksPanel';
 import { BackupsDialog } from './ui/BackupsDialog';
 import { ProjectsDialog } from './ui/ProjectsDialog';
 import { SaveStatus } from './ui/SaveStatus';
-import { askConfirm, DialogHost, downloadBlob, isTyping, pickFile, safeFileName, toast } from './ui/dialogs';
+import { askConfirm, DialogHost, downloadBlob, isTyping, pickFiles, safeFileName, tell, toast } from './ui/dialogs';
+import type { KicadParts } from './kicad/open';
 import { Icon } from './ui/icons';
 
 const PcbEditor = lazy(() => import('./pcb/PcbEditor').then((m) => ({ default: m.PcbEditor })));
@@ -29,6 +30,10 @@ const SimResults = lazy(() => import('./sim/SimResults').then((m) => ({ default:
 const FabView = lazy(() => import('./fab/FabView').then((m) => ({ default: m.FabView })));
 const PartsPanel = lazy(() => import('./parts/PartsPanel').then((m) => ({ default: m.PartsPanel })));
 const AssistantPanel = lazy(() => import('./ai/AssistantPanel').then((m) => ({ default: m.AssistantPanel })));
+const KicadPartsDialog = lazy(() => import('./kicad/PartsDialog').then((m) => ({ default: m.KicadPartsDialog })));
+
+/** Parts read from KiCad files, waiting for the person to pick the ones to place. */
+const kicadParts = new Store<{ parts: KicadParts | null }>({ parts: null });
 
 const VIEWS: { id: View; label: string; icon: string }[] = [
   { id: 'schematic', label: 'Schematic', icon: 'schematic' },
@@ -83,9 +88,33 @@ async function show(p: Project, said: string): Promise<boolean> {
 
 const FRESH_VIEW = { selection: [], highlightNet: null, schTool: 'select', placing: null, pcbTool: 'select', drc: [] } as const satisfies Partial<ReturnType<typeof ui.get>>;
 
+const KICAD = /\.kicad_(pro|sch|pcb|mod|sym)$/i;
+
+/** Open what KiCad made: the files of one design together, or files of parts. */
+async function openKicadFiles(picked: File[]): Promise<void> {
+  try {
+    const files = await Promise.all(picked.filter((f) => KICAD.test(f.name)).map(async (f) => ({ name: f.name, text: await f.text() })));
+    const kicad = await import('./kicad/open');
+    if (files.every((f) => kicad.isKicadPartFile(f.name))) {
+      const parts = kicad.readKicadParts(files);
+      if (!parts.symbols.length && !parts.footprints.length) toast('These KiCad files hold no parts.', 'error');
+      else kicadParts.set({ parts });
+      return;
+    }
+    const opened = kicad.openKicad(files);
+    if (!(await show(opened.project, `Opened ${opened.project.name} from KiCad: ${opened.read}.`))) return;
+    ui.patch({ view: opened.project.sheets.some((s) => s.components.length) ? 'schematic' : 'pcb', fit: Date.now() });
+    if (opened.notes.length) void tell({ title: `What is different from the KiCad design`, message: `${opened.project.name} was read from KiCad files. This is what was left out or taken another way:`, lines: opened.notes });
+  } catch (err) {
+    toast(`Could not open the KiCad files: ${err instanceof Error ? err.message : String(err)}`, 'error');
+  }
+}
+
 async function openProject(): Promise<void> {
-  const file = await pickFile('.json,.circuit,application/json');
+  const files = await pickFiles('.json,.circuit,application/json,.kicad_pro,.kicad_sch,.kicad_pcb,.kicad_mod,.kicad_sym');
+  const file = files[0];
   if (!file) return;
+  if (files.some((f) => KICAD.test(f.name))) return openKicadFiles(files);
   let p: Project;
   let talk: string | undefined;
   try {
@@ -145,6 +174,7 @@ function FileMenu() {
   const [copies, setCopies] = useState(false);
   const [printing, setPrinting] = useState(false);
   const talked = useStore(chats.state, (s) => s.items.length > 0);
+  const partsToPlace = useStore(kicadParts, (s) => s.parts);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'p') return;
@@ -175,7 +205,7 @@ function FileMenu() {
           {item('Projects…', 'list', () => setProjects(true))}
           {item('Backups…', 'undo', () => setCopies(true))}
           <div className="menu-sep" />
-          {item('Open file…', 'folder', () => void openProject(), 'Ctrl+O')}
+          {item('Open file or KiCad design…', 'folder', () => void openProject(), 'Ctrl+O')}
           {item('Save to file', 'save', () => void saveProject(), 'Ctrl+S')}
           {talked && item('Save without the conversation', 'save', () => void saveProject(false))}
           {item('Print or save as PDF…', 'print', () => setPrinting(true), 'Ctrl+P')}
@@ -186,6 +216,7 @@ function FileMenu() {
       {projects && <ProjectsDialog onOpen={openStored} onClose={() => setProjects(false)} />}
       {printing && <Suspense fallback={null}><PrintDialog onClose={() => setPrinting(false)} /></Suspense>}
       {copies && <BackupsDialog onOpen={openCopy} onClose={() => setCopies(false)} />}
+      {partsToPlace && <Suspense fallback={null}><KicadPartsDialog parts={partsToPlace} onClose={() => kicadParts.set({ parts: null })} /></Suspense>}
     </div>
   );
 }

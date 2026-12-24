@@ -52,10 +52,13 @@ function PadShape({ pad, fill, cls }: { pad: Pad; fill: string; cls: string }) {
 /** The drilled hole of a pad: a circle, or a rounded slot along the pad's longer side. */
 function Hole({ pad, cls }: { pad: Pad; cls: string }) {
   const d = pad.drill ?? 0;
-  if (!pad.slotLength || pad.slotLength <= d) return <circle cx={pad.x} cy={pad.y} r={d / 2} className={cls} />;
+  // Drawn in the pad's own frame, where a hole that is off the middle says how far.
+  const t = `translate(${pad.x} ${pad.y}) rotate(${-(pad.rot ?? 0)})`;
+  const ox = pad.holeX ?? 0, oy = pad.holeY ?? 0;
+  if (!pad.slotLength || pad.slotLength <= d) return <circle transform={t} cx={ox} cy={oy} r={d / 2} className={cls} />;
   const w = pad.h >= pad.w ? d : pad.slotLength;
   const h = pad.h >= pad.w ? pad.slotLength : d;
-  return <rect className={cls} transform={`translate(${pad.x} ${pad.y}) rotate(${-(pad.rot ?? 0)})`} x={-w / 2} y={-h / 2} width={w} height={h} rx={d / 2} />;
+  return <rect className={cls} transform={t} x={ox - w / 2} y={oy - h / 2} width={w} height={h} rx={d / 2} />;
 }
 
 export interface FootprintViewProps {

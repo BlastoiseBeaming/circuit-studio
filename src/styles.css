@@ -419,6 +419,10 @@ textarea.input { resize: vertical; min-height: 60px; }
 .modal h3 { margin: 0 0 10px; font-size: 15px; }
 .modal-text { margin: 0 0 4px; color: var(--muted); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.modal-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); max-height: 52vh; overflow: auto; }
+.modal-list li { margin: 4px 0; }
+.kicad-parts .input { margin: 6px 0 8px; }
+.kicad-parts .project-list { max-height: 52vh; overflow: auto; }
 .toasts { position: fixed; bottom: 36px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; z-index: 200; align-items: center; pointer-events: none; }
 .toast { background: var(--bg-4); border: 1px solid var(--line); padding: 7px 14px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); max-width: 560px; }
 .toast.error { border-color: var(--err); }

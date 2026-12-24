@@ -208,6 +208,13 @@ function SchematicProps() {
             } else delete x.footprintId;
           })} />
         </Field>
+        {(sym?.units ?? 1) > 1 && (
+          <Field label="Unit" hint="This symbol stands for a part with several units in one package. Units placed with the same reference are one part">
+            <select className="input" value={c.unit ?? 1} onChange={(e) => edit(c.id, (x) => { x.unit = Number(e.target.value); })}>
+              {Array.from({ length: sym!.units! }, (_, i) => <option key={i} value={i + 1}>{String.fromCharCode(65 + i)} (unit {i + 1} of {sym!.units})</option>)}
+            </select>
+          </Field>
+        )}
         {fp && <div className="muted small">{fp.description}</div>}
         {(sym?.source === 'easyeda' || fp?.source === 'easyeda') && (
           <div className="muted small"><LibraryCredit what={sym?.source !== 'easyeda' ? 'Footprint' : fp?.source !== 'easyeda' ? 'Symbol' : 'Symbol and footprint'} /></div>

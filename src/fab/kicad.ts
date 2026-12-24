@@ -138,13 +138,17 @@ function padLine(c: BoardComponent, pad: Pad, side: 'F' | 'B', lx: (x: number) =
   const shape = pad.shape === 'rect' ? 'rect' : pad.shape === 'roundrect' ? 'roundrect' : pad.shape === 'oval' ? 'oval' : 'circle';
   const angle = normDeg(c.rot + la(pad.rot ?? 0));
   const size = pad.shape === 'circle' ? `${n(Math.min(pad.w, pad.h))} ${n(Math.min(pad.w, pad.h))}` : `${n(pad.w)} ${n(pad.h)}`;
-  let s = `    (pad ${q(pad.number)} ${type} ${shape} (at ${n(lx(pad.x))} ${n(pad.y)}${angle ? ` ${n(angle)}` : ''}) (size ${size})`;
+  // KiCad places a pad by its hole and says how far the copper is set off from it; here it is the other way round.
+  const hx = pad.type !== 'smd' && pad.drill ? pad.holeX ?? 0 : 0, hy = pad.type !== 'smd' && pad.drill ? pad.holeY ?? 0 : 0;
+  const hole = rotatePt(hx, hy, pad.rot ?? 0);
+  const offset = hx || hy ? ` (offset ${n(lx(-hx))} ${n(-hy)})` : '';
+  let s = `    (pad ${q(pad.number)} ${type} ${shape} (at ${n(lx(pad.x + hole.x))} ${n(pad.y + hole.y)}${angle ? ` ${n(angle)}` : ''}) (size ${size})`;
   if (pad.type !== 'smd' && pad.drill) {
     if (isSlot(pad)) {
       // The slot runs along the pad's longer side.
       const [dx, dy] = pad.h >= pad.w ? [pad.drill, pad.slotLength!] : [pad.slotLength!, pad.drill];
-      s += ` (drill oval ${n(dx)} ${n(dy)})`;
-    } else s += ` (drill ${n(pad.drill)})`;
+      s += ` (drill oval ${n(dx)} ${n(dy)}${offset})`;
+    } else s += ` (drill ${n(pad.drill)}${offset})`;
   }
   if (pad.type === 'smd') s += ` (layers "${side}.Cu"${pad.noPaste ? '' : ` "${side}.Paste"`} "${side}.Mask")`;
   else s += ' (layers "*.Cu" "*.Mask")';

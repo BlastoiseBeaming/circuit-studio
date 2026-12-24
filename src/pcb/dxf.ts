@@ -14,7 +14,7 @@ export interface DxfOutline {
 }
 
 /** One edge between two points; bulge is DXF style (positive = counter-clockwise, Y up). */
-interface Edge {
+export interface Edge {
   x1: number;
   y1: number;
   x2: number;
@@ -166,8 +166,8 @@ function vertsToEdges(verts: { x: number; y: number; bulge: number }[], closed: 
   return out;
 }
 
-/** Join loose edges end to end into closed loops. */
-function chainLoops(edges: Edge[], tol: number, warnings: string[]): Edge[][] {
+/** Join loose edges end to end into closed loops. Turning an edge round negates its bulge, whichever way the axes point. */
+export function chainLoops(edges: Edge[], tol: number, warnings: string[]): Edge[][] {
   const loops: Edge[][] = [];
   const left = edges.filter((e) => Math.hypot(e.x2 - e.x1, e.y2 - e.y1) > tol / 10);
   let open = 0;

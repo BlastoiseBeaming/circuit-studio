@@ -193,6 +193,12 @@ export interface Pad {
    * longer side (h when h >= w, otherwise w). Use shapes.padHole for geometry.
    */
   slotLength?: number;
+  /**
+   * Where the hole is when it is not in the middle of the pad: its centre measured from the
+   * pad's centre, in the pad's own frame (before `rot`). Use shapes.padHole for geometry.
+   */
+  holeX?: number;
+  holeY?: number;
   /** Corner radius as a fraction of the shorter side, for roundrect. */
   rratio?: number;
   /** No solder paste on this pad (e.g. test points, thermal pads split elsewhere). */
