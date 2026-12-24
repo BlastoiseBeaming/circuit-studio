@@ -86,11 +86,13 @@ test('builds what it is asked for, shows it, and undoes it in one click', async 
   await expect(app.locator('.chat-tool.error')).toHaveCount(1);
   expect((await project(app)).sheets[0].components.filter((c) => !c.ref.startsWith('#')).length).toBe(5);
   await expect(app.locator('.sch-ref', { hasText: 'U1' })).toBeVisible();
-  // It is drawn when the turn ends: resistor and LED meet in a wire instead of two tags of one name,
-  // and the regulator's output runs to the resistor.
+  // It is drawn when the turn ends: resistor and LED meet in a wire instead of two tags of one name.
+  // Each block stands in its own frame that says what it is, so the supply has a symbol in each of the two.
   await expect(app.getByRole('button', { name: /Undo/ }).last()).toBeVisible();
   await expect(app.locator('.sch-label')).toHaveCount(1);
-  await expect(app.locator('.sch-power-val', { hasText: '+3V3' })).toHaveCount(1);
+  await expect(app.locator('.sch-power-val', { hasText: '+3V3' })).toHaveCount(2);
+  await expect(app.locator('.sch-frame-title')).toHaveText(['3.3 V regulator', 'Green LED on +3V3']);
+  await expect(app.locator('.sch-frame-note', { hasText: 'Makes +3V3' })).toBeVisible();
 
   // The results went back to the model, errors marked as such, and the history stayed in order.
   expect(sent).toHaveLength(3);

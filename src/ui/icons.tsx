@@ -19,6 +19,12 @@ const P: Record<string, ReactNode> = {
     </>
   ),
   text: <path d="M5 5h14M12 5v14" />,
+  frame: (
+    <>
+      <path d="M4 8h16v12H4z" strokeDasharray="3 2" />
+      <path d="M4 4.5h8" />
+    </>
+  ),
   rotate: <path d="M19 12a7 7 0 1 1-2.5-5.4M19 4v4h-4" />,
   mirror: <path d="M12 3v18M9 7l-5 5 5 5zM15 7l5 5-5 5z" />,
   flip: <path d="M3 12h18M7 9l5-5 5 5zM7 15l5 5 5-5z" />,

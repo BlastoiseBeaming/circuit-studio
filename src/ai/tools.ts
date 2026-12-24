@@ -14,6 +14,8 @@ import { widthForCurrent } from '../core/heat';
 import { embedDefs, findFootprint, findSymbol, libraryDevices, searchDevices } from '../library';
 import { sheetBBox, symbolBBox } from '../schematic/schgeom';
 import { detachPin } from '../schematic/detach';
+import { addFrameRound, frameBox, frameRefs, freeTitle, pruneFrames, putInFrame } from '../schematic/frames';
+import { componentBBox } from '../schematic/schgeom';
 import { addedParts, arrange, rewired } from './draw';
 import { applyPicks, pickParts } from '../parts/autopick';
 import { jlcProvider } from '../parts/jlcsearch';
@@ -92,11 +94,25 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'place_block',
-    description: 'Place a ready-made sub-circuit from list_blocks. Returns the components created, the nets it exposes and usage notes to pass on to the user.',
+    description: 'Place a ready-made sub-circuit from list_blocks, with a frame round it that says what it is. Returns the components created, the nets it exposes and usage notes to pass on to the user.',
     input_schema: obj({
       block: str('Block id from list_blocks'),
       params: { type: 'object', description: 'Block parameters as strings; omitted ones use their defaults', additionalProperties: { type: 'string' } },
     }, ['block']),
+  },
+  {
+    name: 'add_frame',
+    description: 'Put a frame round the parts of one section of the schematic: a dashed box with a title and a line on what the section does. It makes a sheet readable for the person. The frame follows its parts, and arranging draws each framed section together and apart from the rest. A part is in one frame at a time. With the title of a frame that is on the sheet already, the parts are added to that frame. Blocks from place_block come with their frame.',
+    input_schema: obj({
+      title: str('What the section is, in a few words, e.g. "3.3 V regulator", "USB input", "Status LEDs"'),
+      description: str('What it does, in a sentence or two, for somebody who reads the schematic later'),
+      refs: { type: 'array', items: { type: 'string' }, description: 'Reference designators of the parts of the section, all on one sheet' },
+    }, ['title', 'refs']),
+  },
+  {
+    name: 'remove_frame',
+    description: 'Take a frame off the schematic by its title. Its parts stay as they are.',
+    input_schema: obj({ title: str('Title of the frame, as get_design lists it') }, ['title']),
   },
   {
     name: 'search_parts',
@@ -268,6 +284,9 @@ const handlers: Record<string, Handler> = {
         ...(c.dnp ? { dnp: true } : {}),
       })),
       nets: netlist.nets.map((n) => ({ name: n.name, pins: n.pins.map((x) => `${x.ref}.${x.pin}${x.pinName && x.pinName !== '~' ? `(${x.pinName})` : ''}`) })),
+      ...(p.sheets.some((s) => s.frames.length) ? {
+        frames: p.sheets.flatMap((s) => s.frames.map((f) => ({ title: f.title, ...(f.note ? { description: f.note } : {}), parts: frameRefs(s, f), ...(p.sheets.length > 1 ? { sheet: s.name } : {}) }))),
+      } : {}),
       schematic_problems: erc.slice(0, 60).map((v) => `${v.severity}: ${v.message}`),
       board: {
         size_mm: [Math.round((bb.x2 - bb.x1) * 100) / 100, Math.round((bb.y2 - bb.y1) * 100) / 100],
@@ -486,6 +505,7 @@ const handlers: Record<string, Handler> = {
       const s = getSheet(d, hit.sheet.id);
       for (const p of pins) detachPin(d, s, p.x, p.y);
       s.components = s.components.filter((c) => c.id !== hit.comp.id);
+      pruneFrames(s);
     });
     rewired(ctx, hit.sheet.id, hit.comp.ref);
     ctx.made.get(hit.sheet.id)?.delete(hit.comp.ref);
@@ -539,15 +559,84 @@ const handlers: Record<string, Handler> = {
     const r = result as unknown as ReturnType<typeof block.build>;
     if (ctx.cursor) ctx.cursor.y += snap(r.height + 16, 2.54);
     addedParts(ctx, r.refs);
+    // A frame round the block says on the sheet what it is and does.
+    const says = r.frame ?? { title: block.title.split(/[,(]/)[0].trim() };
+    let frame = '';
+    edit(ctx, (d) => {
+      const s = getSheet(d, ctx.sheetId);
+      const made = addFrameRound(d, s, s.components.filter((c) => r.refs.includes(c.ref)).map((c) => c.id), freeTitle(s, says.title), says.note);
+      if (made) frame = made.title;
+    });
     const warnings = Object.values(parts).flatMap((p) => p.warnings ?? []);
     const now = doc.get();
     const hungry = unsuppliedNets(now).filter((e) => e.loads.some((q) => r.refs.includes(q.ref))).map((e) => e.net.name);
     const rails = buildNetlist(now).netlist.nets.filter((n) => isPowerNetName(n.name) && !isGroundNetName(n.name) && !hungry.includes(n.name)).map((n) => n.name);
     return {
-      block: block.id, components: r.refs, nets: r.nets, tell_the_user: r.notes,
+      block: block.id, components: r.refs, ...(frame ? { frame } : {}), nets: r.nets, tell_the_user: r.notes,
       ...(hungry.length ? { nothing_supplies_yet: hungry, supply_hint: `Nets are joined only by having the same name.${rails.length ? ` Supplies in the design so far: ${rails.join(', ')}.` : ''} Place the block that makes this supply, or use matching net names.` } : {}),
       ...(warnings.length ? { import_warnings: warnings } : {}),
     };
+  },
+
+  add_frame(input, ctx) {
+    const title = String(input.title ?? '').trim();
+    if (!title) throw new ToolError('A frame needs a title: what the section is, in a few words.');
+    const refs = Array.isArray(input.refs) ? [...new Set(input.refs.map(String))] : [];
+    if (!refs.length) throw new ToolError('Name the parts of the section in refs.');
+    const p = doc.get();
+    const hits = refs.map((ref) => ({ ref, hit: findByRef(p, ref) }));
+    const missing = hits.filter((h) => !h.hit).map((h) => h.ref);
+    if (missing.length) throw new ToolError(`There is no component ${missing.join(', ')}.`);
+    const sheetIds = [...new Set(hits.map((h) => h.hit!.sheet.id))];
+    if (sheetIds.length > 1) throw new ToolError(`These parts are on different sheets (${sheetIds.map((id) => getSheet(p, id).name).join(', ')}); a frame is on one sheet. Make one frame per sheet.`);
+    const sheetId = sheetIds[0];
+    const ids = getSheet(p, sheetId).components.filter((c) => refs.includes(c.ref) && !findSymbol(p, c.symbolId)?.power).map((c) => c.id);
+    if (!ids.length) throw new ToolError('Supply symbols cannot be framed by themselves: name the parts of the section.');
+    const note = typeof input.description === 'string' ? input.description.trim() : '';
+    let id = '', added = false;
+    edit(ctx, (d) => {
+      const s = getSheet(d, sheetId);
+      const there = s.frames.find((f) => f.parts?.length && f.title.toLowerCase() === title.toLowerCase());
+      if (there) {
+        id = there.id;
+        added = true;
+        putInFrame(d, s, id, ids);
+        const now = s.frames.find((f) => f.id === id);
+        if (now && note) now.note = note;
+      } else id = addFrameRound(d, s, ids, title, note)?.id ?? '';
+    });
+    const now = doc.get(), sheet = getSheet(now, sheetId);
+    const f = sheet.frames.find((x) => x.id === id);
+    if (!f) throw new ToolError('The frame could not be made.');
+    // Parts added in this turn are arranged when it ends, section by section. Older ones stay where they are.
+    const mine = new Set(f.parts), box = frameBox(now, sheet, f);
+    const inside = sheet.components.filter((c) => !mine.has(c.id) && !findSymbol(now, c.symbolId)?.power).filter((c) => {
+      const b = componentBBox(now, c, false);
+      return b.x1 < box.x2 && b.x2 > box.x1 && b.y1 < box.y2 && b.y2 > box.y1;
+    }).map((c) => c.ref);
+    const made = ctx.made.get(sheetId);
+    const settles = inside.length > 0 && frameRefs(sheet, f).some((r) => made?.has(r));
+    if (settles) ctx.loose.add(sheetId);
+    return {
+      frame: f.title, ...(added ? { added_to_the_existing_frame: true } : {}), parts: frameRefs(sheet, f),
+      ...(inside.length && !settles ? { parts_of_other_sections_inside_its_box: [...new Set(inside)], hint: 'The frame is drawn round its parts where they stand now. arrange_schematic with everything: true draws every framed section apart from the others; ask the person before redrawing a sheet they arranged.' } : {}),
+    };
+  },
+
+  remove_frame(input, ctx) {
+    const title = String(input.title ?? '').trim().toLowerCase();
+    const p = doc.get();
+    const on = (s: Sheet) => s.frames.filter((f) => f.title.toLowerCase() === title);
+    const here = getSheet(p, ctx.sheetId);
+    const sheets = on(here).length ? [here] : p.sheets.filter((s) => on(s).length);
+    if (!sheets.length) throw new ToolError(`There is no frame "${input.title ?? ''}". get_design lists the frames.`);
+    if (sheets.length > 1) throw new ToolError(`Frames with that title are on the sheets ${sheets.map((s) => s.name).join(', ')}. Go to one with use_sheet first.`);
+    const gone = on(sheets[0]);
+    edit(ctx, (d) => {
+      const s = getSheet(d, sheets[0].id);
+      s.frames = s.frames.filter((f) => !gone.some((g) => g.id === f.id));
+    });
+    return { removed: gone[0].title, parts_stay: [...new Set(gone.flatMap((f) => frameRefs(sheets[0], f)))] };
   },
 
   async search_parts(input) {
@@ -684,6 +773,8 @@ export function describeCall(name: string, input: unknown): string {
     case 'remove_component': return `Removing ${i.ref ?? ''}`;
     case 'list_blocks': return 'Looking at the ready-made circuit blocks';
     case 'place_block': return `Placing the ${i.block ?? ''} block`;
+    case 'add_frame': return `Framing ${Array.isArray(i.refs) ? i.refs.join(', ') : 'parts'} as "${i.title ?? ''}"`;
+    case 'remove_frame': return `Removing the frame "${i.title ?? ''}"`;
     case 'search_parts': return `Searching supplier parts for "${i.query ?? ''}"`;
     case 'assign_part': return `Assigning ${i.lcsc ?? ''} to ${i.ref ?? ''}`;
     case 'choose_parts': return 'Choosing real parts for the generic values';

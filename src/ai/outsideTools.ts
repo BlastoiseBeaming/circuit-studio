@@ -43,7 +43,7 @@ Start with app_status, then get_design, and reuse what is already there.
 
 Schematic
 - Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.
-- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs.
+- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).
 - Never take pin numbers from memory: read them with get_pins, or from what add_component returns.
 - A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.
 - Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.

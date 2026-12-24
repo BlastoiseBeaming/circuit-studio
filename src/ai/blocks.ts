@@ -115,6 +115,7 @@ const rp2040Minimal: BlockDef = {
     b.grow(84 * P, 70 * P);
     return {
       refs: b.refs,
+      frame: { title: 'RP2040 microcontroller', note: `The microcontroller with its flash memory, 12 MHz crystal, boot and reset buttons, USB resistors and debug header. Runs from ${V33}.` },
       nets: {
         supply_3v3: V33, core_1v1: V11, ground: GND, usb_d_plus: 'USB_D+', usb_d_minus: 'USB_D-',
         run: 'RUN', swclk: 'SWCLK', swdio: 'SWDIO',
@@ -168,6 +169,7 @@ const ldoAms1117: BlockDef = {
     b.grow(34 * P, 16 * P);
     return {
       refs: b.refs,
+      frame: { title: `${vout} V regulator`, note: `Makes ${out} (${vout} V) from ${vin}, up to 1 A. What it does not pass on becomes heat.` },
       nets: { input: vin, output: out, ground: 'GND' },
       notes: [
         'The AMS1117 needs at least 22 uF on its output to stay stable; do not reduce it.',
@@ -204,6 +206,7 @@ const ldoSot235: BlockDef = {
     b.grow(36 * P, 16 * P);
     return {
       refs: b.refs,
+      frame: { title: `${out} regulator`, note: `Makes ${out} from ${vin} with ${params.part || 'AP2112K-3.3'}, up to 0.6 A. Always on.` },
       nets: { input: vin, output: out, ground: 'GND' },
       notes: ['Pin 4 is not connected. Enable is tied to the input, so the regulator is always on.'],
       ...b.size(),
@@ -246,7 +249,7 @@ const ledIndicator: BlockDef = {
     b.net(led, '1', 'GND'); // cathode
     if (v > vf + 0.1) notes.push(`${formatOhms(r)} ohm gives about ${(((v - vf) / r) * 1000).toFixed(1)} mA through a ${color} LED (Vf ~${vf} V).`);
     b.grow(20 * P, 16 * P);
-    return { refs: b.refs, nets: { input: from, ground: 'GND' }, notes, ...b.size() };
+    return { refs: b.refs, frame: { title: `${color[0].toUpperCase() + color.slice(1)} LED on ${from}`, note: `Lights while ${from} is on.` }, nets: { input: from, ground: 'GND' }, notes, ...b.size() };
   },
 };
 
@@ -328,6 +331,7 @@ const buckTps54202: BlockDef = {
     b.grow(78 * P, 32 * P);
     return {
       refs: b.refs,
+      frame: { title: `Step-down converter to ${vout} V`, note: `Makes ${OUT} (${vout} V, up to ${iout} A) from ${VIN} (up to ${vin} V) by switching at 500 kHz.` },
       nets: { input: VIN, output: OUT, ground: GND, switch_node: SW },
       notes: [
         `Output is ${des.voutActual.toFixed(3)} V with ${formatOhms(des.rTop)} / ${formatOhms(des.rBottom)} (1% resistors) from the 0.596 V reference.`,
@@ -391,6 +395,10 @@ const usbCPower: BlockDef = {
     b.grow(54 * P, 40 * P);
     return {
       refs: b.refs,
+      frame: {
+        title: data ? 'USB-C connector' : 'USB-C power input',
+        note: data ? `Brings in 5 V on ${VBUS} and USB data on ${DP} and ${DM}. The two 5.1 k resistors ask the source for 5 V.` : `Brings in 5 V on ${VBUS}, no data. The two 5.1 k resistors ask the source for 5 V.`,
+      },
       nets: { vbus_5v: VBUS, ...(data ? { usb_d_plus: DP, usb_d_minus: DM } : {}), ground: 'GND' },
       notes: [
         data
@@ -613,6 +621,7 @@ const powerMuxTps2121: BlockDef = {
     ];
     return {
       refs: b.refs,
+      frame: { title: 'Supply switchover', note: `Feeds ${OUT} from ${IN1}, and from ${IN2} while ${IN1} is below about ${sw} V.${led ? ' The LED lights while it runs from the backup.' : ''}` },
       nets: { input_1: IN1, input_2: IN2, output: OUT, ground: GND, ...(led ? { status: net('ST') } : {}) },
       notes,
       ...b.size(),

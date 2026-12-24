@@ -11,6 +11,7 @@ import { labelAt, placedLabel } from '../core/labels';
 import { zoneFills } from '../core/zones';
 import { allFootprints, embedDefs, findFootprint, findSymbol, libraryDevices } from '../library';
 import { moveItems, moveOfPart, moveWithTracks } from '../pcb/follow';
+import { frameOfPart, frameRefs, putInFrame, takeOut } from '../schematic/frames';
 import { importDxfOutline } from '../pcb/importOutline';
 import { LibraryCredit } from '../parts/Credit';
 import { reconnect } from '../pcb/reconnect';
@@ -24,6 +25,28 @@ export function Field({ label, children, hint }: { label: string; children: Reac
       <span className="field-label" title={hint}>{label}</span>
       {children}
     </label>
+  );
+}
+
+/** A few lines of text: kept when the field is left or with Ctrl+Enter, put back as it was with Escape. */
+export function NoteInput({ value, onCommit }: { value: string; onCommit: (v: string) => void }) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  return (
+    <textarea
+      className="input note-input"
+      rows={3}
+      value={text}
+      placeholder="A sentence or two, shown under the frame"
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => text !== value && onCommit(text)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          setText(value);
+          e.currentTarget.blur();
+        } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) e.currentTarget.blur();
+      }}
+    />
   );
 }
 
@@ -173,6 +196,7 @@ function SchematicProps() {
   const labels = sheet.labels.filter((l) => sel.has(l.id));
   const texts = sheet.texts.filter((t) => sel.has(t.id));
   const wires = sheet.wires.filter((w) => sel.has(w.id));
+  const frames = sheet.frames.filter((f) => sel.has(f.id));
   const edit = (id: string, fn: (c: (typeof comps)[number], d: Project) => void) =>
     doc.update((d) => {
       const c = getSheet(d, sheetId).components.find((x) => x.id === id);
@@ -212,6 +236,18 @@ function SchematicProps() {
           <Field label="Unit" hint="This symbol stands for a part with several units in one package. Units placed with the same reference are one part">
             <select className="input" value={c.unit ?? 1} onChange={(e) => edit(c.id, (x) => { x.unit = Number(e.target.value); })}>
               {Array.from({ length: sym!.units! }, (_, i) => <option key={i} value={i + 1}>{String.fromCharCode(65 + i)} (unit {i + 1} of {sym!.units})</option>)}
+            </select>
+          </Field>
+        )}
+        {sheet.frames.some((f) => f.parts?.length) && (
+          <Field label="Frame" hint="The section this part belongs to. Its frame is drawn round its parts wherever they are">
+            <select className="input" value={frameOfPart(sheet, c.id)?.id ?? ''} onChange={(e) => doc.update((d) => {
+              const s = getSheet(d, sheetId);
+              if (e.target.value) putInFrame(d, s, e.target.value, [c.id]);
+              else takeOut(s, [c.id]);
+            })}>
+              <option value="">(none)</option>
+              {sheet.frames.filter((f) => f.parts?.length).map((f) => <option key={f.id} value={f.id}>{f.title || 'Frame without a title'}</option>)}
             </select>
           </Field>
         )}
@@ -280,6 +316,39 @@ function SchematicProps() {
       </div>
     );
   }
+  if (frames.length === 1 && selection.length === 1) {
+    const f = frames[0];
+    const upd = (fn: (f: (typeof frames)[number]) => void) => doc.update((d) => {
+      const x = getSheet(d, sheetId).frames.find((y) => y.id === f.id);
+      if (x) fn(x);
+    });
+    const refs = frameRefs(sheet, f);
+    return (
+      <div className="props">
+        <div className="props-head">Frame</div>
+        <Field label="Title"><TextInput value={f.title} placeholder="What this section is" onCommit={(v) => upd((x) => { x.title = v.trim(); })} /></Field>
+        <label className="field">
+          <span className="field-label">What it does</span>
+          <NoteInput value={f.note ?? ''} onCommit={(v) => upd((x) => { if (v.trim()) x.note = v.trim(); else delete x.note; })} />
+        </label>
+        {refs.length ? (
+          <>
+            <div className="props-sub">Parts</div>
+            <div className="mono small">{refs.join(', ')}</div>
+            <p className="muted small">The frame is drawn round these parts wherever they are; drag it by its line or its title and they come along. Delete removes the frame only. A part changes its frame in its own properties.</p>
+          </>
+        ) : (
+          <>
+            <div className="grid2">
+              <Field label="Width"><NumInput value={f.w} min={2} step={1.27} onCommit={(v) => upd((x) => { x.w = v; })} /></Field>
+              <Field label="Height"><NumInput value={f.h} min={2} step={1.27} onCommit={(v) => upd((x) => { x.h = v; })} /></Field>
+            </div>
+            <p className="muted small">This frame belongs to no parts and stays where it is. To frame parts, select them and press B.</p>
+          </>
+        )}
+      </div>
+    );
+  }
   if (texts.length === 1 && selection.length === 1) {
     const t = texts[0];
     const upd = (fn: (t: (typeof texts)[number]) => void) => doc.update((d) => {
@@ -298,8 +367,8 @@ function SchematicProps() {
     return (
       <div className="props">
         <div className="props-head">{selection.length} items selected</div>
-        <div className="muted small">{[comps.length && `${comps.length} components`, wires.length && `${wires.length} wires`, labels.length && `${labels.length} labels`].filter(Boolean).join(', ')}</div>
-        <p className="muted small">Drag to move, R to rotate, Del to delete.</p>
+        <div className="muted small">{[comps.length && `${comps.length} components`, wires.length && `${wires.length} wires`, labels.length && `${labels.length} labels`, frames.length && `${frames.length} frames`].filter(Boolean).join(', ')}</div>
+        <p className="muted small">Drag to move, R to rotate, Del to delete{comps.some((c) => !findSymbol(project, c.symbolId)?.power) ? ', B puts a frame round the parts' : ''}.</p>
       </div>
     );
   }

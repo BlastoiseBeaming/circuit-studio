@@ -17,10 +17,10 @@ export const DEFAULT_RULES: DesignRules = {
 };
 
 export function newSheet(name = 'Sheet 1'): Sheet {
-  return { id: uid('sh'), name, components: [], wires: [], labels: [], junctions: [], noConnects: [], texts: [] };
+  return { id: uid('sh'), name, components: [], wires: [], labels: [], junctions: [], noConnects: [], texts: [], frames: [] };
 }
 
-export const sheetIsEmpty = (s: Sheet): boolean => ![s.components, s.wires, s.labels, s.junctions, s.noConnects, s.texts].some((l) => l.length);
+export const sheetIsEmpty = (s: Sheet): boolean => ![s.components, s.wires, s.labels, s.junctions, s.noConnects, s.texts, s.frames].some((l) => l.length);
 
 /** Add a sheet at the end. Names are made unique so that sheets can be told apart. */
 export function addSheet(draft: Project, name: string): Sheet {

@@ -271,6 +271,12 @@ textarea.input { resize: vertical; min-height: 60px; }
 .sch-label.hl text, .sch-label.selected text { fill: #fff; }
 .sch-nc { stroke: #8ab4f8; stroke-width: 0.18; fill: none; }
 .sch-nc.selected { stroke: #fff; }
+.note-input { resize: vertical; min-height: 54px; font: inherit; line-height: 1.35; }
+.sch-frame rect { fill: rgba(120, 140, 180, 0.035); stroke: #5f6f8f; stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 7 4; }
+.sch-frame-title { fill: #c9d3e8; font-weight: 600; font-family: 'Segoe UI', system-ui, sans-serif !important; }
+.sch-frame-note { fill: #8792a8; font-family: 'Segoe UI', system-ui, sans-serif !important; }
+.sch-frame.selected rect { stroke: var(--accent); fill: rgba(76, 154, 255, 0.06); }
+.sch-frame.selected .sch-frame-title { fill: #fff; }
 .sch-text { fill: #9aa3b5; font-family: 'Segoe UI', system-ui, sans-serif !important; }
 .sch-text.selected { fill: #fff; }
 

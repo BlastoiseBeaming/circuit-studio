@@ -1,6 +1,6 @@
 // Schematic capture: place symbols, draw wires, label nets.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Project, Rot, SchComponent, Sheet } from '../core/types';
+import type { Project, Rot, SchComponent, SchFrame, Sheet } from '../core/types';
 import { doc, setStatus, ui, useDoc, useUi, type SchTool } from '../core/store';
 import { type BBox, pointInsideSeg, pointOnSeg, ptKey, rotatePt, samePt, snap } from '../core/geom';
 import { buildNetlist, componentPins, junctionDots, nextRef, sheetPins } from '../core/netlist';
@@ -9,8 +9,9 @@ import { uid } from '../core/ids';
 import { findSymbol } from '../library';
 import { clickCount, useViewport } from '../ui/viewport';
 import { askText, isTyping, toast } from '../ui/dialogs';
-import { applyMove, componentBBox, hitTest, itemsInBox, planMove, sheetBBox, tidyWires, type MovePlan } from './schgeom';
-import { ComponentView, LabelView } from './render';
+import { applyMove, componentBBox, hitTest, itemsInBox, planMove, tidyWires, type MovePlan } from './schgeom';
+import { addFrameAt, addFrameRound, frameAt, frameBox, frameContents, frameLook, frameParts, partsInBox, pruneFrames, putInFrame, sheetExtent } from './frames';
+import { ComponentView, FrameView, LabelView } from './render';
 import { SheetTabs } from './SheetTabs';
 import { Icon } from '../ui/icons';
 
@@ -36,10 +37,14 @@ interface DragState {
   wasSelected?: boolean;
   additive: boolean;
   box: boolean;
+  /** The box being dragged is a new frame, not a selection. */
+  frame?: boolean;
+  /** Frames without parts that move with the selection. */
+  loose?: Set<string>;
 }
 
 interface Clip {
-  sheet: Pick<Sheet, 'components' | 'wires' | 'labels' | 'junctions' | 'noConnects' | 'texts'>;
+  sheet: Pick<Sheet, 'components' | 'wires' | 'labels' | 'junctions' | 'noConnects' | 'texts' | 'frames'>;
   symbols: Project['symbols'];
   footprints: Project['footprints'];
   ox: number;
@@ -54,6 +59,7 @@ const TOOLS: { id: SchTool; icon: string; label: string; key: string }[] = [
   { id: 'noconnect', icon: 'noconnect', label: 'No-connect flag', key: 'Q' },
   { id: 'junction', icon: 'junction', label: 'Junction dot', key: 'J' },
   { id: 'text', icon: 'text', label: 'Text note', key: 'T' },
+  { id: 'frame', icon: 'frame', label: 'Frame round a section', key: 'B' },
 ];
 
 /** Add one wire segment, splitting any wire it ends on so the joint is a real T. */
@@ -79,6 +85,9 @@ function deleteItems(sheet: Sheet, ids: Set<string>): void {
   sheet.junctions = sheet.junctions.filter((j) => !ids.has(j.id));
   sheet.noConnects = sheet.noConnects.filter((n) => !ids.has(n.id));
   sheet.texts = sheet.texts.filter((t) => !ids.has(t.id));
+  // A frame is taken away by itself; its parts stay. A frame whose parts are all gone goes with them.
+  sheet.frames = sheet.frames.filter((f) => !ids.has(f.id));
+  pruneFrames(sheet);
 }
 
 /** Rotate or mirror the selection about its centre. */
@@ -191,7 +200,7 @@ export function SchematicEditor() {
   }, [net, pins, sheet.noConnects]);
 
   // ------------------------------------------------------------- view
-  const fitAll = useCallback(() => vp.fit(sheetBBox(doc.get(), getSheet(doc.get(), ui.get().sheetId)), 60), [vp.fit]);
+  const fitAll = useCallback(() => vp.fit(sheetExtent(doc.get(), getSheet(doc.get(), ui.get().sheetId)), 60), [vp.fit]);
   useEffect(() => {
     const t = setTimeout(fitAll, 30);
     return () => clearTimeout(t);
@@ -236,8 +245,32 @@ export function SchematicEditor() {
   };
 
   // ------------------------------------------------------------ edits
+  /** Ask what a new frame is called and put it on the sheet: round the given parts, or as the box that was drawn. */
+  const newFrame = async (ids: string[], area: BBox | null): Promise<void> => {
+    const title = await askText({ title: 'Frame round a section', label: ids.length ? `What are these ${ids.length === 1 ? 'part' : `${ids.length} parts`}? The frame stays round them wherever they go.` : 'What is this section?', placeholder: 'e.g. 3.3 V regulator' });
+    if (title === null) return;
+    let made = '';
+    doc.update((d) => {
+      const s = getSheet(d, sheet.id);
+      // A plain box stands on the grid like everything else that is drawn by hand.
+      const on = (v: number): number => snap(v, SCH_GRID);
+      const f = ids.length ? addFrameRound(d, s, ids, title) : area ? addFrameAt(s, { x1: on(area.x1), y1: on(area.y1), x2: on(area.x2), y2: on(area.y2) }, title) : null;
+      if (f) made = f.id;
+    });
+    if (made) ui.patch({ selection: [made], schTool: 'select', placing: null, highlightNet: null });
+  };
+
   const setTool = (t: SchTool) => {
     setWire(null);
+    // With parts selected the frame goes round them at once; with none, it is drawn on the sheet.
+    if (t === 'frame') {
+      const chosen = new Set(ui.get().selection);
+      const ids = sheet.components.filter((c) => chosen.has(c.id) && !findSymbol(project, c.symbolId)?.power).map((c) => c.id);
+      if (ids.length) {
+        void newFrame(ids, null);
+        return;
+      }
+    }
     ui.patch({ schTool: t, placing: t === 'place' ? ui.get().placing : null });
   };
 
@@ -271,7 +304,17 @@ export function SchematicEditor() {
     if (!p) return;
     try {
       doc.update((d) => {
-        addComponent(d, sheet.id, { symbolId: p.symbolId, footprintId: p.footprintId, value: p.value, x, y, rot: p.rot, mirror: p.mirror, part: p.part });
+        const c = addComponent(d, sheet.id, { symbolId: p.symbolId, footprintId: p.footprintId, value: p.value, x, y, rot: p.rot, mirror: p.mirror, part: p.part });
+        // A new part put down inside a frame that is round parts belongs to that section.
+        const s = getSheet(d, sheet.id);
+        if (findSymbol(d, c.symbolId)?.power) return;
+        const b = componentBBox(d, c, false);
+        const home = s.frames.find((f) => {
+          if (!f.parts?.length) return false;
+          const o = frameBox(d, s, f);
+          return b.x1 >= o.x1 && b.x2 <= o.x2 && b.y1 >= o.y1 && b.y2 <= o.y2;
+        });
+        if (home) putInFrame(d, s, home.id, [c.id]);
       });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
@@ -308,6 +351,15 @@ export function SchematicEditor() {
         const tt = getSheet(d, sheet.id).texts.find((x) => x.id === id);
         if (tt) tt.text = v;
       });
+      return;
+    }
+    const f = sheet.frames.find((x) => x.id === id);
+    if (f) {
+      const v = await askText({ title: 'Title of the frame', value: f.title });
+      if (v !== null) doc.update((d) => {
+        const ff = getSheet(d, sheet.id).frames.find((x) => x.id === id);
+        if (ff) ff.title = v.trim();
+      });
     }
   };
 
@@ -327,10 +379,18 @@ export function SchematicEditor() {
   const copySelection = (): boolean => {
     const ids = new Set(ui.get().selection);
     if (!ids.size) return false;
+    // A frame that is selected is copied as the section it is: with its parts and what goes with them.
+    const contents = frameContents(project, sheet);
+    for (const f of sheet.frames) if (ids.has(f.id)) for (const id of contents.get(f.id)?.ids ?? []) ids.add(id);
     const pick = <T extends { id: string }>(l: T[]) => l.filter((i) => ids.has(i.id));
+    // A frame is copied when it is selected itself, with the place it is drawn at.
+    const frames = pick(sheet.frames).map((f) => {
+      const b = frameBox(project, sheet, f);
+      return { ...f, x: b.x1, y: b.y1, w: b.x2 - b.x1, h: b.y2 - b.y1 };
+    });
     const part = {
       components: pick(sheet.components), wires: pick(sheet.wires), labels: pick(sheet.labels),
-      junctions: pick(sheet.junctions), noConnects: pick(sheet.noConnects), texts: pick(sheet.texts),
+      junctions: pick(sheet.junctions), noConnects: pick(sheet.noConnects), texts: pick(sheet.texts), frames,
     };
     let ox = Infinity, oy = Infinity;
     for (const c of part.components) {
@@ -341,7 +401,7 @@ export function SchematicEditor() {
       ox = Math.min(ox, w.x1, w.x2);
       oy = Math.min(oy, w.y1, w.y2);
     }
-    for (const o of [...part.labels, ...part.junctions, ...part.noConnects, ...part.texts]) {
+    for (const o of [...part.labels, ...part.junctions, ...part.noConnects, ...part.texts, ...part.frames]) {
       ox = Math.min(ox, o.x);
       oy = Math.min(oy, o.y);
     }
@@ -356,6 +416,7 @@ export function SchematicEditor() {
     const dx = snap(cursor.x - clip.ox, SCH_GRID);
     const dy = snap(cursor.y - clip.oy, SCH_GRID);
     const newIds: string[] = [];
+    const copyOf = new Map<string, string>();
     doc.update((d) => {
       const s = getSheet(d, sheet.id);
       const used = new Set<string>();
@@ -367,6 +428,7 @@ export function SchematicEditor() {
         used.add(ref);
         const id = uid('c');
         newIds.push(id);
+        copyOf.set(c.id, id);
         s.components.push({ ...structuredClone(c), id, ref, x: c.x + dx, y: c.y + dy });
       }
       for (const w of clip.sheet.wires) {
@@ -385,6 +447,15 @@ export function SchematicEditor() {
       dup(clip.sheet.junctions, s.junctions, 'j');
       dup(clip.sheet.noConnects, s.noConnects, 'n');
       dup(clip.sheet.texts, s.texts, 't');
+      // A copied frame is round the copies of its parts; without any of them it is a plain box.
+      for (const f of clip.sheet.frames) {
+        const id = uid('f');
+        const parts = (f.parts ?? []).map((p) => copyOf.get(p)).filter((p): p is string => !!p);
+        if (f.parts?.length && !parts.length) continue;
+        newIds.push(id);
+        const { parts: _, ...rest } = f;
+        s.frames.push({ ...rest, id, x: f.x + dx, y: f.y + dy, ...(parts.length ? { parts } : {}) });
+      }
     });
     ui.patch({ selection: newIds, schTool: 'select', placing: null });
   };
@@ -437,6 +508,12 @@ export function SchematicEditor() {
       });
       return;
     }
+    if (tool === 'frame') {
+      // Drag a box: the parts inside it become the frame's, or it stays a plain box.
+      e.currentTarget.setPointerCapture(e.pointerId);
+      drag.current = { startX: w.x, startY: w.y, clientX: e.clientX, clientY: e.clientY, moving: false, additive: false, box: true, frame: true };
+      return;
+    }
     if (tool === 'text') {
       const p = snapPoint(w.x, w.y, false);
       void askText({ title: 'Text note', placeholder: 'Note shown on the schematic' }).then((text) => {
@@ -447,8 +524,9 @@ export function SchematicEditor() {
       });
       return;
     }
-    // Select tool.
-    const hit = hitTest(project, sheet, w.x, w.y, 5 / view.k);
+    // Select tool. A frame is picked by its line or its title; what is inside it comes first.
+    const framed = frameAt(project, sheet, w.x, w.y, 5 / view.k);
+    const hit = hitTest(project, sheet, w.x, w.y, 5 / view.k) ?? (framed ? { kind: 'frame' as const, id: framed.id } : null);
     const additive = e.shiftKey || e.ctrlKey || e.metaKey;
     if (hit && clicks >= 2) {
       void editItem(hit.id);
@@ -488,12 +566,26 @@ export function SchematicEditor() {
       if (!sel.length) return;
       d.moving = true;
       d.base = getSheet(doc.get(), sheet.id);
-      d.plan = planMove(doc.get(), d.base, sel);
+      // A frame that is dragged takes along its parts and what goes with them: their wires, supply
+      // symbols and name tags. One without parts moves by itself.
+      const chosen = new Set(sel);
+      const frames = d.base.frames.filter((f) => chosen.has(f.id));
+      const contents = frameContents(doc.get(), d.base);
+      const held = frames.flatMap((f) => contents.get(f.id)?.ids ?? []);
+      d.loose = new Set(frames.filter((f) => !frameParts(d.base!, f).length).map((f) => f.id));
+      d.plan = planMove(doc.get(), d.base, [...sel, ...held]);
     }
     const dx = snap(w.x - d.startX, SCH_GRID);
     const dy = snap(w.y - d.startY, SCH_GRID);
-    const base = d.base!, plan = d.plan!;
-    doc.update((draft) => applyMove(getSheet(draft, sheet.id), base, plan, dx, dy), { transient: true });
+    const base = d.base!, plan = d.plan!, loose = d.loose ?? new Set<string>();
+    doc.update((draft) => {
+      const s = getSheet(draft, sheet.id);
+      applyMove(s, base, plan, dx, dy);
+      for (const f of s.frames) {
+        const was = loose.has(f.id) ? base.frames.find((b) => b.id === f.id) : undefined;
+        if (was) Object.assign(f, { x: was.x + dx, y: was.y + dy });
+      }
+    }, { transient: true });
   };
 
   const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -511,11 +603,20 @@ export function SchematicEditor() {
     if (!d) return;
     e.currentTarget.releasePointerCapture?.(e.pointerId);
     if (d.box) {
-      if (box) {
-        const ids = itemsInBox(project, sheet, box);
+      if (box && d.frame) {
+        setBox(null);
+        const ids = partsInBox(project, sheet, box);
+        if (ids.length || (box.x2 - box.x1 > 5 && box.y2 - box.y1 > 5)) void newFrame(ids, box);
+        else setTool('select');
+      } else if (box) {
+        const inside = (f: SchFrame): boolean => {
+          const b = frameLook(project, sheet, f).box;
+          return b.x1 >= box.x1 && b.x2 <= box.x2 && b.y1 >= box.y1 && b.y2 <= box.y2;
+        };
+        const ids = [...itemsInBox(project, sheet, box), ...sheet.frames.filter(inside).map((f) => f.id)];
         ui.patch({ selection: d.additive ? [...new Set([...selection, ...ids])] : ids, highlightNet: null });
         setBox(null);
-      }
+      } else if (d.frame) setTool('select');
       return;
     }
     if (d.moving) {
@@ -554,7 +655,7 @@ export function SchematicEditor() {
           e.preventDefault();
         } else if (k === 'a') {
           const s = getSheet(doc.get(), sheet.id);
-          ui.patch({ selection: [...s.components, ...s.wires, ...s.labels, ...s.junctions, ...s.noConnects, ...s.texts].map((i) => i.id) });
+          ui.patch({ selection: [...s.components, ...s.wires, ...s.labels, ...s.junctions, ...s.noConnects, ...s.texts, ...s.frames].map((i) => i.id) });
           e.preventDefault();
         }
         return;
@@ -569,6 +670,7 @@ export function SchematicEditor() {
       else if (k === 'q') setTool('noconnect');
       else if (k === 'j') setTool('junction');
       else if (k === 't') setTool('text');
+      else if (k === 'b') setTool('frame');
       else if (k === 'r') transform('rotate');
       else if (k === 'x') transform('mirrorX');
       else if (k === 'y') transform('mirrorY');
@@ -604,6 +706,7 @@ export function SchematicEditor() {
     : tool === 'noconnect' ? 'Click a pin that is meant to stay unconnected'
     : tool === 'junction' ? 'Click where two crossing wires should join'
     : tool === 'text' ? 'Click to add a note'
+    : tool === 'frame' ? 'Drag a box round a section: the parts inside it become the frame\'s. Esc stops'
     : 'Drag to move, R rotates, X / Y mirror, Del deletes, double-click edits';
 
   return (
@@ -637,6 +740,7 @@ export function SchematicEditor() {
           </defs>
           {showGrid && <rect width="100%" height="100%" fill="url(#sch-grid)" />}
           <g transform={`translate(${view.x} ${view.y}) scale(${view.k})`}>
+            {sheet.frames.map((f) => <FrameView key={f.id} look={frameLook(project, sheet, f)} frame={f} selected={selSet.has(f.id)} />)}
             {sheet.wires.map((w) => (
               <line
                 key={w.id}

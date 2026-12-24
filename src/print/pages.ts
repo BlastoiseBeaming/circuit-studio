@@ -8,7 +8,8 @@ import { sheetIsEmpty } from '../core/project';
 import { padHole, padPrim, primOutline } from '../core/shapes';
 import { strokeWidth, textStrokes } from '../core/strokeFont';
 import { findFootprint, findSymbol } from '../library';
-import { dirText, dirVec, fieldPositions, sheetBBox, symbolBBox, toWorldBBox } from '../schematic/schgeom';
+import { dirText, dirVec, fieldPositions, symbolBBox, toWorldBBox } from '../schematic/schgeom';
+import { frameLook, NOTE_SIZE, sheetExtent, TITLE_SIZE } from '../schematic/frames';
 import { generateBom } from '../fab/bom';
 import { arc, circle, clip, line, type Page, poly, rect, type Seg, textWidth } from './pdf';
 
@@ -146,12 +147,19 @@ function drawLabel(g: Plot, l: NetLabel, p: Palette): void {
 
 function schematicPage(project: Project, sheet: Sheet, o: PrintOptions, p: Palette): Page {
   const { page, area } = blank(o.paper, o, project, project.sheets.length > 1 ? sheet.name : 'Schematic', p);
-  const b = sheetBBox(project, sheet);
+  const b = sheetExtent(project, sheet);
   if (!bboxValid(b)) return page;
   const w = Math.max(1, b.x2 - b.x1), h = Math.max(1, b.y2 - b.y1);
   // Large enough to read, but a small circuit does not have to fill the page.
   const k = Math.min(area.w / w, area.h / h, 2);
   const g = new Plot(page, k, area.x + (area.w - w * k) / 2 - b.x1 * k, area.y + (area.h - h * k) / 2 - b.y1 * k);
+  // Frames lie under everything: a dashed box, its title above it, what the section does below.
+  for (const f of sheet.frames) {
+    const { box, title, note } = frameLook(project, sheet, f);
+    g.path(rect(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1), { stroke: p.frame, width: 0.15, dash: [1.4 * k, 0.9 * k] });
+    if (f.title) g.text(title.x, title.y - TITLE_SIZE * 0.36, f.title, TITLE_SIZE, p.ink, { bold: true });
+    note.lines.forEach((text, i) => g.text(note.x, note.y + i * NOTE_SIZE * 1.25 - NOTE_SIZE * 0.36, text, NOTE_SIZE, p.text));
+  }
   for (const s of sheet.wires) g.path(line(s.x1, s.y1, s.x2, s.y2), { stroke: p.wire, width: 0.2 });
   for (const d of [...junctionDots(project, sheet), ...sheet.junctions]) g.path(circle(d.x, d.y, 0.42), { fill: p.wire });
   for (const c of sheet.components) {

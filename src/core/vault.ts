@@ -70,7 +70,7 @@ const partCount = (p: Project): number => p.sheets.reduce((n, s) => n + s.compon
 /** True when there is nothing in the project anyone would miss. */
 export function isBlank(p: Project): boolean {
   const b = p.board;
-  return p.sheets.every((s) => ![s.components, s.wires, s.labels, s.junctions, s.noConnects, s.texts].some((l) => l.length)) && ![b.components, b.tracks, b.vias, b.zones, b.graphics, b.cutouts].some((l) => l.length);
+  return p.sheets.every((s) => ![s.components, s.wires, s.labels, s.junctions, s.noConnects, s.texts, s.frames ?? []].some((l) => l.length)) && ![b.components, b.tracks, b.vias, b.zones, b.graphics, b.cutouts].some((l) => l.length);
 }
 
 const explain = (err: unknown): string => {

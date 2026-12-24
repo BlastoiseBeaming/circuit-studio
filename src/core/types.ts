@@ -160,6 +160,24 @@ export interface SchText {
   size: number;
 }
 
+/**
+ * A box round a section of a sheet, with what the section is and does. A drawing only: it
+ * connects nothing. Use schematic/frames.ts for where it is.
+ */
+export interface SchFrame {
+  id: string;
+  title: string;
+  /** What the section does, in a sentence or two. */
+  note?: string;
+  /** Ids of the parts it belongs to. While any of them is on the sheet it is drawn round them, wherever they are. */
+  parts?: string[];
+  /** Where it is when it belongs to no parts: top left corner, width and height. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface Sheet {
   id: string;
   name: string;
@@ -169,6 +187,7 @@ export interface Sheet {
   junctions: Junction[];
   noConnects: NoConnect[];
   texts: SchText[];
+  frames: SchFrame[];
 }
 
 // ------------------------------------------------------------- footprints

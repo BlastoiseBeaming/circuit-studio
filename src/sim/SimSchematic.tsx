@@ -6,8 +6,9 @@ import { buildNetlist, junctionDots, sheetPins } from '../core/netlist';
 import { doc, ui, useDoc, useStore, useUi } from '../core/store';
 import type { Project, Sheet } from '../core/types';
 import { findSymbol } from '../library';
-import { ComponentView, LabelView } from '../schematic/render';
-import { componentBBox, hitTest, sheetBBox } from '../schematic/schgeom';
+import { ComponentView, FrameView, LabelView } from '../schematic/render';
+import { componentBBox, hitTest } from '../schematic/schgeom';
+import { frameLook, sheetExtent } from '../schematic/frames';
 import { useViewport } from '../ui/viewport';
 import { statsOf } from './findings';
 import { si } from './format';
@@ -19,6 +20,7 @@ const Drawing = memo(function Drawing({ project, sheet }: { project: Project; sh
   const dots = useMemo(() => junctionDots(project, sheet), [project.symbols, sheet]);
   return (
     <>
+      {sheet.frames.map((f) => <FrameView key={f.id} frame={f} look={frameLook(project, sheet, f)} />)}
       {sheet.wires.map((w) => <line key={w.id} className="sch-wire" x1={w.x1} y1={w.y1} x2={w.x2} y2={w.y2} />)}
       {dots.map((d) => <circle key={`${d.x},${d.y}`} className="sch-junction" cx={d.x} cy={d.y} r={0.42} />)}
       {sheet.junctions.map((j) => <circle key={j.id} className="sch-junction" cx={j.x} cy={j.y} r={0.42} />)}
@@ -55,7 +57,7 @@ export function SimSchematic() {
     let t = 0;
     const fit = (): void => {
       clearTimeout(t);
-      t = window.setTimeout(() => vp.fit(sheetBBox(doc.get(), getSheet(doc.get(), ui.get().sheetId)), 28), 40);
+      t = window.setTimeout(() => vp.fit(sheetExtent(doc.get(), getSheet(doc.get(), ui.get().sheetId)), 28), 40);
     };
     const ro = new ResizeObserver(fit);
     ro.observe(el);

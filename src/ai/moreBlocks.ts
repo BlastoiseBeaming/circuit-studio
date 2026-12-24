@@ -68,6 +68,7 @@ const chargerTp4056: BlockDef = {
     const real = 1200 / rProg;
     return {
       refs: b.refs,
+      frame: { title: 'Battery charger', note: `Charges one lithium cell on ${BAT} from ${VIN} with about ${real.toFixed(2)} A. The red LED lights while it charges, the green one when it is done.` },
       nets: { input_5v: VIN, battery: BAT, ground: GND },
       notes: [
         `Charge current is about ${real.toFixed(2)} A (${formatOhms(rProg)} on PROG). Check that the cell allows it: usually up to its capacity in an hour, and half of that is kinder to it.`,
@@ -142,6 +143,7 @@ const esp32s3: BlockDef = {
     b.grow(72 * P, 62 * P);
     return {
       refs: b.refs,
+      frame: { title: 'ESP32-S3 module', note: `Wi-Fi and Bluetooth module with its reset and boot buttons${usb ? ', programmed over USB' : ''}${serial ? `${usb ? ' and' : ','} with a serial header` : ''}. Runs from ${V33}.` },
       nets: { supply_3v3: V33, ground: GND, reset: EN, boot: BOOT, ...(usb ? { usb_d_plus: params.dp_net || 'USB_D+', usb_d_minus: params.dm_net || 'USB_D-' } : {}) },
       notes: [
         `${V33} must be able to deliver 0.5 A: the module draws short bursts of that when it sends. On average it needs far less, around 0.1 A, which is what decides how warm the regulator gets.`,
@@ -223,6 +225,7 @@ const motorDrv8833: BlockDef = {
     b.grow(82 * P, 38 * P);
     return {
       refs: b.refs,
+      frame: { title: 'Motor driver', note: `Runs two small DC motors or one stepper from ${VM}, forwards and backwards, limited to about ${real.toFixed(2)} A each.` },
       nets: { motor_supply: VM, logic_supply: VCC, ground: GND, ...Object.fromEntries(inputs.map(([, n]) => [n.toLowerCase(), net(n)])), sleep: net('SLEEP'), fault: net('FAULT'), ...Object.fromEntries(outputs.map(([, n]) => [n.toLowerCase(), net(n)])) },
       notes: [
         `Connect ${inputs.map(([, n]) => net(n)).join(', ')} to outputs of the microcontroller. Per motor: IN1 high and IN2 low runs it one way, the other way round runs it backwards, both low lets it coast, both high brakes it. Speed is set by switching one of the two on and off quickly (PWM).`,
@@ -277,6 +280,7 @@ const sensorBme280: BlockDef = {
     b.grow(62 * P, 18 * P);
     return {
       refs: b.refs,
+      frame: { title: 'BME280 sensor', note: `Measures temperature, humidity and air pressure. Read over I2C on ${SDA} and ${SCL}, address ${address}.` },
       nets: { supply: VDD, sda: SDA, scl: SCL, ground: GND },
       notes: [
         `Its I2C address is ${address}. One pair of pull-ups per bus is enough: place further sensors with pull_ups "no".`,
@@ -331,6 +335,7 @@ const mosfetSwitch: BlockDef = {
     const watts = amps * amps * 0.048;
     return {
       refs: b.refs,
+      frame: { title: 'Load switch', note: `${CTL} high switches on the load between ${SUP} and ${OUT}, up to ${amps} A.` },
       nets: { control: CTL, load_supply: SUP, load_switched: OUT, ground: GND },
       notes: [
         `${CTL} high switches the load on. It is off while the microcontroller starts. The load sits between ${SUP} and ${OUT}; its negative side is not ground.`,

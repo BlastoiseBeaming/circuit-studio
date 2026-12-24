@@ -251,7 +251,7 @@ describe('arranging a schematic', () => {
     const p = produce(await CIRCUITS['a switching supply with an LED'](), (d) => {
       const sid = d.sheets[0].id;
       d.sheets[0].texts.push({ id: 'note', x: 10, y: 10, text: 'Check the inductor', size: 2 });
-      d.sheets.push({ id: 's2', name: 'Two', components: [], wires: [], labels: [], junctions: [], noConnects: [], texts: [] });
+      d.sheets.push({ id: 's2', name: 'Two', components: [], wires: [], labels: [], junctions: [], noConnects: [], texts: [], frames: [] });
       const r = addComponent(d, 's2', { symbolId: 'R', x: 50, y: 50, value: '1k' });
       connectPinToNet(d, 's2', r.id, '1', 'U1_FB');
       connectPinToNet(d, 's2', r.id, '2', 'GND');

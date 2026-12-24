@@ -2,9 +2,10 @@
 // group; text is drawn separately in sheet coordinates so it never ends up
 // mirrored or upside down.
 import { memo } from 'react';
-import type { NetLabel, Rot, SchComponent, SymbolDef, SymPin, SymShape } from '../core/types';
+import type { NetLabel, Rot, SchComponent, SchFrame, SymbolDef, SymPin, SymShape } from '../core/types';
 import { rotatePt, schDir, schToWorld } from '../core/geom';
 import { dirText, dirVec, fieldPositions, symbolBBox } from './schgeom';
+import { type FrameLook, NOTE_SIZE, TITLE_SIZE } from './frames';
 
 function arcPath(cx: number, cy: number, r: number, a0: number, a1: number): string {
   let sweep = (((a1 - a0) % 360) + 360) % 360;
@@ -188,5 +189,17 @@ export function SymbolPreview({ symbol, size = 72, allNames }: { symbol: SymbolD
         {(allNames || symbol.pins.length <= 16) && symbol.pins.map((p, i) => <g key={i}>{pinTexts(probe, symbol, p, String(i))}</g>)}
       </g>
     </svg>
+  );
+}
+
+/** A frame as it is drawn: a dashed line, its title above the top left corner, what it does below the bottom left. */
+export function FrameView({ frame, look, selected }: { frame: SchFrame; look: FrameLook; selected?: boolean }) {
+  const { box, title, note } = look;
+  return (
+    <g className={`sch-frame${selected ? ' selected' : ''}${frame.parts?.length ? '' : ' loose'}`}>
+      <rect x={box.x1} y={box.y1} width={Math.max(0, box.x2 - box.x1)} height={Math.max(0, box.y2 - box.y1)} rx={1.2} />
+      {frame.title && <text className="sch-frame-title" x={title.x} y={title.y} fontSize={TITLE_SIZE}>{frame.title}</text>}
+      {note.lines.map((line, i) => <text key={i} className="sch-frame-note" x={note.x} y={note.y + i * NOTE_SIZE * 1.25} fontSize={NOTE_SIZE}>{line}</text>)}
+    </g>
   );
 }

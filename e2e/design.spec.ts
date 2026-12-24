@@ -172,6 +172,129 @@ test('arranges and wires a sheet at the press of a button, and undoes it in one 
   await expect(app.locator('.sch-label', { hasText: 'TIMING' })).toHaveCount(4);
 });
 
+test('puts a frame round a section: it follows its parts, moves them when it is dragged, and is printed', async ({ app }) => {
+  const place = async (name: string, x: number, y: number) => {
+    await app.locator('.lib-item', { hasText: name }).first().click();
+    await clickAt(app, x, y);
+    await app.keyboard.press('Escape');
+    await app.keyboard.press('Escape');
+  };
+  await place('Resistor', 60, 50);
+  await place('Capacitor', 80, 50);
+  await place('Inductor', 150, 50);
+  const spots = (p: Awaited<ReturnType<typeof project>>) => Object.fromEntries(p.sheets[0].components.map((c) => [c.ref, [c.x, c.y]]));
+  const start = spots(await project(app));
+
+  // The frame tool: drag a box round the first two parts, say what they are.
+  await app.getByTitle('Frame round a section (B)').click();
+  await dragTo(app, [50, 38], [92, 62]);
+  const ask = app.locator('.modal', { hasText: 'What are these 2 parts?' });
+  await ask.locator('input').fill('Filter');
+  await app.keyboard.press('Enter');
+  const title = app.locator('.sch-frame-title', { hasText: 'Filter' });
+  await expect(title).toBeVisible();
+  let p = await project(app);
+  expect(p.sheets[0].frames).toHaveLength(1);
+  const refs = (q: typeof p) => q.sheets[0].frames[0].parts!.map((i) => q.sheets[0].components.find((c) => c.id === i)!.ref).sort();
+  expect(refs(p)).toEqual(['C1', 'R1']);
+
+  // It is selected, and the panel takes what the section does.
+  await panel(app, 'Properties');
+  await expect(app.locator('.props-head')).toHaveText('Frame');
+  await expect(app.locator('.props .mono', { hasText: 'R1, C1' })).toBeVisible();
+  const does = app.locator('.props textarea');
+  await does.fill('Keeps the noise out.');
+  await does.blur();
+  await expect(app.locator('.sch-frame-note', { hasText: 'Keeps the noise out.' })).toBeVisible();
+
+  // Dragged by its title, the frame takes its parts along; the part outside it stays.
+  const where = async () => ({ x: Number(await title.getAttribute('x')), y: Number(await title.getAttribute('y')) });
+  const t = await where();
+  await dragTo(app, [t.x + 2, t.y - 0.8], [t.x + 2 + 25.4, t.y - 0.8 + 12.7]);
+  p = await project(app);
+  expect(spots(p).R1).toEqual([start.R1[0] + 25.4, start.R1[1] + 12.7]);
+  expect(spots(p).C1).toEqual([start.C1[0] + 25.4, start.C1[1] + 12.7]);
+  expect(spots(p).L1).toEqual(start.L1);
+  expect((await where()).x).toBeCloseTo(t.x + 25.4, 3);
+
+  // A part that is dragged by itself: the frame stretches after it.
+  const width = async () => Number(await app.locator('.sch-frame rect').getAttribute('width'));
+  const before = await width();
+  await dragTo(app, [spots(p).C1[0], spots(p).C1[1]], [spots(p).C1[0] + 20.32, spots(p).C1[1]]);
+  expect(await width()).toBeCloseTo(before + 20.32, 2);
+
+  // A part's own properties say which frame it is in, and take it out.
+  p = await project(app);
+  await clickAt(app, spots(p).R1[0], spots(p).R1[1]);
+  const frame = app.locator('.field', { hasText: 'Frame' }).locator('select');
+  await expect(frame.locator('option:checked')).toHaveText('Filter');
+  await frame.selectOption({ label: '(none)' });
+  expect(refs(await project(app))).toEqual(['C1']);
+  await app.getByTitle('Undo (Ctrl+Z)').click();
+  expect(refs(await project(app))).toEqual(['C1', 'R1']);
+
+  // On the printed page too.
+  await app.keyboard.press('Control+p');
+  const box = app.getByRole('dialog', { name: 'Print or save as PDF' });
+  await expect(box.locator('.print-page text', { hasText: 'Filter' }).first()).toBeVisible();
+  await expect(box.locator('.print-page text', { hasText: 'Keeps the noise out.' })).toBeVisible();
+  await app.keyboard.press('Escape');
+
+  // Deleting the frame leaves the parts; it is still there after the program was closed and opened, until then.
+  await app.reload();
+  await expect(app.locator('.sch-frame-title', { hasText: 'Filter' })).toBeVisible();
+  const again = await where();
+  await clickAt(app, again.x + 2, again.y - 0.8);
+  await app.keyboard.press('Delete');
+  await expect(app.locator('.sch-frame')).toHaveCount(0);
+  p = await project(app);
+  expect(p.sheets[0].frames).toEqual([]);
+  expect(Object.keys(spots(p)).sort()).toEqual(['C1', 'L1', 'R1']);
+
+  // With parts selected, B frames them at once.
+  await clickAt(app, spots(p).R1[0], spots(p).R1[1]);
+  await app.keyboard.down('Shift');
+  await clickAt(app, spots(p).C1[0], spots(p).C1[1]);
+  await app.keyboard.up('Shift');
+  await app.keyboard.press('b');
+  await app.locator('.modal', { hasText: 'What are these 2 parts?' }).locator('input').fill('Pair');
+  await app.keyboard.press('Enter');
+  await expect(app.locator('.sch-frame-title', { hasText: 'Pair' })).toBeVisible();
+  expect(refs(await project(app))).toEqual(['C1', 'R1']);
+
+  // A new part put down inside the frame belongs to it; one put down outside does not.
+  const mid = [(spots(p).R1[0] + spots(p).C1[0]) / 2, spots(p).R1[1]];
+  await place('Resistor', Math.round(mid[0] / 1.27) * 1.27, Math.round(mid[1] / 1.27) * 1.27);
+  await place('Resistor', 150, 90);
+  expect(refs(await project(app))).toEqual(['C1', 'R1', 'R2']);
+
+  // Copied by its frame, the whole section comes again with a frame of its own.
+  const head = app.locator('.sch-frame-title', { hasText: 'Pair' });
+  await clickAt(app, Number(await head.getAttribute('x')) + 2, Number(await head.getAttribute('y')) - 0.8);
+  await app.mouse.move(700, 600);
+  await app.keyboard.press('Control+d');
+  p = await project(app);
+  expect(p.sheets[0].frames.map((f) => [f.title, f.parts!.length])).toEqual([['Pair', 3], ['Pair', 3]]);
+  expect(new Set(p.sheets[0].frames.flatMap((f) => f.parts!)).size).toBe(6);
+  expect(p.sheets[0].components.map((c) => c.ref).sort()).toEqual(['C1', 'C2', 'L1', 'R1', 'R2', 'R3', 'R4', 'R5']);
+
+  // A box drawn round nothing is a plain box: it stays where it is, and is moved by its line.
+  await app.keyboard.press('Escape');
+  await app.getByTitle('Frame round a section (B)').click();
+  await dragTo(app, [105, 82], [135, 102]);
+  await app.locator('.modal', { hasText: 'What is this section?' }).locator('input').fill('Notes');
+  await app.keyboard.press('Enter');
+  p = await project(app);
+  const notes = p.sheets[0].frames.find((f) => f.title === 'Notes')!;
+  expect(notes.parts).toBeUndefined();
+  // On the grid, like everything drawn by hand: 23 and 16 steps of 1.27 mm are nearest to 30 by 20.
+  expect([notes.x, notes.y, notes.w, notes.h].map((v) => Math.round(v * 100) / 100)).toEqual([105.41, 82.55, 29.21, 19.05]);
+  await dragTo(app, [notes.x, notes.y + 10], [notes.x + 12.7, notes.y + 10 + 6.35]);
+  const moved = (await project(app)).sheets[0].frames.find((f) => f.title === 'Notes')!;
+  expect([moved.x - notes.x, moved.y - notes.y].map((v) => Math.round(v * 100) / 100)).toEqual([12.7, 6.35]);
+  expect((await project(app)).sheets[0].components.map((c) => [c.x, c.y])).toEqual(p.sheets[0].components.map((c) => [c.x, c.y]));
+});
+
 test('opens every view and panel with an empty project', async ({ app }) => {
   for (const v of ['PCB', '3D', 'Fabrication', 'Schematic'] as const) {
     await tab(app, v);

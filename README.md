@@ -8,7 +8,8 @@ It is a personal project, shared as it is.
 ## What it does
 
 - **Schematic**: place parts, wire them, name nets, several sheets, an electrical rule check, and a
-  button that arranges a sheet and draws its wires.
+  button that arranges a sheet and draws its wires. A frame round a section says what the section is
+  and does; it stays round its parts wherever they go, and boxes drawn on a KiCad sheet come in as frames.
 - **Simulation**: works out supplies, loads and input signals from the schematic and shows voltages
   and currents over time or by frequency. Passive parts, diodes, transistors, regulators, the 555,
   op-amps and a few named chips are modelled.

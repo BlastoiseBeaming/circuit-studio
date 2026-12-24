@@ -66,6 +66,14 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   absolute (`footprint.ts`: local Y negated back, part turned half a turn more, which gives the library's footprint as
   seen from the top). Checked against KiCad 9's source (`FOOTPRINT::Flip`, `PAD::Flip`, the board writer,
   `SCH_SYMBOL::SetOrientation`). Whatever is left out goes through `Notes.add` and is shown to the person once.
+- Frames (`src/schematic/frames.ts`): a box round a section of a sheet with a title and a line on what the section
+  does, in `Sheet.frames`; a drawing only. A frame with `parts` (component ids; a part is in one frame at most) has no
+  place of its own: it is drawn round its parts and round what wires join to them and to no part outside it. Ask
+  `frameBox` / `frameLook` / `frameContents` where it is and what is its own, never its `x, y, w, h` (those count only
+  for a frame without parts, a plain box). Who is in a frame changes through `addFrameRound`, `putInFrame`, `takeOut`;
+  whatever removes parts from a sheet calls `pruneFrames`; what has to fit on the screen or the page is `sheetExtent`.
+  The arranger draws the parts of a frame together and apart from everything else (`section` in `makePlan`); a sheet
+  without frames comes out exactly as it did before there were frames, and that has to stay so.
 - Assistants outside the app (MCP): `server/mcp.mjs` is the MCP server (stdio, plain Node, no packages); it passes
   calls to the app's own server (`server/bridge.ts`, under `/api/bridge`), where the open page asks for work
   (`src/ai/bridge.ts`) and does it with the assistant's tools (`src/ai/outside.ts`). So the tools are the ones of
@@ -97,8 +105,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-23. `npm test`: 917 passing,
-`npm run test:ui`: 37 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-24. `npm test`: 976 passing,
+`npm run test:ui`: 38 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -287,7 +295,8 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
 - Left out, and said so in the list shown after opening: buses, blind and buried vias (taken as through), copper
   layers beyond four, custom and trapezoid pad shapes (basic shape), holes in a pour's outline, zones inside
   footprints, teardrops (KiCad keeps them as tiny pours), power flags with the wire stub that only led to them,
-  copper drawings, 3D models (a plain body is made), text boxes, the other way of drawing gates.
+  copper drawings, 3D models (a plain body is made), drawings on a sheet that are not boxes or text (lines, circles,
+  arcs, pictures), the other way of drawing gates. Boxes on a sheet become frames (see "Frames" below).
 - A hole that is not in the middle of its pad (`Pad.holeX` / `holeY`, in the pad's own frame; KiCad's hand-solder
   footprints have them): `shapes.padHole` is where it is, so drill file, Gerber, 3D, router and checks follow; the ring
   check counts the thin side; the KiCad export writes KiCad's `(drill d (offset x y))` and places the pad by its hole.
@@ -307,7 +316,7 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
 
 MCP server (2026-12-23, asked for by the user: "to use it here too"):
 - `.mcp.json` registers `circuit-studio` for Claude Code sessions in this folder (the desktop app's Code tab reads
-  it too); tools show up as `mcp__circuit-studio__<name>`. 40 tools: the assistant's 36 and `app_status`,
+  it too); tools show up as `mcp__circuit-studio__<name>`. 42 tools: the assistant's 38 and `app_status`,
   `use_project`, `new_project`, `show_view`. The instructions it sends are `OUTSIDE_INSTRUCTIONS` (Claude Code shows
   the first 4096 characters; a test keeps them shorter).
 - It works on the project in the open tab, live: the tab used last, or the one chosen with `use_project`. The page
@@ -321,8 +330,40 @@ MCP server (2026-12-23, asked for by the user: "to use it here too"):
   four at once), by hand against the check server (project started, regulator and LED placed, arranged, checked,
   simulated, board laid out and routed, all through MCP), and 33 deliberate mistakes: all noticed in the end, 2 only
   after tests were added. Claude Code's own `claude mcp list`, run in this folder, starts it from `.mcp.json`
-  and reports "Connected". NOT checked: its tools called from inside a Claude session (the session it was built in
-  began before `.mcp.json` existed, so a new one is needed), and the user's own running app.
+  and reports "Connected". Called from inside a Claude Code session on 2026-12-24, against the user's own running
+  app: `app_status` and `get_design` answered with their open project. NOT checked there: tools that change a design
+  (the user's project was left alone), and a plain chat of the desktop app rather than its Code tab.
+
+Frames round sections of a schematic (2026-12-24, asked for by the user after asking about KiCad's boxes; `src/schematic/frames.ts`):
+- In the editor: the frame tool (B) puts a frame round the selected parts, or round the parts inside a box that is
+  dragged; a box dragged round nothing is a plain box. The title stands above the frame, up to three lines on what the
+  section does below it; both are set in Properties, where a part also says which frame it is in and can leave it.
+  Dragging a frame by its line or its title takes the section along (parts, their wires, supply symbols, name tags);
+  Delete removes the frame only; copying a frame copies its section; a new part put down inside a frame joins it.
+  Frames show on the Simulation page and on the printed pages.
+- The arranger: the parts of a frame are drawn together, frames apart from each other and from parts that are in none,
+  with names where a wire would lead from one to another. Capacitors are shared out among the chips as if there were
+  no frames; one whose chip is in another frame stands by itself in its own, and one that is in no frame joins the
+  frame of its chip. So a frame is never fuller than the same parts without it (giving every capacitor to the chip in
+  its frame made the TPS2121 block too crowded: wires over names in every one of 20 tries). Arranging one part of a
+  frame takes the rest of the frame along; a framed sheet arranged twice stays where it is.
+- The assistant: `place_block` frames the block (each block says what it is in a few words and a sentence:
+  `BlockResult.frame`), `add_frame` (new, or adds to the frame of that title; parts move over from the frame they were
+  in) and `remove_frame`; `get_design` lists the frames. A frame round older parts that holds parts of another section
+  says so in the tool's answer; for parts of the same turn the arranging at its end settles it.
+- KiCad files (`src/kicad/frames.ts`): rectangles, boxes drawn as four lines or one line that comes round, and text
+  boxes on a sheet become frames. The parts inside a box are its own (the smallest box wins), a text at its top or
+  just above it is its title (the biggest; for a text box its first line, the rest is what it does). A box round no
+  parts stays a plain box; a text box round no parts keeps its lines as notes. Other drawings are said to be left out.
+- Checked: tests without a browser (`frames.test.ts`, `kicad.test.ts`), a click-through test (`e2e/design.spec.ts`),
+  by hand in the browser (three blocks placed, frame dragged, deleted, made with the tool, sheet arranged, Simulation
+  page), and 94 deliberate mistakes: all noticed in the end, 3 only after tests were made sharper. The KiCad demo
+  design still reads as before (it has no boxes). One older click-through test changed with it: a regulator block
+  and an LED block now stand in two frames, each with its own supply symbol, where a wire used to join them.
+- Board layout was measured again, because the board placer reads the drawing: of 16 arrangements of the RP2040 board
+  the same ones come out complete with frames as without (all but 2, 8, 9, 11 and 13 with 60 s of routing each, as
+  before; number 3 needs more than the 30 s the app gives it on this computer, with frames or without). Routing works
+  against the clock: a first measurement taken while other tests ran had two more failing. Measure on a quiet machine.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
@@ -363,6 +404,9 @@ Known gaps / next:
   folder), never `circuit-studio`. `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from
   the console only shares module instances with the app right after a page reload.
 - KiCad schematic export; multi-unit symbols can be placed and their unit chosen, but the library has none of its own
+- Frames: a plain box has no handles (its size is set in Properties); a frame cannot hold another frame (of boxes
+  inside boxes in a KiCad file, each part goes to the smallest); a part cannot be dragged out of its frame (the frame
+  follows; it leaves through its properties); notes inside a frame do not move when the sheet is arranged.
 - KiCad import: see "Left out" above. The KiCad board export still writes a part on the back mirrored left to right
   with its own angle (the same copper, but KiCad's own convention is top to bottom with the angle negated)
 - JLCPCB placement: rotations are checked against EasyEDA drawings but no assembly order has been placed

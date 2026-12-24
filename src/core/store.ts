@@ -156,7 +156,7 @@ export const doc = new DocStore(newProject());
 
 export type View = 'schematic' | 'sim' | 'pcb' | '3d' | 'fab';
 export type SidePanel = 'properties' | 'parts' | 'assistant' | 'checks' | 'results';
-export type SchTool = 'select' | 'wire' | 'label' | 'noconnect' | 'junction' | 'text' | 'place';
+export type SchTool = 'select' | 'wire' | 'label' | 'noconnect' | 'junction' | 'text' | 'frame' | 'place';
 export type PcbTool = 'select' | 'route' | 'via' | 'zone' | 'outline' | 'measure';
 
 /** The part currently attached to the cursor, waiting to be dropped on the sheet. */

@@ -17,6 +17,10 @@
 //  3. route: wires on the grid, never over a part, never touching another net
 //  4. pack:  the islands side by side on the sheet
 //
+// A frame (frames.ts) is a section somebody named: its parts are drawn together
+// and apart from everything else, and what goes from one section to another goes
+// by name. A sheet without frames is drawn as if there were no such thing.
+//
 // What it returns has been checked: the netlist is the same as before, pin for
 // pin and name for name, or nothing is returned at all.
 import { produce } from 'immer';
@@ -28,6 +32,7 @@ import { findSwitchers, ownCaps } from '../core/switcher';
 import { uid } from '../core/ids';
 import { findSymbol } from '../library';
 import { componentBBox, fieldBoxes, overLabelBox, sheetBBox, symbolBBox, toWorldBBox } from './schgeom';
+import { frameMargins, NOTE_SIZE, sheetExtent, textWidth, TITLE_SIZE } from './frames';
 
 // All lengths below are in grid steps (1.27 mm), except where mm() converts them.
 
@@ -205,11 +210,13 @@ interface Plan {
   parts: Part[]; names: TagName[][]; groups: Group[]; islands: number[][]; host: number[]; netNames: string[];
   /** Where a part stands in the flow of a supply: lower further left. Null for parts that are not in it. */
   level: (number | null)[];
+  /** The frame each part is drawn in, by its number on the sheet; -1 for none. An island is in one. */
+  section: number[];
 }
 
 const CONNECTOR = /^(J|P|CN|USB|X|BT)/i;
 
-function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchComponent, pin: string) => string | undefined, namesOf: (net: string) => TagName[]): Plan {
+function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchComponent, pin: string) => string | undefined, namesOf: (net: string) => TagName[], sectionOf: (c: SchComponent) => number = () => -1): Plan {
   const netNames: string[] = [];
   const netId = new Map<string, number>();
   const idOf = (n: string): number => {
@@ -236,7 +243,8 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
     p.nets.forEach((n, pin) => n >= 0 && onNet[n].push({ part, pin, number: numbers[pin] }));
   });
 
-  // Islands: parts joined by a signal belong together.
+  // Islands: parts joined by a signal belong together, as long as they are in the same frame.
+  const section = parts.map((p) => sectionOf(p.comp));
   const root = parts.map((_, i) => i);
   const find = (i: number): number => {
     while (root[i] !== i) i = root[i] = root[root[i]];
@@ -244,7 +252,12 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
   };
   onNet.forEach((list, n) => {
     if (isGround[n] || isSupply[n]) return;
-    for (const e of list) root[find(e.part)] = find(list[0].part);
+    const first = new Map<number, number>();
+    for (const e of list) {
+      const to = first.get(section[e.part]);
+      if (to === undefined) first.set(section[e.part], e.part);
+      else root[find(e.part)] = find(to);
+    }
   });
   const apart = (a: number, b: number) => Math.hypot(parts[a].comp.x - parts[b].comp.x, parts[a].comp.y - parts[b].comp.y);
   const members = new Map<number, number[]>();
@@ -280,9 +293,15 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
   const follow = (own: number[], part: number) => {
     const was = island[own[0]], now = island[part];
     for (const i of own) host[i] = part;
-    // Others may have joined it already; they come along.
-    island.forEach((r, i) => { if (r === was) island[i] = now; });
+    // Others may have joined it already; they come along. All of them are in the host's frame now.
+    island.forEach((r, i) => {
+      if (r !== was) return;
+      island[i] = now;
+      section[i] = section[part];
+    });
   };
+  // Nothing leaves its frame. A capacitor without a frame may go to a chip that has one, and is in it then.
+  const may = (own: number, to: number, cap: boolean): boolean => section[own] === section[to] || (cap && section[own] < 0);
   const loose = [...members.values()].filter((l) => l.length <= 5 && l.every((i) => parts[i].passive));
   const looseParts = new Set(loose.flat());
   // Bypass capacitors first: every supply pin of every chip gets one before any gets a second, the
@@ -300,12 +319,13 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
   };
   for (const s of switchers) {
     const take = (net: string, caps: (typeof s.hot)[number]['caps'], anchors: string[], to: string, bulkOnly: boolean) => {
-      const free = caps.filter((c) => loose.some((l) => l.length === 1 && l[0] === byRef.get(c.ref)) && host[byRef.get(c.ref)!] < 0);
+      const free = caps.filter((c) => loose.some((l) => l.length === 1 && l[0] === byRef.get(c.ref)) && host[byRef.get(c.ref)!] < 0 && may(byRef.get(c.ref)!, byRef.get(to)!, true));
       for (const c of ownCaps(circuit, s, net, free, anchors, refsApart, bulkOnly)) follow([byRef.get(c.ref)!], byRef.get(to)!);
     };
     for (const h of s.hot) take(h.net, h.caps, [s.chip, h.at.ref], h.at.ref, false);
     if (s.smooth) take(s.smooth.net, s.smooth.caps, [s.chip, s.inductor], s.inductor, true);
   }
+  const alone = new Set<number>();
   const isBypass = (l: number[]) => l.length === 1 && /^C/i.test(parts[l[0]].comp.ref) && parts[l[0]].nets.some((n) => n >= 0 && isSupply[n]) && parts[l[0]].nets.some((n) => n >= 0 && isGround[n]);
   onNet.forEach((list, n) => {
     if (!isSupply[n]) return;
@@ -315,21 +335,24 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
     if (!caps.length || !room.size) return;
     const pairs = caps.flatMap((cap) => [...room.keys()].map((part) => ({ cap, part, d: apart(cap, part) }))).sort((a, b) => a.d - b.d);
     const has = new Map<number, number>();
-    for (let round = 1; caps.some((c) => host[c] < 0); round++) {
+    for (let round = 1; caps.some((c) => host[c] < 0 && !alone.has(c)); round++) {
       for (const p of pairs) {
-        if (host[p.cap] >= 0 || (has.get(p.part) ?? 0) >= room.get(p.part)! * round) continue;
+        if (host[p.cap] >= 0 || alone.has(p.cap) || (has.get(p.part) ?? 0) >= room.get(p.part)! * round) continue;
         has.set(p.part, (has.get(p.part) ?? 0) + 1);
-        follow([p.cap], p.part);
+        // The capacitors are shared out as if there were no frames. One whose chip is in another
+        // frame stands by itself in its own: a frame is never fuller than the same parts without it.
+        if (may(p.cap, p.part, true)) follow([p.cap], p.part);
+        else alone.add(p.cap);
       }
     }
   });
   for (const own of loose.sort((a, b) => a.length - b.length)) {
-    if (host[own[0]] >= 0) continue;
+    if (host[own[0]] >= 0 || alone.has(own[0])) continue;
     const rails = new Set(own.flatMap((i) => parts[i].nets).filter((n) => n >= 0 && isSupply[n]));
     let best = { part: -1, d: Infinity };
     for (const n of rails) {
       for (const e of onNet[n]) {
-        if (island[e.part] === island[own[0]]) continue;
+        if (island[e.part] === island[own[0]] || !may(own[0], e.part, false)) continue;
         // Best is what the supply comes from, then any circuit, then another loose part.
         const source = /^(power_out|output)$/.test(parts[e.part].sym?.pins.find((p) => p.number === e.number)?.type ?? '');
         const d = apart(own[0], e.part) + (looseParts.has(e.part) ? 2e5 : source ? 0 : 1e5);
@@ -402,7 +425,7 @@ function makePlan(project: Project, comps: SchComponent[], netOf: (c: SchCompone
   parts.forEach((p, i) => {
     p.poses = makePoses(project, p, i, groups, names, isGround, isSupply, sides.get(i));
   });
-  return { parts, names, groups, islands, host, netNames, level };
+  return { parts, names, groups, islands, host, netNames, level, section };
 }
 
 /** Price of drawing a regulator with a power pin on the side the current does not come from or go to. */
@@ -1033,6 +1056,16 @@ export function arrangeSheet(project: Project, sheetId: string, opts: ArrangeOpt
   const real = sheet.components.filter((c) => !isPower(c));
   const wanted = opts.refs && new Set(opts.refs);
   let moving = real.filter((c) => !wanted || wanted.has(c.ref));
+  // The frame each part is in. A part that is to be arranged takes the rest of its frame along:
+  // a section is drawn as a whole, or its frame would reach from where it was to where the part went.
+  const framed = new Map<string, number>();
+  sheet.frames.forEach((f, i) => {
+    for (const id of f.parts ?? []) if (!framed.has(id)) framed.set(id, i);
+  });
+  if (wanted) {
+    const whole = new Set(moving.map((c) => framed.get(c.id) ?? -1).filter((i) => i >= 0));
+    if (whole.size) moving = real.filter((c) => wanted.has(c.ref) || whole.has(framed.get(c.id) ?? -1));
+  }
   const groupAt = joined(project, sheet);
   const touching = (list: SchComponent[]) => new Set(list.flatMap((c) => componentPins(project, c).map((p) => groupAt(p.x, p.y))));
   // Parts wired to something that stays have to stay too.
@@ -1068,7 +1101,7 @@ export function arrangeSheet(project: Project, sheetId: string, opts: ArrangeOpt
     // A pin that goes nowhere has a made-up net of its own.
     return net && (net.pins.length > 1 || net.named) ? n : undefined;
   };
-  const plan = makePlan(project, moving, netOf, (n) => known.get(n) ?? []);
+  const plan = makePlan(project, moving, netOf, (n) => known.get(n) ?? [], (c) => framed.get(c.id) ?? -1);
 
   const drawings = plan.islands.map((members) => {
     let best: Drawing | null = null;
@@ -1084,7 +1117,28 @@ export function arrangeSheet(project: Project, sheetId: string, opts: ArrangeOpt
   // Where the supply comes in is read first, then the biggest circuits.
   const rank = (m: number[]) => (m.some((i) => CONNECTOR.test(plan.parts[i].comp.ref)) ? -1000 : 0) - m.reduce((n, i) => n + plan.parts[i].pinCount, 0);
   drawings.sort((a, b) => rank(a.members) - rank(b.members));
-  const offsets = pack(drawings.map((e) => e.d.box));
+  // The islands of one frame stand together, with room round them for its line, title and description.
+  const sections: { frame: number; items: number[] }[] = [];
+  drawings.forEach((e, k) => {
+    const frame = plan.section[e.members[0]];
+    const there = frame >= 0 ? sections.find((q) => q.frame === frame) : undefined;
+    if (there) there.items.push(k);
+    else sections.push({ frame, items: [k] });
+  });
+  const steps = (v: number) => Math.ceil(v / G);
+  const within = sections.map((q) => {
+    if (q.frame < 0) return { box: drawings[q.items[0]].d.box, at: [{ x: 0, y: 0 }] };
+    const at = pack(q.items.map((k) => drawings[k].d.box));
+    const u = union(q.items.map((k, j) => boxOf(drawings[k].d.box, at[j].x, at[j].y)));
+    const f = sheet.frames[q.frame], room = frameMargins(f);
+    const wide = steps(Math.max(textWidth(f.title, TITLE_SIZE), f.note ? textWidth('x'.repeat(16), NOTE_SIZE) : 0) + 1) + 1;
+    return { box: { x1: u.x1 - steps(room.side) - 1, y1: u.y1 - steps(room.top) - 1, x2: Math.max(u.x2 + steps(room.side) + 1, u.x1 + wide), y2: u.y2 + steps(room.bottom) + 1 }, at };
+  });
+  const places = pack(within.map((w) => w.box));
+  const offsets: { x: number; y: number }[] = [];
+  sections.forEach((q, i) => q.items.forEach((k, j) => {
+    offsets[k] = { x: places[i].x + within[i].at[j].x, y: places[i].y + within[i].at[j].y };
+  }));
 
   // Start where the drawing was, or below what stays.
   const rest: Sheet = {
@@ -1092,9 +1146,18 @@ export function arrangeSheet(project: Project, sheetId: string, opts: ArrangeOpt
     components: sheet.components.filter((c) => (isPower(c) ? !goes(c.x, c.y) : !movingIds.has(c.id))),
     wires: sheet.wires.filter((w) => !goes(w.x1, w.y1)), labels: sheet.labels.filter((l) => !goes(l.x, l.y)), junctions: sheet.junctions.filter((j) => !goes(j.x, j.y)),
   };
-  const stays = rest.components.length + rest.wires.length + rest.labels.length + rest.texts.length > 0 ? sheetBBox(project, rest) : null;
+  // Frames that stay take up room too; those of parts that move are drawn again round them.
+  rest.frames = sheet.frames.filter((f) => !f.parts?.some((id) => movingIds.has(id)));
+  const stays = rest.components.length + rest.wires.length + rest.labels.length + rest.texts.length + rest.frames.length > 0 ? sheetExtent(project, rest) : null;
   const old = sheetBBox(project, sheet);
-  const ox = Math.round((stays ?? old).x1 / G), oy = Math.round((stays ? stays.y2 + 10 : old.y1) / G);
+  let ox = Math.round((stays ?? old).x1 / G), oy = Math.round((stays ? stays.y2 + 10 : old.y1) / G);
+  // A frame has room round what it holds. When the whole sheet is drawn again, the drawing itself
+  // starts where it did, or it would wander by that room every time.
+  if (!stays && sections.some((q) => q.frame >= 0)) {
+    const u = union(drawings.map((e, k) => boxOf(e.d.box, offsets[k].x, offsets[k].y)));
+    ox -= Math.round(u.x1);
+    oy -= Math.round(u.y1);
+  }
 
   const mm = (v: number) => Math.round(v * G * 1e4) / 1e4;
   const pinsMoving = new Set(moving.flatMap((c) => componentPins(project, c).map((p) => ptKey(p.x, p.y))));
@@ -1106,6 +1169,11 @@ export function arrangeSheet(project: Project, sheetId: string, opts: ArrangeOpt
     s.labels = s.labels.filter((l) => !goes(l.x, l.y));
     s.junctions = s.junctions.filter((j) => !goes(j.x, j.y));
     s.noConnects = s.noConnects.filter((n) => !pinsMoving.has(ptKey(n.x, n.y)));
+    // A capacitor without a frame that was given to a chip in one belongs to that section from now on.
+    plan.parts.forEach((q, i) => {
+      const f = plan.section[i] >= 0 && !framed.has(q.comp.id) ? s.frames[plan.section[i]] : undefined;
+      if (f) f.parts = [...(f.parts ?? []), q.comp.id];
+    });
     drawings.forEach(({ members, d: dr }, k) => {
       const dx = offsets[k].x + ox, dy = offsets[k].y + oy;
       for (const i of members) {

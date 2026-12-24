@@ -22,6 +22,8 @@ export interface BlockResult {
   /** Size of the area the block used, for laying out what comes next. */
   width: number;
   height: number;
+  /** What the frame round the block says: what the section is, and in a sentence what it does. */
+  frame?: { title: string; note?: string };
 }
 
 export interface BlockDef {

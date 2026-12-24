@@ -542,6 +542,7 @@ describe('KiCad files of older versions', () => {
 });
 
 import { chip, id, LIB, placed, ROOT, sheetOf, wire } from './sample';
+import { frameBox } from '../schematic/frames';
 
 describe('KiCad files: cases the small design does not have', () => {
   const boardOf = (items: string[], netNames: string[] = []): string =>
@@ -692,6 +693,128 @@ describe('KiCad files: cases the small design does not have', () => {
 import { rectOutline } from '../core/geom';
 import { newProject } from '../core/project';
 import { boardHoles } from '../view3d/assembly';
+
+describe('KiCad: boxes drawn round sections of a sheet', () => {
+  const stroke = '(stroke (width 0) (type dash))';
+  const rectangle = (x1: number, y1: number, x2: number, y2: number): string => `(rectangle (start ${x1} ${y1}) (end ${x2} ${y2}) ${stroke} (fill (type none)) (uuid "${id()}"))`;
+  const text = (words: string, x: number, y: number, size = 1.27): string => `(text "${words}" (exclude_from_sim no) (at ${x} ${y} 0) (effects (font (size ${size} ${size})) (justify left bottom)) (uuid "${id()}"))`;
+  const textBox = (words: string, x: number, y: number, w: number, h: number): string =>
+    `(text_box "${words}" (exclude_from_sim no) (at ${x} ${y} 0) (size ${w} ${h}) (margins 0.9525 0.9525 0.9525 0.9525) ${stroke} (fill (type none)) (effects (font (size 1.27 1.27)) (justify left top)) (uuid "${id()}"))`;
+  const line = (...pts: number[]): string => `(polyline (pts ${Array.from({ length: pts.length / 2 }, (_, i) => `(xy ${pts[i * 2]} ${pts[i * 2 + 1]})`).join(' ')}) ${stroke} (uuid "${id()}"))`;
+  const r = (ref: string, x: number, y: number): string => placed({ lib: 'Device:R', ref, value: '1k', at: [x, y] });
+  const open = (items: string[]) => openKicad([{ name: 'boxes.kicad_sch', text: sheetOf(ROOT, 'boxes', [LIB.R], items) }]);
+  const told = (p: Project) => p.sheets[0].frames.map((f) => ({ title: f.title, ...(f.note ? { note: f.note } : {}), parts: (f.parts ?? []).map((i) => p.sheets[0].components.find((c) => c.id === i)!.ref).sort() }));
+
+  it('makes a frame of a rectangle with the parts inside it, and takes the text at its top for the title', () => {
+    const { project: p, notes } = open([
+      r('R1', 100, 60), r('R2', 110, 60), r('R9', 200, 60),
+      rectangle(90, 50, 125, 75), text('Divider', 91, 53, 2), text('1 % parts', 91, 73),
+    ]);
+    expect(told(p)).toEqual([{ title: 'Divider', parts: ['R1', 'R2'] }]);
+    // The title is the frame's now; the other text stays a note where it was.
+    expect(p.sheets[0].texts.map((t) => [t.text, t.x, t.y])).toEqual([['1 % parts', 91, 73]]);
+    expect(notes.join('\n')).not.toMatch(/drawings/i);
+    // It is a frame like any other: drawn round its parts, wherever they go.
+    const box = frameBox(p, p.sheets[0], p.sheets[0].frames[0]);
+    expect(box.x1).toBeGreaterThan(90);
+    expect(box.x2).toBeLessThan(125);
+    expect(box.x1).toBeLessThan(100 - 1.016);
+  });
+
+  it('takes a text just above a box for its title as well, and the bigger of two texts', () => {
+    const above = open([r('R1', 100, 60), rectangle(90, 50, 125, 75), text('Sensor input', 90, 48.5, 2.5)]);
+    expect(told(above.project)).toEqual([{ title: 'Sensor input', parts: ['R1'] }]);
+    expect(above.project.sheets[0].texts).toEqual([]);
+    // The bigger text is the title, also when a smaller one stands above it.
+    const { project: p } = open([r('R1', 100, 65), rectangle(90, 50, 125, 75), text('small print', 91, 52), text('Sensor input', 91, 56, 2.5)]);
+    expect(told(p)).toEqual([{ title: 'Sensor input', parts: ['R1'] }]);
+    expect(p.sheets[0].texts.map((t) => t.text)).toEqual(['small print']);
+    // A text at the bottom of a box is a note, not its title; one beside the box is none of its business.
+    const low = open([r('R1', 100, 60), rectangle(90, 50, 125, 75), text('see page 2', 91, 74), text('beside', 130, 52)]);
+    expect(told(low.project)).toEqual([{ title: '', parts: ['R1'] }]);
+    expect(low.project.sheets[0].texts.map((t) => t.text).sort()).toEqual(['beside', 'see page 2']);
+  });
+
+  it('reads a box drawn as four lines, or as one line that comes round, like older files have them', () => {
+    const { project: p, notes } = open([
+      r('R1', 100, 110), r('R2', 160, 110),
+      line(90, 100, 120, 100), line(120, 125, 120, 100), line(120, 125, 90, 125), line(90, 125, 90, 100), text('Old style', 90, 98),
+      line(150, 100, 180, 100, 180, 125, 150, 125, 150, 100), text('One stroke', 151, 103),
+    ]);
+    expect(told(p)).toEqual([{ title: 'Old style', parts: ['R1'] }, { title: 'One stroke', parts: ['R2'] }]);
+    expect(notes.join('\n')).not.toMatch(/drawings/i);
+  });
+
+  it('reads a text box with parts in it as a frame: its first line the title, the rest what it does', () => {
+    const { project: p } = open([r('R3', 160, 60), textBox('Load\\nDraws 10 mA.\\nNever more.', 150, 45, 30, 30)]);
+    expect(told(p)).toEqual([{ title: 'Load', note: 'Draws 10 mA. Never more.', parts: ['R3'] }]);
+    expect(p.sheets[0].texts).toEqual([]);
+  });
+
+  it('keeps a text box without parts as a box with its lines of text in it', () => {
+    const { project: p } = open([r('R1', 100, 60), textBox('Remember:\\nuse 1 % resistors', 20, 20, 40, 12)]);
+    const [f] = p.sheets[0].frames;
+    expect(f).toMatchObject({ title: '', x: 20, y: 20, w: 40, h: 12 });
+    expect(f.parts).toBeUndefined();
+    const lines = p.sheets[0].texts;
+    expect(lines.map((t) => t.text)).toEqual(['Remember:', 'use 1 % resistors']);
+    for (const t of lines) {
+      expect(t.x).toBeGreaterThan(20);
+      expect(t.y).toBeGreaterThan(20);
+      expect(t.y).toBeLessThan(32);
+    }
+    expect(lines[1].y).toBeGreaterThan(lines[0].y + 1.27);
+  });
+
+  it('gives a part to the smallest box it lies in, and the box round the boxes what is left', () => {
+    const { project: p } = open([
+      r('R1', 100, 60), r('R2', 160, 60), r('R5', 170, 110),
+      rectangle(85, 40, 190, 130), text('Whole board', 86, 45, 3),
+      rectangle(90, 50, 125, 75), text('Left', 91, 53, 2),
+      rectangle(150, 50, 185, 75), text('Right', 151, 53, 2),
+    ]);
+    expect(told(p)).toEqual([{ title: 'Left', parts: ['R1'] }, { title: 'Right', parts: ['R2'] }, { title: 'Whole board', parts: ['R5'] }]);
+    expect(p.sheets[0].texts).toEqual([]);
+    // No part is in two frames.
+    const all = p.sheets[0].frames.flatMap((f) => f.parts ?? []);
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  it('keeps a box round nothing as a plain box where it was, and says that other drawings were left out', () => {
+    const { project: p, notes } = open([
+      r('R1', 100, 60), rectangle(50, 80, 20, 60),
+      `(circle (center 30 30) (radius 4) ${stroke} (fill (type none)) (uuid "${id()}"))`, line(10, 10, 40, 10, 40, 15), line(200, 10, 230, 40),
+      // A triangle comes round to where it began, and is no box.
+      line(60, 10, 80, 10, 70, 25, 60, 10),
+    ]);
+    const [f] = p.sheets[0].frames;
+    expect(p.sheets[0].frames).toHaveLength(1);
+    expect(f).toMatchObject({ title: '', x: 20, y: 60, w: 30, h: 20 });
+    expect(f.parts).toBeUndefined();
+    expect(notes.join('\n')).toMatch(/Drawings on a sheet that are not boxes or text.*left out/);
+    expect(notes.filter((n) => /drawings on a sheet/i.test(n))).toHaveLength(1);
+    // Each kind by itself is said too: a circle, a line that leads nowhere.
+    for (const one of [`(circle (center 30 30) (radius 4) ${stroke} (fill (type none)) (uuid "${id()}"))`, `(arc (start 10 10) (mid 15 5) (end 20 10) ${stroke} (fill (type none)) (uuid "${id()}"))`, line(200, 10, 230, 40)]) {
+      const alone = open([r('R1', 100, 60), one]);
+      expect(alone.project.sheets[0].frames).toEqual([]);
+      expect(alone.notes.join('\n')).toMatch(/Drawings on a sheet/);
+    }
+  });
+
+  it('does not take the lines of a text box for the title of the box round it', () => {
+    const { project: p } = open([r('R1', 100, 70), rectangle(85, 40, 130, 80), textBox('Remember:\\nuse 1 % resistors', 87, 42, 40, 12)]);
+    expect(told(p)).toEqual([{ title: '', parts: [] }, { title: '', parts: ['R1'] }]);
+    expect(p.sheets[0].texts.map((t) => t.text)).toEqual(['Remember:', 'use 1 % resistors']);
+  });
+
+  it('changes nothing about the circuit, and a sheet without boxes has no frames', () => {
+    const items = [r('R1', 100, 60), r('R2', 100, 70), wire(100, 63.81, 100, 66.19)];
+    const plain = open(items), boxed = open([...items, rectangle(90, 50, 125, 80), text('Pair', 91, 53)]);
+    expect(plain.project.sheets[0].frames).toEqual([]);
+    expect(nets(boxed.project)).toEqual(nets(plain.project));
+    expect(told(boxed.project)).toEqual([{ title: 'Pair', parts: ['R1', 'R2'] }]);
+  });
+});
 
 describe('a hole that is off the middle of its pad', () => {
   const project = produce(newProject('offset'), (d) => {

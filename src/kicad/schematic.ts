@@ -23,6 +23,7 @@ import type { Notes } from './footprint';
 import { flag, kid, kids, num, points, prop, str, type SxList } from './sexpr';
 import { tidy } from './shapes';
 import { readSymbols } from './symbol';
+import { type DrawnBox, drawnBoxes, framesFromBoxes } from './frames';
 
 export interface SchFile {
   /** File name, with or without folders. */
@@ -70,6 +71,8 @@ export function readSchematics(files: SchFile[], top: string | undefined, notes:
   };
 
   const sheets: Sheet[] = [];
+  /** The boxes drawn on each sheet; they become frames once every symbol is known. */
+  const boxesOf = new Map<Sheet, DrawnBox[]>();
   const footprintOf = new Map<string, string>();
   const joints = new Set<string>();
   const refs = new Map<string, number>();
@@ -195,6 +198,7 @@ export function readSchematics(files: SchFile[], top: string | undefined, notes:
       const at = kid(t, 'at'), text = str(t, 1) ?? '';
       if (text.trim()) sheet.texts.push({ id: uid('x'), x: tidy(num(at, 1)), y: tidy(num(at, 2)), text, size: num(kid(kid(kid(t, 'effects'), 'font'), 'size'), 1, 1.27) || 1.27 });
     }
+    boxesOf.set(sheet, drawnBoxes(f.root, notes));
 
     // A short wire that led to a flag and to nothing else would now hang in the air: it goes with the flag.
     const at = (a: { x: number; y: number }, x: number, y: number): boolean => Math.abs(a.x - x) < 1e-3 && Math.abs(a.y - y) < 1e-3;
@@ -239,6 +243,7 @@ export function readSchematics(files: SchFile[], top: string | undefined, notes:
     place(f, `/${str(kid(f.root, 'uuid'), 1) ?? ''}`, roots.length > 1 || files.length > 1 ? stem(f.name) : 'Sheet 1', old, 0);
   }
   for (const d of defsOf.values()) for (const def of d.values()) symbols[def.id] ??= def;
+  for (const [sheet, boxes] of boxesOf) framesFromBoxes(symbols, sheet, boxes);
   return { sheets, symbols: keepUsed(symbols, sheets), footprintOf, joints, title };
 }
 
