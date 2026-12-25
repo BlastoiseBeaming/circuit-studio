@@ -96,7 +96,8 @@ describe('KiCad board export', () => {
       const at = nums(kid(node, 'at'));
       expect(at[0]).toBeCloseTo(c.x, 5);
       expect(at[1]).toBeCloseTo(c.y, 5);
-      expect(at[2] ?? 0).toBeCloseTo(c.rot, 5);
+      // A part on the back is written as KiCad keeps one: turned half a turn more, its footprint flipped top to bottom.
+      expect(at[2] ?? 0).toBeCloseTo((c.rot + (c.side === 'bottom' ? 180 : 0)) % 360, 5);
       expect(kids(node, 'fp_text').some((t) => t[1] === 'value' && t[2] === c.value)).toBe(true);
       const pads = kids(node, 'pad');
       expect(pads).toHaveLength(fpDef.pads.length);
@@ -104,7 +105,7 @@ describe('KiCad board export', () => {
       const placed = placedPads(c, fpDef);
       pads.forEach((p, i) => {
         const [lx, ly, ang = 0] = nums(kid(p, 'at'));
-        const rad = (c.rot * Math.PI) / 180;
+        const rad = ((at[2] ?? 0) * Math.PI) / 180;
         const wx = c.x + lx * Math.cos(rad) + ly * Math.sin(rad);
         const wy = c.y - lx * Math.sin(rad) + ly * Math.cos(rad);
         expect(wx, `${c.ref} pad ${i} x`).toBeCloseTo(placed[i].x, 4);
@@ -121,9 +122,13 @@ describe('KiCad board export', () => {
         expect(((ang % 180) + 180) % 180).toBeCloseTo((((c.rot + (fpDef.pads[i].rot ?? 0) * (c.side === 'bottom' ? -1 : 1)) % 180) + 180) % 180, 4);
       });
     }
-    // The bottom-side part has mirrored text.
+    // The bottom-side part has mirrored text, and every Y of its footprint the other way round.
     const r1 = fps.find((f) => kids(f, 'fp_text').some((t) => t[2] === 'R1'))!;
     expect(JSON.stringify(kids(r1, 'fp_text'))).toContain('mirror');
+    const def = findFootprint(project, project.board.components.find((c) => c.ref === 'R1')!.footprintId)!;
+    const lineYs = (def.graphics.filter((g) => g.kind === 'line') as { y1: number }[]).map((g) => -g.y1);
+    expect(kids(r1, 'fp_line').map((l) => nums(kid(l, 'start'))[1])).toEqual(lineYs.map((y) => (Object.is(y, -0) ? 0 : y)));
+    expect(kids(r1, 'pad').map((p) => nums(kid(p, 'at')).slice(0, 2))).toEqual(def.pads.map((p) => [p.x, p.y === 0 ? 0 : -p.y]));
   });
 
   it('writes tracks, vias, the outline with arcs, and the pour', () => {

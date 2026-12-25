@@ -12,6 +12,7 @@ import { fetchLcscPart } from '../parts/easyeda';
 import { jlcProvider } from '../parts/jlcsearch';
 import { fileBase, generateBom, generateCpl, generateFab, lookUpTurns, turnsNeeded, zipFab, type FabFile, type Turns } from './index';
 import { exportKicadPcb } from './kicad';
+import { saveForKicad } from '../kicad/save';
 
 const kb = (s: string) => (s.length < 1024 ? `${s.length} B` : `${(s.length / 1024).toFixed(1)} kB`);
 
@@ -157,8 +158,16 @@ export function FabView() {
           <div className="ready-row">
             <Icon name="file" size={16} />
             <div>
-              <strong>KiCad board</strong>
-              <span className="muted"> Opens in KiCad 7 or later with footprints, nets, tracks, vias, outline and pours, so the design is never locked into this tool.</span>
+              <strong>KiCad project</strong>
+              <span className="muted"> The schematic, its symbols and footprints, the design rules and the board, to go on with the design in KiCad 7 or later, so it is never locked into this tool. Unzip it and open the .kicad_pro file.</span>
+            </div>
+            <button className="btn small" onClick={() => void saveForKicad()}><Icon name="download" size={14} /> KiCad project (.zip)</button>
+          </div>
+          <div className="ready-row">
+            <Icon name="file" size={16} />
+            <div>
+              <strong>KiCad board alone</strong>
+              <span className="muted"> Footprints, nets, tracks, vias, outline and pours as one file.</span>
             </div>
             <button className="btn small" onClick={downloadKicad}><Icon name="download" size={14} /> .kicad_pcb</button>
           </div>

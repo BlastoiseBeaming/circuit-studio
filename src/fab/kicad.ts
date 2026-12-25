@@ -4,14 +4,22 @@
 // KiCad board space is millimetres with Y down and counter-clockwise positive
 // rotation, the same as ours, so coordinates carry over unchanged. Pad
 // positions are footprint-local; a pad's angle in the file is absolute
-// (footprint angle plus its own). A part on the bottom is written with its
-// local geometry already mirrored in X and its layers swapped to the back.
+// (footprint angle plus its own). A part on the back is written the way KiCad
+// keeps one: flipped top to bottom (every Y of the footprint negated), turned
+// half a turn more than here, its layers swapped to the back. That is the same
+// place: (x, -y) turned by r + 180 is where (-x, y) turned by r is, which is
+// how this program puts a part on the back (geom.fpToWorld). KiCad compares a
+// part on the board with its footprint in the library, and finds the two alike
+// only when the part is written its way.
 import type { BoardComponent, FootprintDef, FpGraphic, OutlinePath, Pad, Project } from '../core/types';
 import { arcFromBulge, normDeg, rotatePt } from '../core/geom';
 import { placedGraphics } from '../core/labels';
 import { copperLayers, isSlot } from '../core/shapes';
 import { keepoutAreas } from '../core/keepout';
 import { findFootprint } from '../library';
+import { footprintName, LIB, symbolPaths } from '../kicad/ids';
+import { type KicadNets, kicadNetNames } from '../kicad/netNames';
+import { datasheetOf, partFields, plainNames } from '../kicad/writeSchematic';
 
 const n = (v: number): string => {
   const r = Math.round(v * 1e6) / 1e6;
@@ -80,20 +88,31 @@ function outlineItems(path: OutlinePath, uuid: () => string): string[] {
   return out;
 }
 
-function footprintBlock(c: BoardComponent, fp: FootprintDef, netCode: Map<string, number>, layerCount: 2 | 4, uuid: () => string): string[] {
+/** What the schematic knows about a part that the board has to say too: where its symbol is, and the fields of the part. */
+interface FromSchematic {
+  path?: string;
+  fields: Map<string, string>;
+}
+
+function footprintBlock(c: BoardComponent, fp: FootprintDef, netOf: (pad: Pad) => string, netCode: Map<string, number>, layerCount: 2 | 4, uuid: () => string, sch: FromSchematic | undefined): string[] {
   const bottom = c.side === 'bottom';
   const side = bottom ? 'B' : 'F';
-  // Local geometry of a bottom-side part is stored already mirrored in X.
-  const lx = (x: number) => (bottom ? -x : x);
-  const map = (x: number, y: number): [number, number] => [lx(x), y];
+  // A part on the back: flipped top to bottom, and turned half a turn more.
+  const map = (x: number, y: number): [number, number] => (bottom ? [x, -y] : [x, y]);
+  const at = (x: number, y: number): string => `${n(map(x, y)[0])} ${n(map(x, y)[1])}`;
   const la = (deg: number) => (bottom ? -deg : deg);
+  const turn = c.rot + (bottom ? 180 : 0);
   const layerOf = (l: FpGraphic['layer']) => `${side}.${l === 'silk' ? 'SilkS' : l === 'fab' ? 'Fab' : 'CrtYd'}`;
   const textFx = (size: number) => `(effects (font (size ${n(size)} ${n(size)}) (thickness ${n(size * 0.15)}))${bottom ? ' (justify mirror)' : ''})`;
   const out: string[] = [];
-  const libName = (fp.name || fp.id).replace(/[^\w.+-]/g, '_');
-  out.push(`  (footprint ${q(`CircuitStudio:${libName}`)} (layer "${side}.Cu")`);
+  out.push(`  (footprint ${q(`${LIB}:${footprintName(fp)}`)} (layer "${side}.Cu")`);
   out.push(`    (tstamp ${uuid()})`);
-  out.push(`    (at ${n(c.x)} ${n(c.y)}${c.rot ? ` ${n(normDeg(c.rot))}` : ''})`);
+  // The part's symbol in the schematic written by kicad/writeSchematic.ts: with it KiCad's
+  // "Update PCB from schematic" finds this footprint again instead of adding a second one.
+  if (sch?.path) out.push(`    (path ${q(sch.path)})`);
+  // The fields of the part as the schematic has them: KiCad compares the two.
+  for (const [k, v] of sch?.fields ?? []) out.push(`    (property ${q(k)} ${q(v)})`);
+  out.push(`    (at ${n(c.x)} ${n(c.y)}${normDeg(turn) ? ` ${n(normDeg(turn))}` : ''})`);
   if (fp.description) out.push(`    (descr ${q(fp.description)})`);
   out.push(`    (attr ${fp.smd ? 'smd' : 'through_hole'}${c.dnp ? ' dnp' : ''})`);
 
@@ -108,18 +127,19 @@ function footprintBlock(c: BoardComponent, fp: FootprintDef, netCode: Map<string
       hasVal ||= isVal;
       const text = g.text.replace(/%R/g, () => c.ref).replace(/%V/g, () => c.value);
       // Text angles in the file are absolute, like pad angles.
-      const angle = normDeg(c.rot + la(g.rot ?? 0));
-      out.push(`    (fp_text ${kind} ${q(text)} (at ${n(lx(g.x))} ${n(g.y)}${angle ? ` ${n(angle)}` : ''}) (layer "${layer}") ${textFx(g.size)} (tstamp ${uuid()}))`);
+      const angle = normDeg(turn + la(g.rot ?? 0));
+      out.push(`    (fp_text ${kind} ${q(text)} (at ${at(g.x, g.y)}${angle ? ` ${n(angle)}` : ''}) (layer "${layer}") ${textFx(g.size)} (tstamp ${uuid()}))`);
     } else if (g.kind === 'line') {
-      out.push(`    (fp_line (start ${n(lx(g.x1))} ${n(g.y1)}) (end ${n(lx(g.x2))} ${n(g.y2)}) ${stroke(g.width)} (layer "${layer}") (tstamp ${uuid()}))`);
+      out.push(`    (fp_line (start ${at(g.x1, g.y1)}) (end ${at(g.x2, g.y2)}) ${stroke(g.width)} (layer "${layer}") (tstamp ${uuid()}))`);
     } else if (g.kind === 'circle') {
-      out.push(`    (fp_circle (center ${n(lx(g.cx))} ${n(g.cy)}) (end ${n(lx(g.cx) + g.r)} ${n(g.cy)}) ${stroke(g.width)} (fill ${g.fill ? 'solid' : 'none'}) (layer "${layer}") (tstamp ${uuid()}))`);
+      const [cx, cy] = map(g.cx, g.cy);
+      out.push(`    (fp_circle (center ${n(cx)} ${n(cy)}) (end ${n(cx + g.r)} ${n(cy)}) ${stroke(g.width)} (fill ${g.fill ? 'solid' : 'none'}) (layer "${layer}") (tstamp ${uuid()}))`);
     } else if (g.kind === 'arc') {
-      // Mirroring in X reverses the direction of travel; arcPoints maps each point through `map`.
+      // Flipping reverses the direction of travel; arcPoints maps each point through `map`.
       out.push(`    (fp_arc ${arcPoints(g.cx, g.cy, g.r, g.a0, g.a1, map)} ${stroke(g.width)} (layer "${layer}") (tstamp ${uuid()}))`);
     } else {
       const xy: string[] = [];
-      for (let i = 0; i < g.pts.length; i += 2) xy.push(`(xy ${n(lx(g.pts[i]))} ${n(g.pts[i + 1])})`);
+      for (let i = 0; i < g.pts.length; i += 2) xy.push(`(xy ${at(g.pts[i], g.pts[i + 1])})`);
       out.push(`    (fp_poly (pts ${xy.join(' ')}) ${stroke(g.width)} (fill ${g.fill ? 'solid' : 'none'}) (layer "${layer}") (tstamp ${uuid()}))`);
     }
   }
@@ -128,21 +148,22 @@ function footprintBlock(c: BoardComponent, fp: FootprintDef, netCode: Map<string
   if (!hasVal) out.push(`    (fp_text value ${q(c.value)} (at 0 0) (layer "${side}.Fab") hide ${textFx(1)} (tstamp ${uuid()}))`);
 
   void layerCount;
-  for (const pad of fp.pads) out.push(padLine(c, pad, side, lx, la, netCode, uuid));
+  for (const pad of fp.pads) out.push(padLine(pad, side, at, normDeg(turn + la(pad.rot ?? 0)), netOf(pad), netCode, uuid));
   out.push('  )');
   return out;
 }
 
-function padLine(c: BoardComponent, pad: Pad, side: 'F' | 'B', lx: (x: number) => number, la: (d: number) => number, netCode: Map<string, number>, uuid: () => string): string {
+/** One pad. `at` writes a point of the footprint as the file has it (flipped for a part on the back); `angle` is the pad's angle on the board. */
+function padLine(pad: Pad, side: 'F' | 'B', at: (x: number, y: number) => string, angle: number, net: string, netCode: Map<string, number>, uuid: () => string): string {
   const type = pad.type === 'smd' ? 'smd' : pad.type === 'thru' ? 'thru_hole' : 'np_thru_hole';
   const shape = pad.shape === 'rect' ? 'rect' : pad.shape === 'roundrect' ? 'roundrect' : pad.shape === 'oval' ? 'oval' : 'circle';
-  const angle = normDeg(c.rot + la(pad.rot ?? 0));
   const size = pad.shape === 'circle' ? `${n(Math.min(pad.w, pad.h))} ${n(Math.min(pad.w, pad.h))}` : `${n(pad.w)} ${n(pad.h)}`;
   // KiCad places a pad by its hole and says how far the copper is set off from it; here it is the other way round.
   const hx = pad.type !== 'smd' && pad.drill ? pad.holeX ?? 0 : 0, hy = pad.type !== 'smd' && pad.drill ? pad.holeY ?? 0 : 0;
   const hole = rotatePt(hx, hy, pad.rot ?? 0);
-  const offset = hx || hy ? ` (offset ${n(lx(-hx))} ${n(-hy)})` : '';
-  let s = `    (pad ${q(pad.number)} ${type} ${shape} (at ${n(lx(pad.x + hole.x))} ${n(pad.y + hole.y)}${angle ? ` ${n(angle)}` : ''}) (size ${size})`;
+  // The copper lies as far from the hole as the hole from the copper, the other way; in the pad's own frame, which flips with the part.
+  const offset = hx || hy ? ` (offset ${at(-hx, -hy)})` : '';
+  let s = `    (pad ${q(pad.number)} ${type} ${shape} (at ${at(pad.x + hole.x, pad.y + hole.y)}${angle ? ` ${n(angle)}` : ''}) (size ${size})`;
   if (pad.type !== 'smd' && pad.drill) {
     if (isSlot(pad)) {
       // The slot runs along the pad's longer side.
@@ -153,7 +174,6 @@ function padLine(c: BoardComponent, pad: Pad, side: 'F' | 'B', lx: (x: number) =
   if (pad.type === 'smd') s += ` (layers "${side}.Cu"${pad.noPaste ? '' : ` "${side}.Paste"`} "${side}.Mask")`;
   else s += ' (layers "*.Cu" "*.Mask")';
   if (pad.shape === 'roundrect') s += ` (roundrect_rratio ${n(pad.rratio ?? 0.25)})`;
-  const net = pad.type === 'npth' ? '' : c.padNets[pad.number] ?? '';
   if (net && netCode.has(net)) s += ` (net ${netCode.get(net)} ${q(net)})`;
   return `${s} (tstamp ${uuid()}))`;
 }
@@ -163,18 +183,49 @@ export interface KicadExport {
   warnings: string[];
 }
 
+/**
+ * A footprint as a file of a KiCad footprint library (.kicad_mod): what the board holds for a part
+ * of that footprint lying unturned on the top side, without its nets. KiCad compares the two, so
+ * both are made by the same code.
+ */
+export function kicadFootprintFile(fp: FootprintDef): string {
+  const uuid = uuidMaker();
+  const part: BoardComponent = { id: 'library', ref: 'REF**', value: footprintName(fp), footprintId: fp.id, x: 0, y: 0, rot: 0, side: 'top', padNets: {} };
+  const lines = footprintBlock(part, fp, () => '', new Map(), 2, uuid, undefined);
+  // In a library the footprint goes by its bare name, says which format it is in, and has no place.
+  lines[0] = `(footprint ${q(footprintName(fp))} (version 20221018) (generator circuit_studio) (layer "F.Cu")`;
+  return `${lines.filter((l) => !/^ {4}\(at 0 0\)$/.test(l)).map((l) => l.replace(/^ {2}/, '')).join('\n')}\n`;
+}
+
 export function exportKicadPcb(project: Project): KicadExport {
   const board = project.board;
   const uuid = uuidMaker();
   const warnings: string[] = [];
   const layers = copperLayers(board.copperLayers);
+  const paths = symbolPaths(project);
+  // Nets go by the names KiCad gives them in the schematic this program writes for it, so that
+  // KiCad finds board and schematic in agreement. A pad of a pin that is joined to nothing has a
+  // net of its own there.
+  const nets: KicadNets = kicadNetNames(project, plainNames(project));
+  const padNet = (c: BoardComponent, pad: Pad): string => (pad.type === 'npth' ? '' : c.padNets[pad.number] ? nets.name(c.padNets[pad.number]) : nets.lone(c.ref, pad.number) ?? '');
+  const fields = new Map<string, Map<string, string>>();
+  for (const sheet of project.sheets) {
+    for (const sc of sheet.components) {
+      if (fields.has(sc.ref)) continue;
+      const sheet = datasheetOf(sc);
+      fields.set(sc.ref, new Map([...(sheet ? [['Datasheet', sheet] as [string, string]] : []), ...partFields(sc)]));
+    }
+  }
 
   // Net table: 0 is "no net".
   const names = new Set<string>();
-  for (const c of board.components) for (const v of Object.values(c.padNets)) if (v) names.add(v);
-  for (const t of board.tracks) if (t.net) names.add(t.net);
-  for (const v of board.vias) if (v.net) names.add(v.net);
-  for (const z of board.zones) if (z.net) names.add(z.net);
+  for (const c of board.components) {
+    const fp = findFootprint(project, c.footprintId);
+    for (const pad of fp?.pads ?? []) if (padNet(c, pad)) names.add(padNet(c, pad));
+  }
+  for (const t of board.tracks) if (t.net) names.add(nets.name(t.net));
+  for (const v of board.vias) if (v.net) names.add(nets.name(v.net));
+  for (const z of board.zones) if (z.net) names.add(nets.name(z.net));
   const sorted = [...names].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const netCode = new Map<string, number>(sorted.map((name, i) => [name, i + 1]));
 
@@ -199,7 +250,7 @@ export function exportKicadPcb(project: Project): KicadExport {
       warnings.push(`${c.ref}: footprint "${c.footprintId}" has no definition and was left out.`);
       continue;
     }
-    out.push(...footprintBlock(c, fp, netCode, board.copperLayers, uuid));
+    out.push(...footprintBlock(c, fp, (pad) => padNet(c, pad), netCode, board.copperLayers, uuid, fields.has(c.ref) ? { path: paths.get(c.ref), fields: fields.get(c.ref)! } : undefined));
   }
 
   if (board.outline.pts.length >= 2) out.push(...outlineItems(board.outline, uuid));
@@ -221,11 +272,11 @@ export function exportKicadPcb(project: Project): KicadExport {
       stray++;
       continue;
     }
-    out.push(`  (segment (start ${n(t.x1)} ${n(t.y1)}) (end ${n(t.x2)} ${n(t.y2)}) (width ${n(t.width)}) (layer "${t.layer}") (net ${netCode.get(t.net) ?? 0}) (tstamp ${uuid()}))`);
+    out.push(`  (segment (start ${n(t.x1)} ${n(t.y1)}) (end ${n(t.x2)} ${n(t.y2)}) (width ${n(t.width)}) (layer "${t.layer}") (net ${netCode.get(nets.name(t.net)) ?? 0}) (tstamp ${uuid()}))`);
   }
   if (stray) warnings.push(`${stray} track(s) on layers this board does not have were left out.`);
   for (const v of board.vias) {
-    out.push(`  (via (at ${n(v.x)} ${n(v.y)}) (size ${n(v.dia)}) (drill ${n(v.drill)}) (layers "F.Cu" "B.Cu") (net ${netCode.get(v.net) ?? 0}) (tstamp ${uuid()}))`);
+    out.push(`  (via (at ${n(v.x)} ${n(v.y)}) (size ${n(v.dia)}) (drill ${n(v.drill)}) (layers "F.Cu" "B.Cu") (net ${netCode.get(nets.name(v.net)) ?? 0}) (tstamp ${uuid()}))`);
   }
 
   for (const area of keepoutAreas(project)) {
@@ -245,7 +296,7 @@ export function exportKicadPcb(project: Project): KicadExport {
     const xy: string[] = [];
     for (let i = 0; i < z.pts.length; i += 2) xy.push(`(xy ${n(z.pts[i])} ${n(z.pts[i + 1])})`);
     const clearance = z.clearance ?? board.rules.clearance;
-    out.push(`  (zone (net ${netCode.get(z.net) ?? 0}) (net_name ${q(z.net)}) (layer "${z.layer}") (tstamp ${uuid()}) (hatch edge 0.5)`);
+    out.push(`  (zone (net ${netCode.get(nets.name(z.net)) ?? 0}) (net_name ${q(nets.name(z.net))}) (layer "${z.layer}") (tstamp ${uuid()}) (hatch edge 0.5)`);
     // "yes" is a solid connection; without a word KiCad gives every pad relief spokes.
     const join = z.relief === 'none' ? ' yes' : z.relief === 'all' ? '' : ' thru_hole_only';
     out.push(`    (connect_pads${join} (clearance ${n(clearance)}))`);

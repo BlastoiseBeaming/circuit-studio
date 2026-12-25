@@ -16,8 +16,7 @@ It is a personal project, shared as it is.
 - **Board**: placement, 45 degree routing with vias, copper pours, any outline (drawn or from DXF),
   a design rule check, automatic placement and routing.
 - **3D**: the assembled board, exported as STEP, GLB, STL or OBJ.
-- **Fabrication**: Gerber, drill file, parts list, placement file, and a KiCad board file (that one
-  has not been opened in KiCad itself yet).
+- **Fabrication**: Gerber, drill file, parts list and placement file.
 - **Real parts**: search the JLCPCB / LCSC catalogue with stock and price, and import a part's own
   symbol and footprint.
 - **Assistant**: a chat that can draw circuits and lay out boards with the program's own tools. It
@@ -27,7 +26,9 @@ It is a personal project, shared as it is.
 - **KiCad files**: `File > Open` reads a KiCad design (its `.kicad_sch`, `.kicad_pcb` and `.kicad_pro` files, picked
   together) as a project, and symbol and footprint files (`.kicad_sym`, `.kicad_mod`) as parts to place. It says
   what it left out: buses, vias that do not go through the whole board, more than four copper layers and pads of
-  unusual shape are the main things.
+  unusual shape are the main things. `File > Export for KiCad` goes the other way: the design as one KiCad
+  project (schematic, symbols and footprints as libraries, design rules, and the board when there is one) in
+  a zip, to go on with it in KiCad 7 or later.
 
 ## Running it
 
@@ -65,7 +66,10 @@ The server needs nothing but Node, and it only talks to the app on this computer
 The program checks its own work with tests (`npm test`, `npm run test:ui`), but no board designed with
 it has been manufactured yet. The KiCad import was checked against KiCad's source code and by opening one
 whole design made in KiCad 9 (its demo "complex_hierarchy"); other KiCad versions and kinds of board have
-only hand-written test files behind them. Treat what it produces as a first draft: check pinouts, ratings and
+only hand-written test files behind them. The KiCad export was read by KiCad 10 itself (twelve designs:
+the same nets under the same names, board and schematic in agreement, every footprint equal to its library
+copy, every pad and hole in the same place in KiCad's own plots); `checks/kicad_export.py` repeats that on a
+computer with KiCad installed. Treat what it produces as a first draft: check pinouts, ratings and
 footprints against the datasheets, and look at the fabrication files in your manufacturer's viewer
 before ordering. Simulation results are for typical parts and say nothing about what the board adds.
 There is no warranty of any kind.

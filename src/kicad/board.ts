@@ -12,6 +12,7 @@ import { DEFAULT_RULES } from '../core/project';
 import { chainLoops } from '../pcb/dxf';
 import { type Notes, readFootprint } from './footprint';
 import { flag, kid, kids, num, points, str, type SxList } from './sexpr';
+import { unescapeName } from './netNames';
 import { arcPieces, arcThrough, bezier, bulgeOf, type Edge, oldArc, tidy } from './shapes';
 
 export interface ReadBoard {
@@ -79,12 +80,14 @@ export function readBoard(root: SxList, notes: Notes, pro?: unknown): ReadBoard 
   if (root[0] !== 'kicad_pcb') throw new Error('this is not a KiCad board file');
   const nets = new Map<number, string>();
   for (const n of kids(root, 'net')) nets.set(num(n, 1), str(n, 2) ?? '');
+  // A net's name as it is meant, for everything that is on a net (pads, tracks, vias, pours) alike: KiCad writes
+  // a stroke inside a name as {slash}; and a pin joined to nothing has a net of its own there, which is none here.
+  const meant = (name: string): string => (name.startsWith('unconnected-') ? '' : unescapeName(name));
   /** The net an item is on: `(net 3)`, `(net 3 "GND")` or, in the newest files, `(net "GND")`. */
   const netOf = (item: SxList): string => {
     const n = kid(item, 'net');
     if (!n) return '';
-    const name = str(n, 2) ?? (/^\d+$/.test(str(n, 1) ?? '') ? nets.get(num(n, 1)) : str(n, 1)) ?? '';
-    return name.startsWith('unconnected-') ? '' : name;
+    return meant(str(n, 2) ?? (/^\d+$/.test(str(n, 1) ?? '') ? nets.get(num(n, 1)) : str(n, 1)) ?? '');
   };
 
   const layerNames = kids(root, 'layers').flatMap((l) => l.slice(1)).map((l) => (Array.isArray(l) ? str(l, 1) : undefined)).filter((l): l is string => !!l && /\.Cu$/.test(l));
@@ -130,7 +133,7 @@ export function readBoard(root: SxList, notes: Notes, pro?: unknown): ReadBoard 
     refs.add(ref);
     pins.set(ref, { names: f.pinNames, types: f.pinTypes });
     const padNets: Record<string, string> = {};
-    for (const [pad, net] of Object.entries(f.padNets)) if (!net.startsWith('unconnected-')) padNets[pad] = net;
+    for (const [pad, net] of Object.entries(f.padNets)) if (meant(net)) padNets[pad] = meant(net);
     const c: BoardComponent = { id: uid('bc'), ref, value: f.value, footprintId: id, x: f.x, y: f.y, rot: f.rot, side: f.side, padNets };
     if (f.locked) c.locked = true;
     if (f.dnp) c.dnp = true;
@@ -199,7 +202,7 @@ export function readBoard(root: SxList, notes: Notes, pro?: unknown): ReadBoard 
       else notes.add('areas that only keep parts or vias out, left out');
       continue;
     }
-    const net = str(kid(z, 'net_name'), 1) || netOf(z);
+    const net = meant(str(kid(z, 'net_name'), 1) ?? '') || netOf(z);
     const named = [...(kid(z, 'layer') ?? []).slice(1), ...(kid(z, 'layers') ?? []).slice(1)].filter((l): l is string => typeof l === 'string');
     const on = named.some((l) => l === '*.Cu' || l === 'F&B.Cu') ? COPPER.filter(has) : named.filter(has);
     if (!net) {

@@ -18,6 +18,7 @@ import { ProjectsDialog } from './ui/ProjectsDialog';
 import { SaveStatus } from './ui/SaveStatus';
 import { askConfirm, DialogHost, downloadBlob, isTyping, pickFiles, safeFileName, tell, toast } from './ui/dialogs';
 import type { KicadParts } from './kicad/open';
+import { saveForKicad } from './kicad/save';
 import { Icon } from './ui/icons';
 
 const PcbEditor = lazy(() => import('./pcb/PcbEditor').then((m) => ({ default: m.PcbEditor })));
@@ -209,6 +210,7 @@ function FileMenu() {
           {item('Save to file', 'save', () => void saveProject(), 'Ctrl+S')}
           {talked && item('Save without the conversation', 'save', () => void saveProject(false))}
           {item('Print or save as PDF…', 'print', () => setPrinting(true), 'Ctrl+P')}
+          {item('Export for KiCad…', 'download', () => void saveForKicad())}
           <div className="menu-sep" />
           {item('Load demo: 555 blinker', 'play', () => void show(sampleProject(), 'Loaded the demo.').then(() => ui.patch({ view: 'schematic' })))}
         </div>

@@ -10,10 +10,11 @@ import { addComponent, connectPinToNet } from '../core/build';
 import { buildNetlist, componentPins } from '../core/netlist';
 import { newBoard, newProject, newSheet } from '../core/project';
 import { uid } from '../core/ids';
-import { getBuiltinFootprint, getBuiltinSymbol } from '../library';
+import { builtinFootprints, getBuiltinFootprint, getBuiltinSymbol } from '../library';
 import { boxSymbol, type BoxPin } from '../library/symbols';
 import { type ReadBoard, readBoard, rulesFromPro } from './board';
 import { type Notes, readFootprint } from './footprint';
+import { footprintName, LIB } from './ids';
 import { readSchematics, type ReadSchematic } from './schematic';
 import { kids, readSx, type SxList } from './sexpr';
 import { readSymbols } from './symbol';
@@ -69,9 +70,17 @@ const parse = (f: KicadFile): SxList => {
   }
 };
 
+let ownFootprints: Map<string, string> | undefined;
+
 /** A footprint of this program's own library that is the same package as a KiCad one, going by KiCad's naming. */
 export function builtinFootprintFor(kicadName: string): string | undefined {
   const n = kicadName.includes(':') ? kicadName.slice(kicadName.indexOf(':') + 1) : kicadName;
+  // A design written by this program (kicad/writeSchematic.ts) names this program's own footprints.
+  if (kicadName.startsWith(`${LIB}:`)) {
+    ownFootprints ??= new Map(Object.values(builtinFootprints()).map((f) => [footprintName(f), f.id]));
+    const own = ownFootprints.get(n);
+    if (own) return own;
+  }
   let m: RegExpExecArray | null;
   let id: string | undefined;
   if ((m = /^(R|C|L|LED)_(0201|0402|0603|0805|1206|1210|2512)_\d+Metric/.exec(n))) id = `${m[1]}_${m[2]}`;

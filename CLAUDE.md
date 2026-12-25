@@ -12,6 +12,10 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 - `npm run test:ui` — click-through tests in the installed Edge (`e2e/`, Playwright; own server on port
   5199, no outside network, the Anthropic API is played by a script). `UI_BROWSER=chrome` for Chrome.
 - `npm run typecheck` — `tsc --noEmit`
+- `python checks/kicad_export.py <folder>` — has KiCad itself (its `kicad-cli`, which has to be installed) read the
+  designs that `KICAD_OUT=<folder> npx vitest run src/kicad/write.test.ts -t "for KiCad to open"` wrote, and compares
+  its nets, their names, its checks, the board, and where it plots the copper and the hole of every pad, with what
+  this program has. Run after changing the KiCad export.
 - `python checks/sim_reference.py` — reference values for two of the simulator's tests, worked out a second way
   (plain Runge-Kutta, no shared code). Only needed when those tests change.
 
@@ -66,6 +70,19 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   absolute (`footprint.ts`: local Y negated back, part turned half a turn more, which gives the library's footprint as
   seen from the top). Checked against KiCad 9's source (`FOOTPRINT::Flip`, `PAD::Flip`, the board writer,
   `SCH_SYMBOL::SetOrientation`). Whatever is left out goes through `Notes.add` and is shown to the person once.
+- KiCad files are written by `src/kicad/writeSchematic.ts` (the schematic, in KiCad 7's format) and `writeProject.ts`
+  (the whole KiCad project: project file with the design rules, schematic, symbols and footprints as libraries with
+  their tables, and the board from `src/fab/kicad.ts`). The head of `writeSchematic.ts` lists what is turned round on
+  the way out, in one place each: every name tag is a global label (a name above a wire is a plain label only on the
+  top sheet and only when nothing else carries the name; elsewhere it is a global label on a short stub); wires are cut
+  where something stands on them and dots are put by KiCad's own rule (`joinedWires`); one supply symbol for every
+  name; the first sheet is the top one and the others hang below it. Ids in the files come from `kicadId` (`ids.ts`):
+  the same thing gets the same id every time. Schematic and board have to agree for KiCad: the board names each part's
+  symbol (`symbolPaths`), carries the part's fields (`partFields`), and calls every net what KiCad calls it
+  (`netNames.ts`); change one side and the other has to follow. `write.test.ts` reads every written design with
+  `kicadNets`, which works the nets out of the files by KiCad's rules (stricter than this program's) and shares no
+  code with the writer: whatever is changed in the writer has to keep that passing. KiCad itself is asked by
+  `checks/kicad_export.py` (see Commands); run it after changing what is written.
 - Frames (`src/schematic/frames.ts`): a box round a section of a sheet with a title and a line on what the section
   does, in `Sheet.frames`; a drawing only. A frame with `parts` (component ids; a part is in one frame at most) has no
   place of its own: it is drawn round its parts and round what wires join to them and to no part outside it. Ask
@@ -92,7 +109,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 - `src/library` — built-in symbols, parametric footprints (with 3D solids), device catalog, own parts (`custom.ts`, `ownParts.ts`)
 - `src/schematic`, `src/pcb`, `src/view3d` — the three editors / viewers
 - `src/fab` — Gerber, drill, BOM, pick-and-place
-- `src/kicad` — opening KiCad schematics, boards, symbol and footprint files (`sample.ts`: a hand-written design, tests only)
+- `src/kicad` — opening KiCad schematics, boards, symbol and footprint files, and writing a design as a KiCad project
+  (`sample.ts`: a hand-written design, tests only)
 - `src/parts` — supplier search and CAD import
 - `src/print` — PDF writer and the printed pages
 - `src/sim` — circuit simulator: solver, part and chip models, schematic to simulation, the Simulation page
@@ -105,8 +123,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-24. `npm test`: 976 passing,
-`npm run test:ui`: 38 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-24. `npm test`: 1070 passing,
+`npm run test:ui`: 39 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -157,7 +175,7 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-24. `n
   measured 1551.499 mm2, the value the design gives)
 - Fabrication: Gerber X2, Excellon, BOM, placement (`src/fab`), checked with an independent parser
   (tracespace) incl. 56 injected-bug trials; KiCad board export (`src/fab/kicad.ts`, structure tested
-  by reading the file back; NOT yet opened in KiCad itself, none installed here)
+  by reading the file back, and read by KiCad 10 itself: see "KiCad export" below)
 - Switching regulators (2026-12-16): `src/core/switcher.ts` names the role of each part round a chip with
   an inductor (step-down, step-up, both; with or without a diode): the "hot loop" capacitor and the two
   pads it belongs at, switch node, boot, feedback parts, nets behind a bead. `ownCaps` shares out the
@@ -334,6 +352,82 @@ MCP server (2026-12-23, asked for by the user: "to use it here too"):
   app: `app_status` and `get_design` answered with their open project. NOT checked there: tools that change a design
   (the user's project was left alone), and a plain chat of the desktop app rather than its Code tab.
 
+KiCad export (2026-12-24, asked for by the user: "the ability to export schematics as kicad"; `src/kicad/write*.ts`):
+- File > Export for KiCad, and "KiCad project (.zip)" on the Fabrication page (`save.ts`): one zip with one folder that
+  is a KiCad project. In it: `<name>.kicad_pro` (the design rules, which `rulesFromPro` reads back as they were),
+  `<name>.kicad_sch` (the first sheet), a `.kicad_sch` for every other sheet with a box for it on the first,
+  `<name>.kicad_sym` with `sym-lib-table` (the symbols as a library of the project), `<name>.pretty/` with
+  `fp-lib-table` (the footprints, a `.kicad_mod` each), and `<name>.kicad_pcb` when the board has parts. KiCad keeps
+  the references under the project's name, so the files have to keep theirs.
+- The schematic: every symbol as it is drawn here (units, hidden pins, supply symbols), parts with reference, value,
+  footprint, datasheet and the part to order (LCSC, MPN, Manufacturer), parts not to be fitted, wires, dots, marks of
+  unused pins, name tags, texts, and frames as a dashed box with the title above it and what the section does below.
+  A sheet that does not lie on a page is moved onto the smallest page that holds it, by whole grid steps, clear of
+  the title block. Texts whose size this program chooses are written at 0.7 of it: KiCad's letters are wider.
+- A part's texts (reference, value) are written where they stand here. On a part turned a quarter KiCad shows a text
+  turned with it, so those are written with 90; on a turned or mirrored part they are held by their middle, because
+  KiCad flips the side a text starts from with the part. Looked at in KiCad's own drawing: they stand where they do here.
+- The board is written so that KiCad finds it in agreement with the schematic (its "Update PCB from schematic" then
+  has nothing to change): each part names its symbol (`(path ...)`) and carries the same fields (Datasheet, LCSC ...);
+  footprints go by the same name in both; and every net goes by the name KiCad gives it in the schematic
+  (`netNames.ts`: a net without a name is called after a pin, "Net-(U1-OUT)", a pin joined to nothing gets
+  "unconnected-(U1-EN-Pad5)", a plain label's net "/NAME", a stroke in a name is `{slash}`). The rule was taken from
+  KiCad's source and then held against KiCad itself: all 736 nets of twelve designs are called what it expects.
+- A part on the back of the board is written as KiCad keeps one: flipped top to bottom, turned half a turn more than
+  here. Before, it was mirrored left to right with its own angle, the same copper, which KiCad took for a footprint
+  that differs from its library. `kicadFootprintFile` and the board's parts are made by one piece of code.
+- The reader learned what this made visible: a plain KiCad label is a name above its wire (`over`), which is how KiCad
+  draws it; a text right below the bottom left corner of a box is what the frame does; the top sheet's name keeps its
+  capitals; a footprint this program wrote is found again by its name when only the schematic is read; `{slash}` in a
+  name is a stroke, on a sheet and on a board (`meant` in `board.ts`, for pads, tracks, vias and pours alike).
+- Checked without KiCad: `kicadNets` in `write.test.ts` reads the written files by KiCad's rules for what is joined
+  (pins by KiCad's own turning and mirroring, wire ends, dots, labels, plain names per sheet, global names and supply
+  symbols for the whole design) and finds the circuit that was written, for ten designs; each is also read back by
+  this program and is the same design. A click-through test saves the zip from the menu and from the Fabrication page
+  and opens what was written. Deliberate mistakes: 121 in the first version of the writer and in what the reader
+  learned, all noticed in the end, 20 only after tests were added (the designs had held no arc off its symbol's
+  middle, no mirrored part with its texts at its side, no two symbols of one name, no pin shared by all units, and
+  the like). A second round of 160, with the names of nets, parts on the back, the board's fields, the footprint
+  library and the board reader added: all noticed in the end, 8 only after something was done about them. Five got
+  tests (the designs had held no part with a turned pad or a hole off its middle on the back, no second pin of one
+  name that is marked as not connected, no board that is behind its schematic). One was a line that changed nothing
+  and was taken out. Two showed a REAL FAULT, since fixed: a KiCad board opened without its schematic had a net
+  with a stroke in its name under two names, "A/B" on tracks and vias and "A{slash}B" on pads and pours, so its
+  tracks did not belong to its pads (it came in with this work and was never committed). The script is not in the
+  repository: it works on a copy of the sources in `.mutate-tmp/`, never on the working tree, which the user's
+  running app loads as it changes.
+- Checked WITH KiCad 10.0.9 (installed on 2026-12-24 with the user's leave, for their account, in
+  `%LOCALAPPDATA%\Programs\KiCad\10.0`), through its command line tool, by `checks/kicad_export.py`: twelve designs
+  (the ten of the test file, the user's own two-sheet project of 86 parts read from its backup copy, and KiCad 9's
+  demo `complex_hierarchy` read and written again). For every one KiCad's own netlist joins the same pins as this
+  program and calls every net as expected; its electrical check loads every sheet, symbol and library with no
+  complaint about the files; its board check finds every footprint equal to the library's and nothing between board
+  and schematic ("schematic parity": nothing found), parts on the back included; and it counts as many connections
+  still to route as this program does (14 on the demo, 219 on the user's unrouted board, none on the KiCad demo once
+  its pour is filled). KiCad's own copper plots (Gerber, which names the part and the pad before each one) and its
+  drill file have the copper of every pad, by part and number, and its hole where this program has them: 817 pad
+  faces and 201 holes on six boards, the user's among them, parts on the back, turned pads and holes off the middle
+  of their pads included. That comparison was tried on a writer broken on purpose (a pad on the back turned the wrong
+  way, copper set off from its hole the wrong way, a part on the back without its half turn): it fails each time,
+  while KiCad's comparison with the library notices only the first. Its drawings of the sheets and of a board were
+  looked at: frames, name tags, dots, texts of turned and mirrored parts and the parts on the back are where they
+  are here. To repeat it:
+  `KICAD_OUT=<folder> npx vitest run src/kicad/write.test.ts -t "for KiCad to open"` and then
+  `python checks/kicad_export.py <folder>`; `CIRCUIT_FILE=<a saved .circuit.json>` and `KICAD_FILES=<folder of a
+  KiCad design>` add a design of your own to both. All of these tests are skipped without their variable.
+- What KiCad still says about a design written here, and why it is left so: "power pin not driven" (it wants a power
+  flag on every supply that comes in through a connector; this program has none and the reader drops them); pins of
+  unknown kind that are joined (supplier symbols say "unspecified", which is what is known); pins joined to nothing;
+  on the board, silkscreen text below 0.8 mm and holes nearer than 0.25 mm to copper of their own part, both KiCad's
+  usual limits, which this program does not have. Pours are written unfilled: KiCad fills them (B).
+- What comes out differently, by design: the first sheet's own name is only in its title block (KiCad's top sheet has
+  none); a name written above a wire on the top sheet is "/NAME" in KiCad, as KiCad names such nets; a name above a
+  wire that other sheets or supply symbols share is a flag on a short stub; a tag put on the middle of a wire by hand
+  is a flag lying on that wire.
+- Not tried: opening the project in KiCad's windows by hand (the command line tool reads files with the same code),
+  KiCad 7, 8 and 9 (the files are in KiCad 7's format, which later versions read), and "Update PCB from schematic"
+  itself (the check that it would have nothing to do passes).
+
 Frames round sections of a schematic (2026-12-24, asked for by the user after asking about KiCad's boxes; `src/schematic/frames.ts`):
 - In the editor: the frame tool (B) puts a frame round the selected parts, or round the parts inside a box that is
   dragged; a box dragged round nothing is a plain box. The title stands above the frame, up to three lines on what the
@@ -403,12 +497,12 @@ Known gaps / next:
 - Browser checks: start the preview with the launch configuration `circuit-studio-check` (port 5188, its own backup
   folder), never `circuit-studio`. `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from
   the console only shares module instances with the app right after a page reload.
-- KiCad schematic export; multi-unit symbols can be placed and their unit chosen, but the library has none of its own
+- Multi-unit symbols can be placed and their unit chosen, but the library has none of its own
+- KiCad export: see "KiCad export" above for what KiCad still says about a design and what comes out differently
 - Frames: a plain box has no handles (its size is set in Properties); a frame cannot hold another frame (of boxes
   inside boxes in a KiCad file, each part goes to the smallest); a part cannot be dragged out of its frame (the frame
   follows; it leaves through its properties); notes inside a frame do not move when the sheet is arranged.
-- KiCad import: see "Left out" above. The KiCad board export still writes a part on the back mirrored left to right
-  with its own angle (the same copper, but KiCad's own convention is top to bottom with the angle negated)
+- KiCad import: see "Left out" above
 - JLCPCB placement: rotations are checked against EasyEDA drawings but no assembly order has been placed
 - EasyEDA throttles bursts (403) after some tens of requests; the app then uses the jlcsearch cache
 - Simulation leaves out: what microcontrollers and other unmodelled chips do at their pins (they only draw current),

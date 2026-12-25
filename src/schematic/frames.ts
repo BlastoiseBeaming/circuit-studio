@@ -219,10 +219,13 @@ export interface FrameLook {
   outer: BBox;
 }
 
+/** How many letters of the description fit on a line below a frame of this width. */
+export const noteChars = (width: number): number => Math.max(16, Math.floor(width / (NOTE_SIZE * LETTER)));
+
 export function frameLook(project: Symbols, sheet: Sheet, f: SchFrame): FrameLook {
   const box = frameBox(project, sheet, f);
   const width = box.x2 - box.x1;
-  const lines = f.note ? wrap(f.note, Math.max(16, Math.floor(width / (NOTE_SIZE * LETTER))), NOTE_LINES) : [];
+  const lines = f.note ? wrap(f.note, noteChars(width), NOTE_LINES) : [];
   const wide = Math.max(textWidth(f.title, TITLE_SIZE), ...lines.map((l) => textWidth(l, NOTE_SIZE)));
   return {
     box,

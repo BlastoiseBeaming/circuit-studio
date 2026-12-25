@@ -4,7 +4,9 @@
 // parts inside it where there are any, a plain box where there are none.
 //
 // What KiCad offers for it: a rectangle, a text box (a rectangle with its own
-// text), and, in older files, four lines drawn one by one.
+// text), and, in older files, four lines drawn one by one. A text at the top of
+// a box is taken as its title, one right below its bottom left corner as what
+// the section does: that is also how this program writes its frames for KiCad.
 import type { Sheet, SymbolDef } from '../core/types';
 import { uid } from '../core/ids';
 import { partsInBox } from '../schematic/frames';
@@ -118,6 +120,13 @@ export function framesFromBoxes(symbols: Record<string, SymbolDef>, sheet: Sheet
         spoken.add(title.id);
         sheet.texts = sheet.texts.filter((t) => t.id !== title.id);
       }
+    }
+    // What it does: a text that starts at the box's left edge right below it.
+    const under = sheet.texts.filter((t) => !spoken.has(t.id) && Math.abs(t.x - b.x1) <= 1 && t.y > b.y2 && t.y <= b.y2 + 3.5).sort((p, q) => p.y - q.y)[0];
+    if (under) {
+      lines = [lines[0] ?? '', ...lines.slice(1), ...under.text.split('\n').map((l) => l.trim()).filter(Boolean)];
+      spoken.add(under.id);
+      sheet.texts = sheet.texts.filter((t) => t.id !== under.id);
     }
     const note = lines.slice(1).join(' ');
     sheet.frames.push({

@@ -1,7 +1,11 @@
-// Opening what KiCad made, through the File menu. The files are the hand-written ones the
-// unit tests use (src/kicad/sample.ts); none of them was made by KiCad itself.
-import { writeFileSync } from 'node:fs';
+// Opening what KiCad made, through the File menu, and writing a design for KiCad. The files
+// opened are the hand-written ones the unit tests use (src/kicad/sample.ts); none of them was
+// made by KiCad itself.
+import { readFileSync, writeFileSync } from 'node:fs';
 import type { Page, TestInfo } from '@playwright/test';
+import { strFromU8, unzipSync } from 'fflate';
+import { buildNetlist } from '../src/core/netlist';
+import type { Project } from '../src/core/types';
 import { kicadDemo, kicadParts } from '../src/kicad/sample';
 import { clickAt, demo, expect, menu, panel, project, saved, tab, test } from './app';
 
@@ -111,4 +115,43 @@ test('places a part from a KiCad library, with its footprint and its units', asy
   p = await project(app);
   expect(p.sheets[0].components[0].unit).toBe(3);
   await app.screenshot({ path: info.outputPath('unit.png') });
+});
+
+test('writes a design for KiCad: one folder with schematic, symbols, footprints, rules and board, which opens here again as the same design', async ({ app }, info) => {
+  await demo(app);
+  const before = await project(app);
+  const nets = (p: Project): string[] => buildNetlist(p).netlist.nets.map((n) => `${n.name}: ${n.pins.map((k) => `${k.ref}.${k.pin}`).join(' ')}`).sort();
+  const unzip = (path: string): { name: string; text: string }[] => Object.entries(unzipSync(readFileSync(path))).map(([name, data]) => ({ name, text: strFromU8(data) }));
+
+  const [zip] = await Promise.all([app.waitForEvent('download'), menu(app, 'Export for KiCad')]);
+  expect(zip.suggestedFilename()).toBe('555_LED_blinker-kicad.zip');
+  const files = unzip(await zip.path());
+  expect(files.map((f) => f.name).sort()).toEqual([
+    '555_LED_blinker/555_LED_blinker.kicad_pcb', '555_LED_blinker/555_LED_blinker.kicad_pro', '555_LED_blinker/555_LED_blinker.kicad_sch', '555_LED_blinker/555_LED_blinker.kicad_sym',
+    // The footprints of the board, a file each, in a folder of their own.
+    ...['CP_Radial_D5_P2mm', 'C_0603_1608Metric', 'LED_0603_1608Metric', 'PinHeader_1x02_P2.54mm_Vertical', 'R_0603_1608Metric', 'SOIC-8'].map((f) => `555_LED_blinker/555_LED_blinker.pretty/${f}.kicad_mod`),
+    '555_LED_blinker/fp-lib-table', '555_LED_blinker/sym-lib-table',
+  ]);
+  // The person is told what was saved and what to do with it.
+  await expect(app.locator('.toast', { hasText: 'Saved 555_LED_blinker-kicad.zip: the schematic (1 sheet) and the board. Unzip it and open 555_LED_blinker.kicad_pro in KiCad 7 or later.' })).toBeVisible();
+  expect(await project(app)).toEqual(before);
+
+  // The Fabrication page offers the same, beside the board alone.
+  await tab(app, 'Fabrication');
+  const row = app.locator('.ready-row', { hasText: 'KiCad project' });
+  await expect(row).toContainText('to go on with the design in KiCad 7 or later');
+  const [again] = await Promise.all([app.waitForEvent('download'), row.getByRole('button', { name: 'KiCad project (.zip)' }).click()]);
+  expect(unzip(await again.path())).toEqual(files);
+  await app.screenshot({ path: info.outputPath('fabrication.png'), fullPage: true });
+
+  // What was written opens through File > Open like any KiCad design, and is the circuit that was written.
+  await open(app, info, files.filter((f) => /\.kicad_(pro|sch|pcb)$/.test(f.name)).map((f) => ({ name: f.name.split('/').pop()!, text: f.text })));
+  await expect(app.locator('.toast', { hasText: 'Opened 555_LED_blinker from KiCad: the schematic (1 sheet, 9 parts) and the board (9 parts' })).toBeVisible();
+  const after = await project(app);
+  expect(nets(after)).toEqual(nets(before));
+  expect(after.board.tracks).toHaveLength(before.board.tracks.length);
+  expect(after.board.rules.clearance).toBe(before.board.rules.clearance);
+  await tab(app, 'Schematic');
+  await expect(app.locator('.sch-ref', { hasText: /^U1$/ })).toBeVisible();
+  await app.screenshot({ path: info.outputPath('read-back.png') });
 });

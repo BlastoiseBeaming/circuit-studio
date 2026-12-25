@@ -24,6 +24,7 @@ import { flag, kid, kids, num, points, prop, str, type SxList } from './sexpr';
 import { tidy } from './shapes';
 import { readSymbols } from './symbol';
 import { type DrawnBox, drawnBoxes, framesFromBoxes } from './frames';
+import { unescapeName } from './netNames';
 
 export interface SchFile {
   /** File name, with or without folders. */
@@ -43,6 +44,8 @@ export interface ReadSchematic {
 
 const base = (name: string): string => name.replace(/\\/g, '/').split('/').pop()!.toLowerCase();
 const stem = (name: string): string => base(name).replace(/\.kicad_sch$/, '');
+/** A file's name as a sheet's name: as it is written, without folders and ending. */
+const shown = (name: string): string => name.replace(/\\/g, '/').split('/').pop()!.replace(/\.kicad_sch$/i, '');
 const quarter = (deg: number): Rot => ((((Math.round(deg / 90) * 90) % 360) + 360) % 360) as Rot;
 
 /**
@@ -99,7 +102,9 @@ export function readSchematics(files: SchFile[], top: string | undefined, notes:
     const lib = defs(f);
     // Below the top sheet a plain label names a net of its own sheet only.
     const scoped = (label: string): string => (depth > 0 ? `${sheet.name}/${label}` : label);
-    const label = (node: SxList, text: string, joint = false): void => {
+    const label = (node: SxList, written: string, kind: 'plain' | 'global' | 'joint' = 'plain'): void => {
+      // KiCad writes a stroke inside a name as {slash}.
+      const text = unescapeName(written);
       // Names of whole groups of wires are not nets.
       if (/[[{]/.test(text.replace(/~\{[^}]*\}/g, ''))) {
         notes.add('names of buses (groups of wires), left out');
@@ -107,8 +112,10 @@ export function readSchematics(files: SchFile[], top: string | undefined, notes:
       }
       const at = kid(node, 'at');
       const l: NetLabel = { id: uid('l'), x: tidy(num(at, 1)), y: tidy(num(at, 2)), name: text, rot: quarter(num(at, 3)) };
+      // KiCad writes a plain label above the wire it names; the other kinds are flags at the wire's level.
+      if (kind === 'plain' && l.rot === 0) l.over = true;
       sheet.labels.push(l);
-      if (joint) joints.add(l.id);
+      if (kind === 'joint') joints.add(l.id);
     };
 
     /** Where pins are, and where the flags stood that are left out. */
@@ -192,8 +199,8 @@ export function readSchematics(files: SchFile[], top: string | undefined, notes:
     for (const j of kids(f.root, 'junction')) sheet.junctions.push({ id: uid('j'), x: tidy(num(kid(j, 'at'), 1)), y: tidy(num(kid(j, 'at'), 2)) });
     for (const n of kids(f.root, 'no_connect')) sheet.noConnects.push({ id: uid('n'), x: tidy(num(kid(n, 'at'), 1)), y: tidy(num(kid(n, 'at'), 2)) });
     for (const l of kids(f.root, 'label')) label(l, scoped(str(l, 1) ?? ''));
-    for (const l of kids(f.root, 'global_label')) label(l, str(l, 1) ?? '');
-    for (const l of kids(f.root, 'hierarchical_label')) label(l, `${sheet.name}/${str(l, 1) ?? ''}`, true);
+    for (const l of kids(f.root, 'global_label')) label(l, str(l, 1) ?? '', 'global');
+    for (const l of kids(f.root, 'hierarchical_label')) label(l, `${sheet.name}/${str(l, 1) ?? ''}`, 'joint');
     for (const t of kids(f.root, 'text')) {
       const at = kid(t, 'at'), text = str(t, 1) ?? '';
       if (text.trim()) sheet.texts.push({ id: uid('x'), x: tidy(num(at, 1)), y: tidy(num(at, 2)), text, size: num(kid(kid(kid(t, 'effects'), 'font'), 'size'), 1, 1.27) || 1.27 });
@@ -240,7 +247,7 @@ export function readSchematics(files: SchFile[], top: string | undefined, notes:
     const old = new Map<string, { ref?: string; unit?: number }>();
     for (const p of kids(kid(f.root, 'symbol_instances'), 'path')) old.set(str(p, 1) ?? '', { ref: str(kid(p, 'reference'), 1), unit: kid(p, 'unit') ? num(kid(p, 'unit'), 1, 1) : undefined });
     title ||= str(kid(kid(f.root, 'title_block'), 'title'), 1) ?? '';
-    place(f, `/${str(kid(f.root, 'uuid'), 1) ?? ''}`, roots.length > 1 || files.length > 1 ? stem(f.name) : 'Sheet 1', old, 0);
+    place(f, `/${str(kid(f.root, 'uuid'), 1) ?? ''}`, roots.length > 1 || files.length > 1 ? shown(f.name) : 'Sheet 1', old, 0);
   }
   for (const d of defsOf.values()) for (const def of d.values()) symbols[def.id] ??= def;
   for (const [sheet, boxes] of boxesOf) framesFromBoxes(symbols, sheet, boxes);
