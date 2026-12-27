@@ -23,6 +23,7 @@ import { fetchLcscPart } from '../parts/easyeda';
 import { BlockError, BLOCKS, findBlock, formatOhms, nearestStandard, SERIES } from './blocks';
 import { isOnBoard } from '../pcb/autoplace';
 import { BOARD_TOOLS, boardHandlers } from './boardTools';
+import { describeRouteCall, ROUTE_TOOLS, routeHandlers } from './routeTools';
 import { SIM_TOOLS, simHandlers } from './simTools';
 import { edit, type Handler, type Input, num, obj, type Schema, str, type ToolContext, ToolError } from './toolkit';
 import type { CadPart } from '../parts/types';
@@ -165,6 +166,7 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   ...SIM_TOOLS,
   ...BOARD_TOOLS,
+  ...ROUTE_TOOLS,
 ].map((t) => ({ ...t, eager_input_streaming: true }));
 
 // ------------------------------------------------------------- validation
@@ -731,6 +733,7 @@ const handlers: Record<string, Handler> = {
 
   ...simHandlers,
   ...boardHandlers,
+  ...routeHandlers,
 };
 
 export { newToolContext, type ToolContext } from './toolkit';
@@ -747,6 +750,8 @@ export async function executeTool(name: string, input: unknown, ctx: ToolContext
   if (!tool || !handler) return { content: `Unknown tool "${name}".`, isError: true };
   const bad = validateInput(tool.input_schema, input);
   if (bad) return { content: `Invalid input for ${name}: ${bad}.`, isError: true };
+  ctx.tool = name;
+  ctx.call++;
   try {
     const result = await handler(input as Input, ctx);
     return { content: JSON.stringify(result), isError: false };
@@ -798,6 +803,6 @@ export function describeCall(name: string, input: unknown): string {
     case 'remove_copper_pour': return `Removing the ${i.net ?? ''} copper pour`;
     case 'add_board_text': return `${i.remove ? 'Removing' : 'Printing'} "${i.text ?? ''}" on the board`;
     case 'check_board': return 'Checking the board';
-    default: return name;
+    default: return describeRouteCall(name, i) ?? name;
   }
 }

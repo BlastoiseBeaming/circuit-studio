@@ -6,7 +6,7 @@ import { getSheet } from '../core/build';
 import { findSymbol } from '../library';
 import { arrangeInBackground } from '../pcb/background';
 import { applyArranged } from '../schematic/arrange';
-import { edit, type ToolContext, ToolError } from './toolkit';
+import { edit, TIDYING, type ToolContext, ToolError } from './toolkit';
 
 /** Note that parts were added to the current sheet, so that they get arranged and wired. */
 export function addedParts(ctx: ToolContext, refs: string[]): void {
@@ -38,5 +38,11 @@ export async function arrange(ctx: ToolContext, sheetId: string, everything: boo
 
 /** Called when a turn is over: nothing the assistant added stays behind as loose parts. */
 export async function arrangeLoose(ctx: ToolContext): Promise<void> {
-  for (const id of [...ctx.loose]) if (doc.get().sheets.some((s) => s.id === id)) await arrange(ctx, id, false);
+  const tool = ctx.tool;
+  ctx.tool = TIDYING;
+  try {
+    for (const id of [...ctx.loose]) if (doc.get().sheets.some((s) => s.id === id)) await arrange(ctx, id, false);
+  } finally {
+    ctx.tool = tool;
+  }
 }

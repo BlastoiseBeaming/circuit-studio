@@ -41,7 +41,8 @@ export function layoutOnce(project: Project, opts: LayoutOptions, seed: number, 
   const place = autoplace(bare, { refs: opts.refs, spacing: opts.spacing, seed });
   const placed = { ...bare, board: { ...bare.board, components: bare.board.components.map((c) => ({ ...c })) } };
   applyPlacement(placed, place.placed);
-  const route = autoroute(placed, { timeBudgetMs: budget });
+  // Several arrangements are tried against one deadline, so here the clock holds the router to its time as well.
+  const route = autoroute(placed, { timeBudgetMs: budget, until: Date.now() + budget });
   const done = { ...placed, board: { ...placed.board, tracks: route.tracks, vias: route.vias } };
   return { place, route, faults: switcherProblems(done).length, seed };
 }

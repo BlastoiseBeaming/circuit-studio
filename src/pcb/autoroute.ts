@@ -30,21 +30,44 @@ import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyArea } from '../core
 import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trackPrim, viaPrim } from '../core/shapes';
 import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
-import { pointInFill, zoneFills } from '../core/zones';
+import { planeLayers, pointInFill, zoneFills } from '../core/zones';
 import { trackWidthOf } from '../core/heat';
 import { keepoutAreas } from '../core/keepout';
 import { findSwitchers, powerNets } from '../core/switcher';
 import { findFootprint } from '../library';
 import { trimLooseEnds } from './looseEnds';
 import { carriesPower, finishPower, powerPads, POWER_WIDTH } from './powerCopper';
+import { moreVias } from './viaCount';
 
 export interface AutorouteOptions {
   /** Grid pitch in mm. Smaller finds more routes and takes longer. */
   grid?: number;
-  /** Stop after this many milliseconds and return what is done. */
+  /**
+   * How much work to put in, as the milliseconds it takes on an ordinary computer. It is counted in
+   * steps of the search, not read off the clock, so that the same board comes out the same however
+   * busy the computer is. The clock only steps in after three times as long (`timedOut` and `byClock`).
+   */
   timeBudgetMs?: number;
+  /** The moment the clock steps in, when it is to be another than three times the work allowed: a job with a deadline of its own gives it. */
+  until?: number;
   /** Route only these nets. Default: every net with a missing connection. */
   nets?: string[];
+  /**
+   * Any whole number but 0 takes the connections in another order, from the first round on: the same board
+   * then comes out differently, which is worth a try when connections stayed open. Without it, or with the
+   * same one, the same board comes out the same.
+   */
+  seed?: number;
+  /**
+   * An inner layer that is poured all over is a plane, there to carry ground or a supply to every
+   * part and to give the signals above and below it a return path, and it does that only while it
+   * is whole. So no track of another net is laid on it; vias pass through and its own net drops
+   * into it. `true` lets tracks onto such layers all the same, for a board that cannot be finished
+   * on the outer layers alone.
+   */
+  usePlanes?: boolean;
+  /** Look at this part of the board only (the router's own last pass over single connections). */
+  window?: { x1: number; y1: number; x2: number; y2: number };
   /** Called with one line per decision the router takes, for finding out why a connection failed. */
   trace?: (line: string) => void;
   /** Called whenever a round does better than all before it. */
@@ -56,7 +79,12 @@ export interface AutorouteResult {
   vias: Via[];
   routed: number;
   failed: { net: string; from: string; to: string }[];
+  /** Stopped before it had tried everything: the work allowed was used up, or the clock stepped in. */
   timedOut: boolean;
+  /** It was the clock (or the person) that stopped it, so another run may come out differently. */
+  byClock?: boolean;
+  /** The work put in, in the milliseconds of `timeBudgetMs`. */
+  work?: number;
   /** Ids of the tracks laid for the current of a switching regulator, while the copper is not finished yet. */
   power?: string[];
 }
@@ -84,6 +112,8 @@ const POUR_COST = 0.25;
  */
 const SUPPLY_POUR_COST = 2;
 const MAX_EXPANSIONS = 600_000;
+/** A far end with no more free cells round it than this, and no way on from them, is shut in. */
+const SHUT_IN = 4000;
 /** Cost per cell of pushing through copper this run laid for another net, when looking for what to rip up. */
 const RIP_COST = 25;
 /** Routes that may be taken out again in one round, so nets cannot evict each other for ever. */
@@ -195,30 +225,114 @@ const DIRS: [number, number, number][] = [
 export function autoroute(project: Project, opts: AutorouteOptions = {}): AutorouteResult {
   const started = Date.now();
   const budget = opts.timeBudgetMs ?? 10_000;
-  const remaining = () => Math.max(200, budget - (Date.now() - started));
+  const until = opts.until ?? started + Math.max(budget * CLOCK, budget + CLOCK_LEAST);
   const grid = opts.grid ?? 0.25;
   const better = (a: AutorouteResult, b: AutorouteResult) =>
     a.failed.length < b.failed.length || (a.failed.length === b.failed.length && a.vias.length + a.tracks.length < b.vias.length + b.tracks.length);
   const failures = new Map<string, number>();
   let best: AutorouteResult | null = null;
-  let slowest = 0;
+  let slowest = 0, spent = 0, byClock = false;
   for (let round = 0; round < ROUNDS; round++) {
-    const t0 = Date.now();
-    const next = routeOnce(project, { ...opts, grid: round < 2 ? grid : grid / 2, timeBudgetMs: remaining() }, failures, round);
-    slowest = Math.max(slowest, Date.now() - t0);
+    const next = routeOnce(project, { ...opts, grid: round < 2 ? grid : grid / 2, timeBudgetMs: Math.max(200, budget - spent), until }, failures, round);
+    spent += next.work ?? 0;
+    slowest = Math.max(slowest, next.work ?? 0);
+    byClock ||= !!next.byClock;
     opts.trace?.(`round ${round + 1}: ${next.failed.length} open${next.timedOut ? ' (out of time)' : ''}`);
     if (!best || better(next, best)) {
       best = next;
       opts.onBetter?.(finish(project, best, opts));
     }
+    if (!best.failed.length || byClock) break;
+    // A round that found no way for anything finds none in another order either: only the finer grid is worth a try.
+    if (!next.routed) {
+      if (round >= 2) break;
+      round = 1;
+    }
     // A round that would be cut short is not worth starting.
-    if (!best.failed.length || remaining() < Math.max(slowest, budget * 0.2)) break;
+    if (budget - spent < Math.max(slowest * (round === 1 ? FINER : 1), budget * 0.2)) break;
     for (const net of new Set(next.failed.map((f) => f.net))) failures.set(net, (failures.get(net) ?? 0) + 1);
   }
-  return finish(project, best!, opts);
+  if (best!.failed.length && !opts.window && !byClock) {
+    best = closeUp(project, best!, opts, failures, budget * FINE_SHARE, until + budget * FINE_SHARE);
+    spent += best.work ?? 0;
+    byClock = !!best.byClock;
+  }
+  return finish(project, { ...best!, work: spent, byClock: byClock || undefined }, opts);
 }
 
-const finish = (project: Project, r: AutorouteResult, opts: AutorouteOptions): AutorouteResult => finishPower(project, trimLooseEnds(project, r), opts.nets);
+/**
+ * What the work is counted in: a step of the search, a connection taken up (which has every cell
+ * of the grid gone over a few times), in milliseconds as measured on one computer in 2026. Only
+ * roughly right, and it need not be more: it decides when to stop, the same way every time.
+ */
+const STEP_MS = 1.2e-3, TRY_MS = 5, ITEM_MS = 4e-3, CELL_MS = 5.75e-6;
+/** Setting a round up: every cell of the grid is looked at, and all the copper there is marked on it. */
+const SETUP_MS = 2.2e-3;
+/** A round on the grid twice as fine takes about this many times the work of one before. */
+const FINER = 3;
+/**
+ * The clock steps in when a run takes this many times the work it was allowed, and never before so many
+ * ms over. Generous, because the count leaves out what filling pours again costs: a board with planes
+ * was measured at 1.6 times its allowance.
+ */
+const CLOCK = 3, CLOCK_LEAST = 5000;
+
+/** The last pass over what is still open: its grid in mm, how far round a connection it looks, and the largest grid it takes on. */
+const FINE_GRID = 0.05, FINE_MARGIN = 3, FINE_CELLS = 3_000_000;
+/** It may put in this much of the work allowed, on top of it. */
+const FINE_SHARE = 0.25;
+/** Connections it tries at most. */
+const FINE_TRIES = 60;
+
+/**
+ * What the rounds left open is tried once more, one connection at a time, shortest first, on a
+ * grid five times as fine that covers only the ground round that connection. The rounds stall on
+ * the last hop to a small pin: its neighbours' tracks and vias leave a pocket in which a via or
+ * a track fits only between the points of the ordinary grid. Nothing laid before is moved.
+ */
+function closeUp(project: Project, best: AutorouteResult, opts: AutorouteOptions, failures: ReadonlyMap<string, number>, budget: number, until: number): AutorouteResult {
+  const L = copperLayers(project.board.copperLayers).length;
+  const withAll = (r: AutorouteResult): Project => ({ ...project, board: { ...project.board, tracks: [...project.board.tracks, ...r.tracks], vias: [...project.board.vias, ...r.vias] } });
+  const mine = (r: RatLine): boolean => !opts.nets || opts.nets.includes(r.net);
+  const key = (r: RatLine): string => `${r.net}|${r.x1.toFixed(3)},${r.y1.toFixed(3)}|${r.x2.toFixed(3)},${r.y2.toFixed(3)}`;
+  const tried = new Set<string>();
+  let out = best;
+  let board = withAll(out);
+  let open = analyzeConnectivity(board).ratsnest.filter(mine);
+  let spent = 0, byClock = false;
+  for (let n = 0; n < FINE_TRIES && open.length && spent < budget && !byClock; n++) {
+    const r = open.filter((q) => !tried.has(key(q))).sort((a, b) => Math.hypot(a.x2 - a.x1, a.y2 - a.y1) - Math.hypot(b.x2 - b.x1, b.y2 - b.y1))[0];
+    if (!r) break;
+    tried.add(key(r));
+    const window = { x1: Math.min(r.x1, r.x2) - FINE_MARGIN, y1: Math.min(r.y1, r.y2) - FINE_MARGIN, x2: Math.max(r.x1, r.x2) + FINE_MARGIN, y2: Math.max(r.y1, r.y2) + FINE_MARGIN };
+    const cells = (g: number): number => ((window.x2 - window.x1) / g) * ((window.y2 - window.y1) / g) * L;
+    const g = [FINE_GRID, FINE_GRID * 2].find((v) => cells(v) <= FINE_CELLS);
+    if (!g) continue;
+    const fine = routeOnce(board, { ...opts, grid: g, window, nets: [r.net], timeBudgetMs: budget - spent, until, onBetter: undefined }, failures, ROUNDS);
+    spent += fine.work ?? 0;
+    byClock = !!fine.byClock;
+    if (!fine.tracks.length && !fine.vias.length) {
+      opts.trace?.(`fine pass: ${r.net} ${r.from} > ${r.to}: no way either`);
+      continue;
+    }
+    out = { ...out, tracks: [...out.tracks, ...fine.tracks], vias: [...out.vias, ...fine.vias], routed: out.routed + fine.routed, ...(out.power || fine.power ? { power: [...(out.power ?? []), ...(fine.power ?? [])] } : {}) };
+    board = withAll(out);
+    open = analyzeConnectivity(board).ratsnest.filter(mine);
+    out.failed = open.map((q) => ({ net: q.net, from: q.from, to: q.to }));
+    opts.trace?.(`fine pass: ${r.net} ${r.from} > ${r.to}: routed, ${open.length} open`);
+    opts.onBetter?.(finish(project, out, opts));
+  }
+  return { ...out, work: spent, byClock };
+}
+
+const finish = (project: Project, r: AutorouteResult, opts: AutorouteOptions): AutorouteResult => moreVias(project, finishPower(project, trimLooseEnds(project, r), opts.nets));
+
+/**
+ * How much work the router is given for a board, ms: three quarters of a minute, and a quarter of a
+ * second more for every connection there is to make, so that a large board gets all of them tried
+ * at least once (what a round that is cut short leaves open is a matter of how far it got).
+ */
+export const routeBudget = (project: Project): number => Math.min(180_000, 45_000 + 250 * analyzeConnectivity(project).ratsnest.length);
 
 /** Rules that give the router room between the pads of a 0.4 mm pitch chip; within the standard process of the usual makers. */
 export const FINE_PITCH_RULES = { clearance: 0.15, trackWidth: 0.2 };
@@ -241,8 +355,9 @@ export function tooFineForRules(project: Project): string[] {
 }
 
 function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyMap<string, number>, round: number): AutorouteResult {
-  const started = Date.now();
   const budget = opts.timeBudgetMs ?? 10_000;
+  const until = opts.until ?? Date.now() + Math.max(budget * CLOCK, budget + CLOCK_LEAST);
+  let effort = 0;
   const board = project.board;
   const rules = board.rules;
   const layers = copperLayers(board.copperLayers);
@@ -260,6 +375,12 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     y0 = Math.min(y0, outline[i + 1]);
     y1 = Math.max(y1, outline[i + 1]);
   }
+  if (opts.window) {
+    x0 = Math.max(x0, opts.window.x1);
+    y0 = Math.max(y0, opts.window.y1);
+    x1 = Math.min(x1, opts.window.x2);
+    y1 = Math.min(y1, opts.window.y2);
+  }
   // Grid lines sit on multiples of the pitch so tracks land on round coordinates.
   x0 = Math.floor(x0 / g) * g;
   y0 = Math.floor(y0 / g) * g;
@@ -269,6 +390,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const cx = (i: number) => x0 + i * g;
   const cy = (j: number) => y0 + j * g;
   const plane = W * H;
+  const boardSize = Math.abs(polyArea(outline));
+  effort += SETUP_MS * plane * L;
 
   // The nets of a switching regulator are sized below, by what each track of them does.
   const widthOf = (net: string) => (heavyNets.has(net) ? rules.netWidths?.[net] ?? rules.trackWidth : trackWidthOf(rules, net));
@@ -299,6 +422,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const widths = [...new Set([neck, rules.trackWidth, ...[...netNames].map(widthOf), ...(switchers.length ? [powerWidth] : [])])].sort((a, b) => a - b);
   const netId = new Map<string, number>([...netNames].map((n, i) => [n, i + 1]));
   const idOf = (net: string) => netId.get(net) ?? BLOCKED;
+  /** Per layer: the net of the plane that layer is, or 0 for a layer that tracks may use. */
+  const planes = opts.usePlanes ? new Map<CopperLayer, string>() : planeLayers(board);
+  const planeOf = layers.map((name) => (planes.has(name) ? idOf(planes.get(name)!) : 0));
 
   // owners[width][layer][cell]: 0 free, BLOCKED, or the one net allowed through with a track of that width.
   const owners = new Map<number, Int32Array>(widths.map((w) => [w, new Int32Array(plane * L)]));
@@ -383,6 +509,39 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   let work: Project = { ...project, board: { ...board, zones: board.zones.map((z) => ({ ...z, relief: 'none' as const })) } };
   let items: CopperItem[] = copperItems(work);
   for (const it of items) addObstacle(it.prim, it.net, it.layers);
+  // What is joined to what is worked out net by net and kept until that net gets new copper. Done
+  // for the whole board before every connection it took half the time of a large board.
+  let itemsOf = new Map<string, CopperItem[]>();
+  const regroup = (): void => {
+    itemsOf = new Map();
+    for (const it of items) {
+      if (!it.net) continue;
+      const l = itemsOf.get(it.net);
+      if (l) l.push(it);
+      else itemsOf.set(it.net, [it]);
+    }
+  };
+  regroup();
+  /** The nets in the order their first pad comes, which is the order their connections are listed in. */
+  const netOrder = [...itemsOf.keys()];
+  const unpouredBoard: Project = { ...work, board: { ...work.board, zones: [] } };
+  /** Per net: joined by tracks and vias alone; the same among the power pads of a regulator only; and with the pours. */
+  const plain = new Map<string, ReturnType<typeof analyzeConnectivity>>(), trunks = new Map<string, ReturnType<typeof analyzeConnectivity>>(), filled = new Map<string, ReturnType<typeof analyzeConnectivity>>();
+  const plainOf = (net: string) => plain.get(net) ?? plain.set(net, analyzeConnectivity(unpouredBoard, itemsOf.get(net) ?? [])).get(net)!;
+  const trunkOf = (net: string) => trunks.get(net) ?? trunks.set(net, analyzeConnectivity(unpouredBoard, (itemsOf.get(net) ?? []).filter((it) => it.kind !== 'pad' || isPowerPad(it.net, it.label)))).get(net)!;
+  const filledOf = (net: string) => filled.get(net) ?? filled.set(net, analyzeConnectivity(work, itemsOf.get(net) ?? [])).get(net)!;
+  /** New copper of one net, or of any when none is named: what was known about it no longer holds. Pours change with any copper. */
+  const moved = (net?: string): void => {
+    regroup();
+    filled.clear();
+    if (net === undefined) {
+      plain.clear();
+      trunks.clear();
+    } else {
+      plain.delete(net);
+      trunks.delete(net);
+    }
+  };
   // Everything marked so far was on the board before the router started and stays put.
   // What the router adds goes on top, and can be taken off again by starting from this copy.
   const fixedOwners = new Map<number, Int32Array>([...owners].map(([w, o]) => [w, o.slice()]));
@@ -407,8 +566,53 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         keepHoleGap({ pts: [v.x, v.y], r: v.drill / 2 }, 2);
       }
     }
-    work = { ...project, board: { ...board, tracks: [...board.tracks, ...routes.flatMap((rt) => rt.tracks)], vias: [...board.vias, ...routes.flatMap((rt) => rt.vias)] } };
+    work = { ...work, board: { ...work.board, tracks: [...board.tracks, ...routes.flatMap((rt) => rt.tracks)], vias: [...board.vias, ...routes.flatMap((rt) => rt.vias)] } };
     items = copperItems(work);
+    moved();
+  };
+  /**
+   * Take routes out again. Only the ground round their copper is put back to what stands fixed
+   * and then given what the remaining routes have there: marking is the same however often it
+   * is done, so a piece of track that only reaches into that ground can be marked whole. (All
+   * routes used to be marked afresh, which on a large board took longer than the searching.)
+   */
+  const unlay = (victims: Route[]) => {
+    const far = Math.max(rules.clearance + widths[widths.length - 1] / 2, viaReach, rules.minHoleGap + rules.viaDrill / 2) + g;
+    const boxes = victims.flatMap((rt) => [...rt.tracks.map((t) => primBBox(trackPrim(t))), ...rt.vias.map((v) => primBBox(viaPrim(v)))]).map((b) => ({ x1: b.x1 - far, y1: b.y1 - far, x2: b.x2 + far, y2: b.y2 + far }));
+    for (const b of boxes) {
+      const i0 = Math.max(0, Math.floor((b.x1 - x0) / g)), i1 = Math.min(W - 1, Math.ceil((b.x2 - x0) / g));
+      const j0 = Math.max(0, Math.floor((b.y1 - y0) / g)), j1 = Math.min(H - 1, Math.ceil((b.y2 - y0) / g));
+      for (let j = j0; j <= j1; j++) {
+        for (let i = i0; i <= i1; i++) {
+          const c = j * W + i;
+          viaOwner[c] = fixedViaOwner[c];
+          if (holeNear[c] === 2) holeNear[c] = 0;
+        }
+        for (const [w, o] of owners) {
+          const fixed = fixedOwners.get(w)!;
+          for (let l = 0; l < L; l++) {
+            const from = l * plane + j * W;
+            o.set(fixed.subarray(from + i0, from + i1 + 1), from + i0);
+          }
+        }
+      }
+    }
+    const near = (b: { x1: number; y1: number; x2: number; y2: number }): boolean => boxes.some((k) => b.x1 - far <= k.x2 && b.x2 + far >= k.x1 && b.y1 - far <= k.y2 && b.y2 + far >= k.y1);
+    for (const rt of routes) {
+      for (const t of rt.tracks) {
+        const tp = trackPrim(t);
+        if (near(primBBox(tp))) addObstacle(tp, t.net, [t.layer]);
+      }
+      for (const v of rt.vias) {
+        const vp = viaPrim(v);
+        if (!near(primBBox(vp))) continue;
+        addObstacle(vp, v.net, layers);
+        keepHoleGap({ pts: [v.x, v.y], r: v.drill / 2 }, 2);
+      }
+    }
+    work = { ...work, board: { ...work.board, tracks: [...board.tracks, ...routes.flatMap((rt) => rt.tracks)], vias: [...board.vias, ...routes.flatMap((rt) => rt.vias)] } };
+    items = copperItems(work);
+    moved();
   };
   // Cells where a via would overlap a surface-mount pad (a pad on one layer only).
   const onSmdPad = new Uint8Array(plane);
@@ -429,7 +633,6 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const zoneNet = new Int32Array(plane * L);
   const zoneIsland = new Int32Array(plane * L);
   const toll = new Float32Array(plane * L);
-  const boardSize = Math.abs(polyArea(outline));
   const tollOf = board.zones.map((z) => (Math.abs(polyArea(z.pts)) < 0.6 * boardSize ? SUPPLY_POUR_COST : POUR_COST));
   let zones: { z: Project['board']['zones'][number]; zi: number; l: number; fill: number[][][] }[] = [];
   const samplePours = (fills: ReturnType<typeof zoneFills>) => {
@@ -478,6 +681,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const from = new Int32Array(plane * L);
   const settled = new Uint8Array(plane * L); // popped once already: its distance is final
   const self = new Uint8Array(plane * L); // 1 = own copper in the source cluster, 2 = own copper elsewhere (a goal)
+  const painted: number[] = []; // the cells of `self` that are set, so that they need not be looked for
   const thru = new Uint8Array(plane); // own plated hole: change layer here without a new via
   const noise = new Float32Array(plane);
   const inNeckZone = new Uint8Array(plane);
@@ -548,14 +752,15 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
    * connections. The same board still gives the same result every time.
    */
   const shuffle = (...names: string[]): number => {
-    if (round < 2) return 1;
-    let h = 2166136261 ^ round;
+    if (round < 2 && !opts.seed) return 1;
+    let h = 2166136261 ^ round ^ Math.imul(opts.seed ?? 0, 0x9e3779b1);
     for (const ch of names.join('|')) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
     h = Math.imul(h ^ (h >>> 15), 2246822519);
     return 2 ** ((((h ^ (h >>> 13)) >>> 0) / 4294967296 - 0.5) * JITTER);
   };
 
-  const conn0 = analyzeConnectivity({ ...work, board: { ...work.board, zones: [] } }, items);
+  const heavyOrder = [...new Set(items.filter((it) => it.kind === 'pad' && heavyNets.has(it.net) && isPowerPad(it.net, it.label)).map((it) => it.net))];
+  const conn0 = analyzeConnectivity(unpouredBoard, items);
   const attempted = new Set<string>();
   const retaken = new Map<string, number>();
   let nextId = 0;
@@ -583,8 +788,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   if (routes.length) relay();
 
   for (let guard = 0; guard < 2000; guard++) {
-    if (Date.now() - started > budget) {
+    if (effort > budget || Date.now() > until) {
       result.timedOut = true;
+      if (effort <= budget) result.byClock = true;
       break;
     }
     const queue = (ratsnest: RatLine[]) => ratsnest
@@ -597,28 +803,31 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     // find once the signals are in place, whereas an early via beside a pad can block its
     // neighbours' way out. It also means the pours, which take long to work out, need not be
     // refilled after every signal track: until their turn comes they are simply left out.
-    const unpoured = poured.size ? { ...work, board: { ...work.board, zones: [] } } : work;
-    let conn = analyzeConnectivity(unpoured, items);
-    let todo = queue(conn.ratsnest.filter((r) => !poured.has(r.net)));
+    const wanted = (net: string): boolean => !opts.nets || opts.nets.includes(net);
+    let view = plainOf;
+    let todo = queue(netOrder.filter((n) => !poured.has(n) && wanted(n)).flatMap((n) => plainOf(n).ratsnest));
     let trunkOnly = false;
     if (todo.length && heavyNets.size) {
       // The power parts of a regulator are joined to each other first, as if nothing else were on
       // their nets. Otherwise the shortest way from coil to connector may lead over the pad of
       // some resistor, and the whole current with it.
-      const trunk = queue(analyzeConnectivity(unpoured, items.filter((it) => it.kind !== 'pad' || (heavyNets.has(it.net) && isPowerPad(it.net, it.label)))).ratsnest.filter((r) => !poured.has(r.net)));
+      const trunk = queue(heavyOrder.filter((n) => !poured.has(n) && wanted(n)).flatMap((n) => trunkOf(n).ratsnest));
       if (trunk.length) {
         todo = trunk;
         trunkOnly = true;
+        view = trunkOf;
       }
     }
     if (!todo.length && poured.size) {
-      conn = analyzeConnectivity(work, items);
+      todo = queue(netOrder.filter((n) => poured.has(n) && wanted(n)).flatMap((n) => filledOf(n).ratsnest));
+      view = filledOf;
       if (poursStale) samplePours(zoneFills(work));
       poursStale = false;
-      todo = queue(conn.ratsnest.filter((r) => poured.has(r.net)));
     }
     if (!todo.length) break;
     const { r, key, rank } = todo[0];
+    const conn = view(r.net);
+    effort += TRY_MS + ITEM_MS * items.length + CELL_MS * plane * L;
     attempted.add(key);
     const id = idOf(r.net);
     // A width set by the person always holds.
@@ -626,8 +835,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const w = heavy ? powerWidth : widthOf(r.net);
     const owner = owners.get(w)!;
     const mine = items.filter((it) => it.net === r.net && !(trunkOnly && it.kind === 'pad' && !isPowerPad(it.net, it.label)));
-    // Beside its pads a wide track may shrink to the ordinary width, or to the neck width if they are fine.
-    const nw = Math.min(heavy && !mine.some(isFine) ? rules.trackWidth : neck, w);
+    // Pads of the net too narrow for a track of its width: the end of a sense line on a supply net, a
+    // small resistor, the pin of a chip. The track may narrow on its way to them instead of failing.
+    const tight = heavy ? [] : mine.filter((it) => it.kind === 'pad' && padAxis(it.prim).narrow < w - 1e-9);
+    const fits = tight.length && !mine.some(isFine) ? Math.min(...tight.map((it) => padAxis(it.prim).narrow)) : 0;
+    // Beside its pads a wide track may shrink: to the ordinary width, to the widest in use that such a pad
+    // takes, or to the neck width if they are fine.
+    const nw = heavy ? Math.min(!mine.some(isFine) ? rules.trackWidth : neck, w) : Math.min(w, Math.max(neck, ...widths.filter((v) => v <= fits + 1e-9)));
     const neckOwner = owners.get(nw)!;
     const passable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
     const srcItem = mine.find((it) => it.label === r.from && Math.abs(it.x - r.x1) < 1e-6 && Math.abs(it.y - r.y1) < 1e-6) ?? mine.find((it) => it.label === r.from);
@@ -638,7 +852,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const srcCluster = conn.cluster.get(srcItem.key);
 
     // Paint this net's own copper: where the search may start, and where it may finish.
-    self.fill(0);
+    for (const at of painted) self[at] = 0;
+    painted.length = 0;
     thru.fill(0);
     const paint = (prim: Prim, layerIdx: number[], value: number, isThru: boolean) => {
       const b = primBBox(prim);
@@ -653,7 +868,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
             // Own copper is a place to start or end only where a track fits beside the neighbours:
             // a cell can lie inside a narrow pad or stub and still be too far off its centre line.
             if (!isThru && !passable(owner, at) && !passable(neckOwner, at)) continue;
-            self[at] = value;
+            own(at, value);
             any = true;
           }
           if (isThru) thru[j * W + i] = 1;
@@ -662,11 +877,17 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       return any;
     };
     const seeds: number[] = [];
+    /** Mark a cell as copper of this net: 1 where the search starts, 2 where it may arrive. */
+    const own = (at: number, value: number): void => {
+      if (self[at] === 0) painted.push(at);
+      self[at] = value;
+    };
     inNeckZone.fill(0);
     const now = new Map<number, Escape>(), bare = new Map<number, Escape>();
     const foreign = items.filter((it) => it.net !== r.net);
     const foreignFixed = routes.length ? foreign.filter((it) => !laid.has(it.id)) : foreign;
     if (heavy) for (const it of mine) if (it.kind === 'pad') openNeckZone(it.x, it.y);
+    for (const it of tight) openNeckZone(it.x, it.y);
     const quiet = feedbackNets.has(r.net);
     if (quiet) {
       noise.fill(0);
@@ -696,7 +917,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         // Not so a short track between the grid lines: a route that ended there would not touch it.
         const i = Math.round((it.x - x0) / g), j = Math.round((it.y - y0) / g);
         if (i >= 0 && j >= 0 && i < W && j < H && Math.hypot(cx(i) - it.x, cy(j) - it.y) <= g) {
-          for (const l of li) self[l * plane + j * W + i] = inSource ? 1 : 2;
+          for (const l of li) own(l * plane + j * W + i, inSource ? 1 : 2);
           if (li.length > 1) thru[j * W + i] = 1;
         }
       }
@@ -711,11 +932,15 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         if (ri >= 0) sourceIslands.add(zi * 4096 + ri + 1);
       }
     }
-    for (let at = 0; at < plane * L; at++) {
-      if (zoneNet[at] !== id || self[at] || (owner[at] !== 0 && owner[at] !== id)) continue;
-      self[at] = sourceIslands.has(zoneIsland[at]) ? 1 : 2;
+    if (poured.has(r.net)) {
+      for (let at = 0; at < plane * L; at++) {
+        if (zoneNet[at] !== id || self[at] || (owner[at] !== 0 && owner[at] !== id)) continue;
+        own(at, sourceIslands.has(zoneIsland[at]) ? 1 : 2);
+      }
     }
-    for (let at = 0; at < plane * L; at++) if (self[at] === 1) seeds.push(at);
+    for (const at of painted) if (self[at] === 1) seeds.push(at);
+    // In the order of the board, whatever order the copper was painted in: the search takes them as they come.
+    seeds.sort((a, b) => a - b);
     if (!seeds.length && ![...bare.values()].some((e) => e.value === 1)) {
       result.failed.push({ net: r.net, from: r.from, to: r.to });
       continue;
@@ -725,8 +950,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     // push through cells that only the router's own earlier tracks and vias close, at a price.
     const fixedOwner = fixedOwners.get(w)!;
     const fixedNeckOwner = fixedOwners.get(nw)!;
-    const open = (at: number) => self[at] !== 0 || passable(owner, at) || (inNeckZone[at % plane] === 1 && passable(neckOwner, at));
-    const openFixed = (at: number) => self[at] !== 0 || passable(fixedOwner, at) || (inNeckZone[at % plane] === 1 && passable(fixedNeckOwner, at));
+    /** A cell on a plane of another net: no track goes there. */
+    const barred = (at: number): boolean => {
+      const p = planeOf[(at / plane) | 0];
+      return p !== 0 && p !== id;
+    };
+    const open = (at: number) => self[at] !== 0 || (!barred(at) && (passable(owner, at) || (inNeckZone[at % plane] === 1 && passable(neckOwner, at))));
+    const openFixed = (at: number) => self[at] !== 0 || (!barred(at) && (passable(fixedOwner, at) || (inNeckZone[at % plane] === 1 && passable(fixedNeckOwner, at))));
     const viaOk = (c: number) => (viaOwner[c] === 0 || viaOwner[c] === id) && holeNear[c] === 0;
     // Only other nets are ripped up, so a hole of the same net in the way counts as fixed.
     const viaOkFixed = (c: number) => (fixedViaOwner[c] === 0 || fixedViaOwner[c] === id) && (holeNear[c] === 0 || (holeNear[c] === 2 && viaOwner[c] !== 0 && viaOwner[c] !== id));
@@ -751,9 +981,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       const ways = rip ? bare : now;
       for (const e of ways.values()) if (e.value === 1) seed(e.at, e.length / g);
       let expansions = 0;
+      const ended = (at: number): number => {
+        effort += expansions * STEP_MS;
+        return at;
+      };
       while (heap.size) {
         const at = heap.pop();
-        if (self[at] === 2 || ways.get(at)?.value === 2) return at;
+        if (self[at] === 2 || ways.get(at)?.value === 2) return ended(at);
         // A cell is pushed again whenever a shorter way to it turns up; only its first pop counts.
         if (settled[at]) continue;
         settled[at] = 1;
@@ -801,9 +1035,58 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
           }
         }
       }
-      return -1;
+      return ended(-1);
     };
-    const goal = search(false);
+    /**
+     * Whether everything the search could arrive at is shut in: nothing but a little free ground
+     * round it, and none of it the copper the search starts from. Found by spreading out from
+     * the far end over the same steps the search takes, which costs next to nothing, where the
+     * search itself would first cover the whole board before it gave up. On a large board those
+     * fruitless searches took most of the time, and they are what a fine pin that is boxed in
+     * by its neighbours' tracks gives rise to.
+     */
+    const shutIn = (): boolean => {
+      settled.fill(0);
+      const stack: number[] = [];
+      const put = (at: number): void => {
+        if (settled[at]) return;
+        settled[at] = 1;
+        stack.push(at);
+      };
+      for (const at of painted) {
+        if (stack.length > SHUT_IN) break;
+        if (self[at] === 2) put(at);
+      }
+      for (const e of now.values()) if (e.value === 2) put(e.at);
+      let seen = stack.length;
+      while (stack.length) {
+        if (seen > SHUT_IN) return false;
+        const at = stack.pop()!;
+        if (self[at] === 1 || now.get(at)?.value === 1) return false;
+        const l = (at / plane) | 0, c = at % plane;
+        const i = c % W, j = (c / W) | 0;
+        for (const [di, dj] of DIRS) {
+          const ni = i + di, nj = j + dj;
+          if (ni < 0 || nj < 0 || ni >= W || nj >= H) continue;
+          const nat = l * plane + nj * W + ni;
+          if (settled[nat] || !open(nat)) continue;
+          if (di !== 0 && dj !== 0 && (!open(l * plane + j * W + ni) || !open(l * plane + nj * W + i))) continue;
+          put(nat);
+          seen++;
+        }
+        if (thru[c] === 1 || viaOk(c)) {
+          for (let nl = 0; nl < L; nl++) {
+            const nat = nl * plane + c;
+            if (nl === l || settled[nat] || !open(nat)) continue;
+            put(nat);
+            seen++;
+          }
+        }
+      }
+      return true;
+    };
+    const boxed = shutIn();
+    const goal = boxed ? -1 : search(false);
     if (goal < 0 && heavy) {
       opts.trace?.(`${r.net} ${r.from} > ${r.to}: no room for a ${w} mm track, trying the ordinary width`);
       slim.add(key);
@@ -853,7 +1136,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
           rips += victims.size;
           routes = routes.filter((rt) => !victims.has(rt));
           for (const rt of victims) attempted.delete(rt.key);
-          relay();
+          unlay([...victims]);
           poursStale = board.zones.length > 0;
           // The copper this search was set up on has changed: come round again for the same connection.
           attempted.delete(key);
@@ -979,6 +1262,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     opts.trace?.(`${r.net} ${r.from} > ${r.to}: routed with ${newTracks.length} segments and ${newVias.length} vias`);
     work = { ...work, board: { ...work.board, tracks: [...work.board.tracks, ...newTracks], vias: [...work.board.vias, ...newVias] } };
     items = copperItems(work);
+    moved(r.net);
     for (const t of newTracks) addObstacle(trackPrim(t), t.net, [t.layer]);
     for (const v of newVias) {
       addObstacle(viaPrim(v), v.net, layers);
@@ -990,6 +1274,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   result.tracks = routes.flatMap((rt) => rt.tracks);
   result.vias = routes.flatMap((rt) => rt.vias);
   result.routed = routes.length;
+  result.work = effort;
   if (switchers.length) result.power = routes.filter((rt) => rt.heavy).flatMap((rt) => rt.tracks.map((t) => t.id));
 
   // Whatever is still unconnected and was tried is reported once.

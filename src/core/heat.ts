@@ -12,7 +12,7 @@
 // to tell "fine" from "burns your finger" and not more.
 import type { CopperLayer, DesignRules, FootprintDef, Project, Violation } from './types';
 import { type CopperItem, candidatePairs, sharesLayer } from './board';
-import { isGroundNetName } from './build';
+import { isGroundNetName, isPowerNetName } from './build';
 import { buildNetlist } from './netlist';
 import { padPrim, primGap } from './shapes';
 import { findSwitchers, type CircuitPart } from './switcher';
@@ -106,10 +106,28 @@ interface Circuit {
   amps: (net: string) => number | null;
   linear: { ref: string; value: string; input: string; output: string; footprintId?: string }[];
   switching: ReturnType<typeof findSwitchers>;
+  /** The two-pin diodes: which way they pass current, and whether they pass any on at all. */
+  diodes: Map<string, Diode>;
+  /** Current can come out of this net: it is a supply, or is reached from one. The net between a chip and a transistor's gate is not. */
+  feeds: (net: string) => boolean;
+}
+
+interface Diode {
+  /** The net current comes from, and the one it goes on to. */
+  from: string;
+  to: string;
+  /** A Zener or a transient suppressor: it clamps a voltage, and no current goes on through it in normal use. */
+  clamp: boolean;
 }
 
 const IN = /^(P?V?IN\d*|VI|INPUT|VCC_?IN|VDD_?IN)$/i, OUT = /^(P?V?OUT\d*|VO|OUTPUT|VOUT\/TAB|TAB)$/i;
 const SERIES = /^(FB|F|L|D)\d/i;
+/**
+ * Diodes that hold a voltage down instead of passing current on, by what they are called: Zeners (BZT52, BZX84, MMSZ,
+ * 1N47xx, 1N52xx ...) and transient suppressors (SMAJ, SMBJ, P6KE, PESD ...). 1N58xx are Schottky diodes and are not meant.
+ */
+const CLAMP = /zener|tvs|suppress|\bBZ[TXVDG]\d|\bMM[SB]Z\d|\b1N(47|52|53|59)\d\d|\bSM[ABCDF]J\d|\bP[46]KE\d|\bP?ESD/i;
+const CATHODE = /^(K|C|CATHODE|KATHODE|-)$/i;
 
 function read(project: Project): Circuit {
   const { netlist } = buildNetlist(project);
@@ -122,6 +140,23 @@ function read(project: Project): Circuit {
   }
   const switching = findSwitchers(project, parts);
   const chips = new Set(switching.map((s) => s.chip)), coils = new Set(switching.map((s) => s.inductor)), diodes = new Set(switching.map((s) => s.diode));
+
+  // Which way each two-pin diode passes current: into the net at its cathode. The cathode is the pin called so, else
+  // pin 1 (as everywhere in this program). A diode on a rail is by no means in the way of the rail's current: a
+  // Zener from a rail to a transistor's gate was once taken to carry the rail's 5 A and to reach 1800 degrees.
+  const passing = new Map<string, Diode>();
+  for (const sheet of project.sheets) {
+    for (const c of sheet.components) {
+      const p = byRef.get(c.ref);
+      if (!p || !/^D\d/i.test(c.ref) || passing.has(c.ref)) continue;
+      const pins = Object.keys(p.padNets);
+      if (pins.length !== 2 || p.padNets[pins[0]] === p.padNets[pins[1]]) continue;
+      const sym = findSymbol(project, c.symbolId);
+      const k = sym?.pins.find((q) => CATHODE.test(q.name) && q.number in p.padNets)?.number ?? (pins.includes('1') ? '1' : pins[0]);
+      const a = pins.find((n) => n !== k)!;
+      passing.set(c.ref, { from: p.padNets[a], to: p.padNets[k], clamp: CLAMP.test(`${c.value} ${c.symbolId} ${sym?.name ?? ''} ${c.part?.mpn ?? ''} ${c.part?.description ?? ''}`) });
+    }
+  }
 
   const linear: Circuit['linear'] = [];
   for (const sheet of project.sheets) {
@@ -137,6 +172,28 @@ function read(project: Project): Circuit {
   }
 
   const given = project.board.rules.netCurrents ?? {};
+  // A net that can deliver current: one a current is stated for, one whose name says it is a supply, the output of a
+  // regulator, or one reached from such a net through a fuse, a bead, a coil or a diode the way it passes. A diode
+  // whose anode sits on anything else (a gate, a signal) has nothing behind it to push a rail's current through it.
+  const fed = new Map<string, boolean>();
+  const feeds = (net: string, seen: ReadonlySet<string> = new Set()): boolean => {
+    const known = fed.get(net);
+    if (known !== undefined) return known;
+    if (seen.has(net)) return false;
+    const past = new Set(seen).add(net);
+    let yes = !!given[net] || voltsFromNet(net) !== null || isPowerNetName(net) || linear.some((r) => r.output === net) || switching.some((r) => r.output === net || r.beyond.includes(net));
+    for (const p of parts) {
+      if (yes) break;
+      const nets = Object.values(p.padNets);
+      if (!SERIES.test(p.ref) || nets.length !== 2 || !nets.includes(net) || nets[0] === nets[1]) continue;
+      const d = passing.get(p.ref);
+      if (d && (d.clamp || d.to !== net)) continue;
+      yes = feeds(nets[0] === net ? nets[1] : nets[0], past);
+    }
+    // Only what was asked for itself is kept: on the way, a net may have been left out because it was being asked about.
+    if (!seen.size || yes) fed.set(net, yes);
+    return yes;
+  };
   const demand = (net: string, seen: ReadonlySet<string>): number => {
     if (given[net]) return given[net];
     if (seen.has(net) || isGroundNetName(net)) return 0;
@@ -148,11 +205,14 @@ function read(project: Project): Circuit {
       const a = voltsFromNet(s.input), b = voltsFromNet(s.output) ?? s.beyond.map(voltsFromNet).find((v) => v !== null) ?? null;
       if (a && b) sum += (demand(s.output, past) * b) / (a * EFFICIENCY);
     }
-    // On through fuses, beads and diodes to what lies behind them.
+    // On through fuses, beads and diodes to what lies behind them. Through a diode only the way it passes current,
+    // and not at all through one that only clamps.
     for (const p of parts) {
       if (!SERIES.test(p.ref) || coils.has(p.ref) || diodes.has(p.ref)) continue;
       const nets = Object.values(p.padNets);
       if (nets.length !== 2 || !nets.includes(net) || nets[0] === nets[1]) continue;
+      const d = passing.get(p.ref);
+      if (d && (d.clamp || d.from !== net || !feeds(net))) continue;
       sum += demand(nets[0] === net ? nets[1] : nets[0], past);
     }
     return sum;
@@ -163,7 +223,7 @@ function read(project: Project): Circuit {
     if (!known.has(net)) known.set(net, demand(net, new Set()) || null);
     return known.get(net)!;
   };
-  return { parts, volts: voltsFromNet, amps, linear, switching };
+  return { parts, volts: voltsFromNet, amps, linear, switching, diodes: passing, feeds: (net) => feeds(net) };
 }
 
 // ----------------------------------------------------------------- warm parts
@@ -233,11 +293,17 @@ export function partHeat(project: Project, cooling: (ref: string, net: string | 
     if (/^D\d/i.test(p.ref)) {
       const catching = c.switching.find((s) => s.diode === p.ref && s.kind === 'step-down');
       if (!catching && nets.some(isGroundNetName)) continue;
+      const way = c.diodes.get(p.ref);
+      // A Zener or a suppressor holds a voltage down: what it takes then is not the current of the rail it sits on.
+      if (!catching && (!way || way.clamp || !c.feeds(way.from))) continue;
       const vf = /SS\d|SK\d|MBR|B[35]\d|BAT|1N58|SCHOTTKY/i.test(`${p.value} ${p.ref}`) ? 0.45 : 0.9;
       // A catch diode conducts while the switch is off.
       const vin = catching && c.volts(catching.input), vout = catching && c.volts(catching.output);
       const share = vin && vout ? 1 - vout / vin : 1;
-      const side = catching ? catching.output : nets.find((n) => c.amps(n) !== null);
+      // What goes through a diode is what the net behind it draws. Where that is not known, the diode carries what
+      // the net in front of it delivers only if it is the one way on from there: a diode that branches off a rail
+      // (to an auxiliary supply, say) does not carry the rail's current.
+      const side = catching ? catching.output : c.amps(way!.to) !== null ? way!.to : c.amps(way!.from) !== null && onlyWayOn(c, way!.from, p.ref) ? way!.from : undefined;
       const i = side === undefined ? null : c.amps(side);
       if (i === null && !catching) continue;
       add({ ref: p.ref, value: p.value, kind: 'diode', watts: i === null ? null : vf * share * i, why: `has about ${vf} V across it${i === null ? '' : ` at ${amount(i * share)}`}`, coolingNet: nets.find((n) => !isGroundNetName(n)), currentNet: side }, p.footprintId, vf * share);
@@ -268,6 +334,15 @@ export function partHeat(project: Project, cooling: (ref: string, net: string | 
     });
   }
   return out;
+}
+
+/** Nothing but this part takes current on from the net: the rest there are capacitors, connectors, test points, and diodes that clamp or feed in. */
+function onlyWayOn(c: Circuit, net: string, ref: string): boolean {
+  return c.parts.every((q) => {
+    if (q.ref === ref || !Object.values(q.padNets).includes(net)) return true;
+    const d = c.diodes.get(q.ref);
+    return /^(C|J|P|CN|TP)\d/i.test(q.ref) || (!!d && (d.clamp || d.to === net)) || (/^D\d/i.test(q.ref) && Object.values(q.padNets).some(isGroundNetName));
+  });
 }
 
 /** What is wrong with a part's heat and what helps, or null when all is well. */
@@ -375,7 +450,10 @@ function throughPads(project: Project, c: Circuit): Set<string> {
   const regulators = new Map<string, Set<string>>([...c.linear.map((r): [string, Set<string>] => [r.ref, new Set([r.input, r.output])]), ...c.switching.map((s): [string, Set<string>] => [s.chip, new Set([s.input, s.output])])]);
   for (const p of project.board.components) {
     const nets = regulators.get(p.ref);
-    const through = /^(J|P|CN|CON|USB|USBC|X|BT|F|FB|L|K)\d/i.test(p.ref) || (/^D\d/i.test(p.ref) && !Object.values(p.padNets).some(isGroundNetName));
+    // A diode only where current goes on through it: not a Zener or a suppressor that hangs on the rail, and not a
+    // diode whose anode sits on a signal.
+    const d = c.diodes.get(p.ref);
+    const through = /^(J|P|CN|CON|USB|USBC|X|BT|F|FB|L|K)\d/i.test(p.ref) || (!!d && !d.clamp && c.feeds(d.from) && !Object.values(p.padNets).some(isGroundNetName));
     for (const [pad, net] of Object.entries(p.padNets)) if (through || nets?.has(net)) out.add(`${p.ref}.${pad}`);
   }
   return out;

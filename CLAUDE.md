@@ -100,7 +100,40 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   `TURN_PAUSE` are one turn: one undo step (`doc.extend`), arranged and wired when it ends.
 - Copper-free areas come from `keepoutAreas` (`src/core/keepout.ts`): footprints (`keepouts`, antennas) and zones with
   `keepout`. Code that goes over `board.zones` has to skip the latter.
+- Copper laid by an assistant (`src/ai/routeTools.ts`: `look_at_board`, `route_track`, `place_via`, `remove_copper`):
+  a track or via is put down only when `inTheWay` (the test the editor's hand routing uses) and then the whole rule
+  check have nothing against it, and an assistant cannot force one as a person can with Shift. Everything a tool
+  changes goes through `edit` in `toolkit.ts`, which also notes it for the `undo` tool (`takeBack`): a tool that
+  changed the design another way would be invisible to it. `save_board` / `restore_board` keep board states by
+  reference for the page's lifetime, never in the project.
+- The router is given work, not time: `AutorouteOptions.timeBudgetMs` is counted in steps of the search (`STEP_MS`,
+  `TRY_MS`, `ITEM_MS`, `CELL_MS`, `SETUP_MS` in `autoroute.ts`, fitted to one computer), so the same board comes out the
+  same however busy the machine is. The clock only steps in at three times that and marks the result `byClock`; whoever
+  shows a result says so then. After changing what a round costs, measure and set those figures again: they decide
+  how many rounds a board gets. `routeBudget(project)` is the allowance the tool and the editor's button give.
+- Planes: `planeLayers(board)` in `zones.ts` (an inner layer that one pour covers). The router lays no track of
+  another net there unless told to (`usePlanes`), and the rule check warns of tracks that are there (`plane-cut`).
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
+- What follows from the board and takes time (the fills of its pours, the connections still open, the checks) is worked
+  out in a worker: `src/core/derive.ts` asks for it (`follow`, on every change), `deriveJob.ts` is the work (plain data
+  in and out; it runs in place where there are no workers), `deriveWorker.ts` the worker. The board editor shows what
+  it is told (`useCopper`: fills and open connections that may be a moment behind the board on screen) and must not
+  call `zoneFills`, `analyzeConnectivity` or `runDrc` itself: on a big board they take a tenth of a second to seconds.
+  `copperItems(project)` is quick, and is what clicks, snapping and the clearance of a track being drawn go by.
+  Everything else (fabrication files, 3D, the tools, the tests) calls those functions and gets them for the very board
+  it asks about.
+- Fills are made in squares of the board and remembered (head of `zones.ts`), by what they were made from written as
+  text, so that a copy of the board finds them too (the worker only ever gets copies). Whatever a fill depends on has
+  to be in an obstacle's `key`, in `base` or in `fed`, or a fill that is no longer true is kept. `fillWhole` works a
+  fill out for the whole board at once: the squares have to add up to it (`zones.test.ts`).
+- The board editor draws by parts that are left alone until what they show changes (`LayerCopper`, `ViaDots`,
+  `RatLines`, `Footprints` in `pcb/render.tsx`). `PcbEditor`'s own body runs on every mouse move: nothing that grows
+  with the board may be worked out there, and the lists and sets handed to those parts have to stay the same objects
+  while nothing in them changed.
+- The app the user works in is the dev server of the program folder: an edit there loads into their open page, and a
+  file named `tsconfig.json` appearing anywhere under that folder reloads it. Vite does not watch `test-results/`:
+  while they are using the app, work on what they use in a git worktree there (`git worktree add test-results/work
+  -b <branch> main`; tests and builds run in it as they are), and bring it over when it is finished.
 
 ## Layout
 
@@ -123,8 +156,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-24. `npm test`: 1070 passing,
-`npm run test:ui`: 39 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-26. `npm test`: 1156 passing,
+`npm run test:ui`: 40 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -147,8 +180,10 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-24. `n
   Supplies are drawn left to right (the chip is mirrored if its symbol is the other way round), and
   wires keep off references and values.
 - PCB editor: placement, 45-degree routing with vias, layers, outline editing with arcs and cutouts,
-  DXF outline import (`src/pcb/dxf.ts`), measure, live clearance warning, DRC markers, silkscreen text
-  drawn with the same stroke font as the Gerbers (`src/core/strokeFont.ts`)
+  DXF outline import (`src/pcb/dxf.ts`), measure, DRC markers, silkscreen text
+  drawn with the same stroke font as the Gerbers (`src/core/strokeFont.ts`). A track or via put down by hand is
+  refused where it would come closer to another net than the clearance, and says what is in the way; Shift puts it
+  there anyway (`src/pcb/handRoute.ts`)
 - Copper pours (`src/core/zones.ts`, clipper-lib): fills are DERIVED, never stored. Use
   `zoneFills(project)` / `withZoneFills(project)`; connectivity, DRC, Gerber and 3D all go through them.
   Thermal relief: `Zone.relief`. Pours of different nets may overlap on a
@@ -156,7 +191,11 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-24. `n
 - Autorouter (`src/pcb/autoroute.ts`): grid maze router with vias, rip-up and reroute, several rounds
   with a shuffled order, keeps only routes that pass the DRC clearance test. Details in item 5 of the
   work queue below. `autoroute(p, { trace })` logs one line per decision. Crossing a pour that covers
-  only part of the board is expensive (`SUPPLY_POUR_COST`): it was drawn to carry current.
+  only part of the board is expensive (`SUPPLY_POUR_COST`): it was drawn to carry current. Since 2026-12-26:
+  what is joined is kept per net (`plainOf`, `trunkOf`, `filledOf`), routes are ripped up locally (`unlay`), a far
+  end that is boxed in is found without searching (`shutIn`), a wide track narrows at a pad too small for it
+  (`tight`), what the rounds leave open is tried once more on a 0.05 mm grid round each connection (`closeUp`),
+  and a wide track gets several vias where it changes layer (`viaCount.ts`). `seed` gives another order.
 - Auto-layout (`src/pcb/autolayout.ts`): the RP2040 board (USB-C, regulator, flash, crystal, buttons,
   SWD header; 32 parts, 51 x 34 mm, two layers, clearance 0.15) comes out placed and fully routed in
   about 7 s in the browser. Two arrangements in three are complete (11 of 16; it was 4 before
@@ -256,6 +295,9 @@ Done on 2026-12-17 (the user chose these from a list of gaps):
 - PDF / print (`src/print`, Ctrl+P): schematic sheets, board sides to scale, parts list. Own writer, standard fonts.
 - Heat (`src/core/heat.ts`): regulators, resistors, diodes, and tracks too thin for a stated current. Silent where a
   voltage or current is not known. Estimates, good to about 30 %; package figures are typical datasheet values.
+  A diode carries what the net at its cathode draws, and only when the net at its anode is a supply (`feeds`); one
+  that branches off a rail is not given the rail's current; a Zener or a suppressor (`CLAMP`, by name or symbol) is
+  never judged and passes no current on (2026-12-25: three 12 V gate Zeners had been reported at 1800 degrees).
 - Blocks (`src/ai/moreBlocks.ts`): ESP32-S3 module, TP4056 charger, DRV8833 motor driver, BME280 sensor, MOSFET switch.
   Pinouts and values read from the makers' datasheets on 2026-12-17. None has been built. A radio module is seated at
   the edge with its antenna beyond it.
@@ -334,10 +376,15 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
 
 MCP server (2026-12-23, asked for by the user: "to use it here too"):
 - `.mcp.json` registers `circuit-studio` for Claude Code sessions in this folder (the desktop app's Code tab reads
-  it too); tools show up as `mcp__circuit-studio__<name>`. 42 tools: the assistant's 38 and `app_status`,
+  it too); tools show up as `mcp__circuit-studio__<name>`. 49 tools: the assistant's 45 and `app_status`,
   `use_project`, `new_project`, `show_view`. The instructions it sends are `OUTSIDE_INSTRUCTIONS` (Claude Code shows
   the first 4096 characters; a test keeps them shorter).
-- It works on the project in the open tab, live: the tab used last, or the one chosen with `use_project`. The page
+- It works on the project in an open tab, live, and stays in the tab it was first used in (the one used last at that
+  moment), or that `app_status` named, or that `use_project` chose, whichever tab the person uses afterwards
+  (2026-12-25; before, every call went to the tab used last, and a second tab opened in the middle of a job took the
+  tools into another project). Before each call it asks where it is: if that tab was closed, or shows another project
+  than before, nothing is done and the answer says to call `use_project`; the same project in one other tab (the
+  page loaded anew) is gone on with, and so is a project the tools started themselves (`new_project`). The page
   shows a toast and the status bar says what is being done. While the assistant inside the app is in a turn, calls
   from outside are refused. If the app is not running or has no tab open, the tool's answer says how to start it.
 - Who is let in: the page's requests carry the header only the app's own page can send (as for backups); the MCP
@@ -459,6 +506,85 @@ Frames round sections of a schematic (2026-12-24, asked for by the user after as
   before; number 3 needs more than the 30 s the app gives it on this computer, with frames or without). Routing works
   against the clock: a first measurement taken while other tests ran had two more failing. Measure on a quiet machine.
 
+The board editor on a big board, and what an assistant ran into there (2026-12-25; the user asked the in-app assistant
+what the program needed after routing a board of 267 parts, 2917 tracks, 324 vias, four layers and four pours with
+it, said that routing was slow, and chose the speed and the small certain fixes from the list):
+- What was slow, measured on a copy of that board: every track put down had all four fills worked out again in the
+  page (3.0 s, of which 2.3 s went into growing the copper back after shrinking it to take slivers out, which costs
+  far more than twice as much on a shape twice as large), then the rule check (0.5 s): 3.1 s of frozen page per
+  click. And every mouse move drew the whole board again, the paths of the fills included: 50 ms each.
+- Now: fills are made in squares of 8 mm and each square is remembered (0.6 s from nothing instead of 3.2 s, 0.06 to
+  0.3 s after one edit, the same copper to within 0.004 mm2 in 7300); fills, open connections and checks are worked
+  out in a worker and the editor shows them when they come (`derive.ts`); the editor draws by parts that are left
+  alone until they change. Measured in the browser on the same board: a track put down leaves the page free at once
+  (no stall of 50 ms or more; the fill on screen follows about 0.2 s later), a via one stall of about 90 ms when
+  all four fills are drawn again, a mouse move under 5 ms. The assistant's tools, the router and the fabrication
+  page call the same fill code in place and are that much faster too.
+- A track or via put down by hand is refused where it would touch another net or pass nearer than the clearance
+  (Shift places it anyway). Connections still to route are counted and listed by themselves ("14 to route"), no
+  longer among the errors. The rule check's heat for diodes and the MCP server's choice of tab: see "Heat" and "MCP
+  server" above. `set_design_rules` takes `copper_layers` (2 or 4) and will not drop layers that hold copper.
+- Checked: the squares against the whole (`fillWhole`) on a crowded test board with spokes on the corner of four
+  squares and a pour inside a pour, and against the code as it was before on the user's board (same areas, same
+  holes); the worker's work and what the page is told by tests without a browser (`derive.test.ts`); hand routing
+  with a pour by a click-through test; all the rest by tests of their own. Deliberate mistakes: 73, of which 71
+  were noticed in the end, 8 only after tests were added (the test boards had held nothing that changes its net or
+  its width where it lies, no island of copper that gets fed later, no unplated hole in a pour, no diode behind a
+  fuse, no two tabs of one name; and one test held the page's fills against the very fills the page had been
+  handed, which a wrong hand-over passes). The two that are not noticed change nothing: a square that keeps its rim
+  when the squares are joined (taking slivers out never adds copper, and the neighbouring square has what is
+  missing), and the tool's list of allowed layer counts (the tool checks the number itself too).
+- Left as it is: the 90 ms when a via changes every fill at once (the paths are long); the rule check still takes
+  0.4 s on that board, in the worker; tools that the in-app or an outside assistant calls still work the fills out
+  in the page (0.1 to 0.6 s on that board instead of 3 s).
+
+The rest of that list (2026-12-26; the user: "let's continue building all that's left"):
+- Tools for an assistant to finish a board by hand (`routeTools.ts`): `look_at_board` (one region: pads with net,
+  place and size, tracks and vias with ids, pours, open connections, and one layer drawn in letters, a capital for
+  each net's copper and a small one for its pour), `route_track` (along given points, from and to pads, a width of
+  its own, a via at the end), `place_via` (a size of its own), `remove_copper` (by id, or a net in a box), `undo`
+  (its own last changes, as long as nobody else has changed the design since), `save_board` / `restore_board`.
+  The picture is what showed why the last connections on the user's board stay open (see below).
+- A board never comes back worse: `autoroute` with `again` takes the tracks off, routes afresh and keeps the new
+  routing only if it leaves fewer connections open; `auto_layout` leaves the board as it was when what it found has
+  more parts off the board or more connections open (`even_if_worse` overrides).
+- The same board twice: the router counts work instead of reading the clock (see Conventions). Small boards are
+  tested to come out identical; three runs of the user's board gave the same numbers of tracks and vias round by
+  round. The tool reports `stopped_by_the_clock` when the clock did step in.
+- Speed, measured on a copy of the user's board routed from nothing (447 connections, 100 x 100 mm, four layers):
+  one round took 146 s, of which half went into working out for the whole board what is joined before every single
+  connection, a quarter into marking every route afresh after each rip-up, and most of the rest into searches that
+  cover the whole board before giving up on a pin that is boxed in. Now 27 s for the same round with the same
+  result. The tool's 45 s used to end in the middle of the first round, which is most likely where "16, 31 and 27
+  open" came from; it now gives 45 s and a quarter of a second per connection (157 s there), enough for three rounds.
+- What that board comes to, from nothing: planes kept whole 13 open in 224 s; with `use_plane_layers` 8 open in
+  150 s (before: 16 after one round of 146 s). No rule error either way; 106 to 113 vias were added beside others.
+  On the board as the user has it (14 open, everything else fixed) the router closes 2: the rest are pins where
+  tracks already laid on In1 and B.Cu pass right under the row of pins, so that no via fits beside the pin on all
+  four layers; only moving those tracks helps, which routing again does and finishing does not.
+- The small RP2040 board: 15 of 16 arrangements come out complete with the 30 s the app gives each (it was 11 of
+  16 with 60 s); only number 2 leaves one connection open.
+- Four layers: an inner layer poured all over gets no track of another net; with the user's board that costs five
+  connections (13 against 8), because all signals then share two layers. The assistant is told to say so before it
+  uses `use_plane_layers`.
+- Checked: tests without a browser for the tools (`routeTools.test.ts`), for keeping the better board with the
+  router and the layout played by stand-ins (`keepBetter.test.ts`), and for the router (`routeMore.test.ts`: same
+  result twice, seeds, work against clock, planes, a wide track at a small pad, a pin penned in so that a via fits
+  only between grid points, vias side by side); the local rip-up was held against marking everything afresh on the
+  user's board (137 rip-ups, no cell differs). Deliberate mistakes: 84, of which 81 were noticed in the end, 7 only
+  after tests were added (nothing had looked at a region with no open connection, at a via over copper of two nets,
+  at a change made right after the person's own, at a rip-up that has to work within its round, at two pads penned
+  in together, at a far end on the other side of the board, at a small pad that a via cannot reach). The three not
+  noticed: pours taken as they were after a route (the same result with wasted tries), the last pass looking at the
+  whole board (cost only), and routes that stay not being marked again after a rip-up, which no small test catches
+  and the comparison on the user's board did.
+- Not done: fanning out the pins of a plane's net first (each ground pad its own via before the signals are laid),
+  which is what would help most with planes kept whole; ripping up tracks that were on the board before the router
+  started; the work count leaves out what filling pours again costs (a board with planes takes up to 1.6 times its
+  allowance in real time); `auto_layout` as a whole still depends on which arrangements finish first; the editor
+  has no button for routing again or for plane layers (the assistant's tools have); no check says that a supply
+  crosses layers through too few vias.
+
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
    are tied to the chip supply pin they serve, read from schematic proximity; connectors with a front
@@ -490,6 +616,7 @@ Skipped because they need the user: opening exports in KiCad
 or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
+- Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" above
 - Auto-layout does not place parts by heat, and knows nothing about noise and current paths outside switching regulators;
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`

@@ -1,7 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { doc, Store, ui, useDoc, useStore, useUi, type SidePanel, type View } from './core/store';
-import { runErc } from './core/netlist';
-import { runDrc } from './core/drc';
+import { follow } from './core/derive';
 import { newProject, normalizeProject, serializeProject } from './core/project';
 import { vault } from './core/browserVault';
 import { isBlank } from './core/vault';
@@ -53,18 +52,11 @@ const PANELS: { id: SidePanel; label: string; icon: string }[] = [
 /** Beside the simulation: what it found, and the assistant. Nothing can be edited there. */
 const SIM_PANELS: typeof PANELS = [{ id: 'results', label: 'Results', icon: 'wave' }, { id: 'assistant', label: 'Assistant', icon: 'bot' }];
 
+/** The checks, and what the board editor shows of the copper, follow every change: worked out in the background (core/derive.ts). */
 function useChecks(): void {
   const project = useDoc((p) => p);
   const view = useUi((s) => s.view);
-  useEffect(() => {
-    const t = setTimeout(() => {
-      const erc = runErc(project);
-      // The board check is only worth running while the board is on screen.
-      const drc = view === 'schematic' || view === 'sim' ? ui.get().drc : runDrc(project);
-      ui.patch({ erc, drc });
-    }, 350);
-    return () => clearTimeout(t);
-  }, [project, view]);
+  useEffect(() => follow(project, view), [project, view]);
 }
 
 /** Nothing is lost by leaving this project, or the person accepts that. */
@@ -264,8 +256,13 @@ export function App() {
   }, []);
 
   const problems = view === 'schematic' || view === 'sim' ? erc : drc;
-  const errCount = problems.filter((v) => v.severity === 'error').length;
-  const warnCount = problems.length - errCount;
+  // A connection still to route is work left to do, not a mistake: counted by itself, so that the number of
+  // errors says whether something is wrong.
+  const openCount = problems.filter((v) => v.code === 'unrouted').length;
+  const errCount = problems.filter((v) => v.severity === 'error').length - openCount;
+  const warnCount = problems.filter((v) => v.severity === 'warning').length;
+  const counted = [errCount ? `${errCount} error${errCount === 1 ? '' : 's'}` : '', openCount ? `${openCount} to route` : ''].filter(Boolean).join(', ')
+    || (warnCount ? `${warnCount} warning${warnCount === 1 ? '' : 's'}` : 'No problems');
   const setView = (v: View) => {
     const now = ui.get().panel;
     // The simulation has a panel of its own for what it found; elsewhere that panel means nothing.
@@ -291,9 +288,9 @@ export function App() {
         <div className="spacer" />
         <button className="btn ghost icon-btn" title="Undo (Ctrl+Z)" disabled={!doc.canUndo()} onClick={() => doc.undo()}><Icon name="undo" /></button>
         <button className="btn ghost icon-btn" title="Redo (Ctrl+Y)" disabled={!doc.canRedo()} onClick={() => doc.redo()}><Icon name="redo" /></button>
-        <button className={`btn ghost checks-btn${errCount ? ' has-error' : warnCount ? ' has-warn' : ''}`} title="Open the checks panel" onClick={() => ui.patch(view === 'sim' ? { view: 'schematic', panel: 'checks' } : { panel: 'checks' })}>
-          <Icon name={errCount || warnCount ? 'warn' : 'check'} size={16} />
-          {errCount ? `${errCount} error${errCount === 1 ? '' : 's'}` : warnCount ? `${warnCount} warning${warnCount === 1 ? '' : 's'}` : 'No problems'}
+        <button className={`btn ghost checks-btn${errCount ? ' has-error' : openCount || warnCount ? ' has-warn' : ''}`} title="Open the checks panel" onClick={() => ui.patch(view === 'sim' ? { view: 'schematic', panel: 'checks' } : { panel: 'checks' })}>
+          <Icon name={errCount || openCount || warnCount ? 'warn' : 'check'} size={16} />
+          {counted}
         </button>
       </header>
       <div className="body">

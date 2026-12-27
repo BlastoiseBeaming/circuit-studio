@@ -7,11 +7,23 @@
 // Fills are never stored in the project. They are derived from the board, so
 // they cannot go stale when a part or track moves: everything that needs them
 // (the editor, connectivity, the rule check, the Gerber export, the 3D view)
-// asks for them here, and the result is cached per board state.
+// asks for them here.
+//
+// A fill is worked out in squares of the board (TILE), each with a rim of its
+// surroundings, and the squares are joined at the end. Two reasons. Taking the
+// slivers out of a fill (shrink it, grow it back) costs far more than twice as
+// much on a shape twice as large: on a board of 3000 tracks the whole fill at
+// once took 1.4 s, the same fill in squares 0.2 s. And a square is remembered
+// with what it was made from (as text, not as objects, so that a copy of the
+// board finds it too): a track put down changes the few squares it lies in and
+// leaves the others as they were. What a square holds depends only on what is
+// within the rim, so the result is the fill of the whole to within the
+// rounding of the arcs (`fillWhole` in the tests holds the two against each
+// other).
 import ClipperLib, { type ExPolygon, type Path, type Paths } from 'clipper-lib';
-import type { Board, FootprintDef, Project, Zone } from './types';
-import { fpRot, outlineToPoly, pointInPoly } from './geom';
-import { type Prim, padHole, padLayers, padPrim, primOutline, primPointGap, trackPrim, viaPrim } from './shapes';
+import type { Board, CopperLayer, FootprintDef, Project, Zone } from './types';
+import { fpRot, outlineToPoly, pointInPoly, polyArea } from './geom';
+import { type Prim, padHole, padLayers, padPrim, primBBox, primOutline, primPointGap, trackPrim, viaPrim } from './shapes';
 import { keepoutAreas } from './keepout';
 import { findFootprint } from '../library';
 
@@ -21,6 +33,10 @@ export type ZoneFill = number[][][];
 /** Integer units per millimetre inside Clipper (0.1 micron). */
 const S = 10000;
 const ARC_TOL = 0.005 * S;
+/** Side of the squares a fill is worked out in, mm. */
+const TILE = 8;
+/** How far the squares reach into each other where they are joined, in Clipper units: enough to join them for certain. */
+const SEAM = 2;
 
 const toPath = (pts: number[]): Path => {
   const out: Path = [];
@@ -32,6 +48,7 @@ const fromPath = (p: Path): number[] => {
   for (const pt of p) out.push(pt.X / S, pt.Y / S);
   return out;
 };
+const rect = (x1: number, y1: number, x2: number, y2: number): Path => [{ X: x1, Y: y1 }, { X: x2, Y: y1 }, { X: x2, Y: y2 }, { X: x1, Y: y2 }];
 
 function offset(paths: Paths, delta: number): Paths {
   if (!paths.length) return [];
@@ -51,7 +68,7 @@ function clip(type: number, subject: Paths, clips: Paths): Paths {
   return out;
 }
 
-/** Sort loose paths into outer boundaries with their holes. */
+/** Sort loose paths into outer boundaries with their holes, joining what overlaps. */
 function toExPolygons(paths: Paths): ExPolygon[] {
   if (!paths.length) return [];
   const c = new ClipperLib.Clipper();
@@ -68,6 +85,8 @@ function ringArea(pts: number[]): number {
   return a / 2;
 }
 
+type Box = [number, number, number, number];
+
 interface Obstacle {
   net: string;
   prim: Prim;
@@ -76,10 +95,34 @@ interface Obstacle {
   y: number;
   /** Pads only: how the pad is turned, for its relief spokes, and whether it has a plated hole. */
   pad?: { rot: number; thru: boolean; narrow: number };
+  /** Extent of its copper. */
+  box: Box;
+  /** All of the above as a text: where the texts are the same, so is the fill. */
+  key: string;
+}
+
+function obstacle(net: string, prim: Prim, x: number, y: number, pad?: Obstacle['pad']): Obstacle {
+  const b = primBBox(prim);
+  return { net, prim, x, y, pad, box: [b.x1, b.y1, b.x2, b.y2], key: `${net}|${prim.r}|${prim.pts.join(',')}${pad ? `|${pad.rot},${pad.thru ? 1 : 0},${pad.narrow}` : ''}` };
 }
 
 /** Narrowest copper a fill is allowed to leave (thin slivers peel off in etching). */
 export const zoneMinWidth = (board: Board): number => Math.max(board.rules.minTrackWidth, 0.15);
+
+/**
+ * The planes of a board: its inner layers that one pour covers (nearly) all of, each with the net
+ * of that pour. A plane carries ground or a supply to every part and gives the signals on the
+ * layers beside it their way back, and it does both only while no track cuts it up.
+ */
+export function planeLayers(board: Board): Map<CopperLayer, string> {
+  const out = new Map<CopperLayer, string>();
+  const whole = Math.abs(polyArea(outlineToPoly(board.outline, 0.02)));
+  for (const z of board.zones) {
+    if (z.keepout || z.layer === 'F.Cu' || z.layer === 'B.Cu' || out.has(z.layer)) continue;
+    if (Math.abs(polyArea(z.pts)) >= 0.6 * whole) out.set(z.layer, z.net);
+  }
+  return out;
+}
 
 const reliefGap = (clearance: number): number => Math.max(clearance, 0.25);
 /** A surface-mount pad at least this wide both ways is there to carry heat or current: it stays solid. */
@@ -96,10 +139,14 @@ const spokeWidth = (narrow: number, min: number): number => Math.max(min, Math.m
 /** Shrink then grow back: necks and slivers thinner than the minimum width vanish. */
 const withoutSlivers = (paths: Paths, w: number): Paths => offset(offset(paths, -w / 2), w / 2);
 
-/** A quick "is there copper here?" for many points: rings whose extent misses the point are skipped. */
-function copperTest(paths: Paths): (x: number, y: number) => boolean {
-  const regions = toExPolygons(paths).map((ex) => [ex.outer, ...ex.holes].map((ring) => {
-    const pts = fromPath(ring);
+/** Rings as Clipper gives them (outer boundaries and holes, none crossing another), ready for "is there copper here?". */
+interface Rings {
+  pts: number[];
+  box: Box;
+}
+function ringsOf(paths: Paths): Rings[] {
+  return paths.map((path) => {
+    const pts = fromPath(path);
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
     for (let i = 0; i < pts.length; i += 2) {
       x1 = Math.min(x1, pts[i]);
@@ -107,21 +154,97 @@ function copperTest(paths: Paths): (x: number, y: number) => boolean {
       y1 = Math.min(y1, pts[i + 1]);
       y2 = Math.max(y2, pts[i + 1]);
     }
-    return { pts, x1, y1, x2, y2 };
-  }));
-  return (x, y) => regions.some((rings) => rings.every((r, i) => (x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2 && pointInPoly(x, y, r.pts)) === (i === 0)));
+    return { pts, box: [x1, y1, x2, y2] };
+  });
+}
+/** In copper: inside an odd number of rings (an outer boundary, a hole in it, an island in the hole ...). */
+function inRings(rings: Rings[], x: number, y: number): boolean {
+  let n = 0;
+  for (const r of rings) if (x >= r.box[0] && x <= r.box[2] && y >= r.box[1] && y <= r.box[3] && pointInPoly(x, y, r.pts)) n++;
+  return n % 2 === 1;
+}
+
+/** One square of a fill, with what it was made from. */
+interface Tile {
+  key: string;
+  /** Where copper may go, within the square and its rim: clear of other nets, slivers still in. */
+  raw: Paths;
+  /** The copper of the square before the spokes: gaps open round the pads that get them, slivers out. */
+  open: Paths;
+  rawRings?: Rings[];
+  openRings?: Rings[];
+}
+
+/** What is remembered of a zone's fill, to make the next one from. */
+interface Memo {
+  /** What every square depends on: the zone, the rules, the board's edge, the pours it gives way to. */
+  base: string;
+  /** Everything on the zone's layer, which is all the fill can depend on: the same, and there is nothing to do. */
+  sig: string;
+  /** What is on the zone's own net: it decides which islands of copper are fed, and where spokes go. */
+  fed: string;
+  /** Where the zone may put copper before anything on the board is in its way, square by square with a rim. */
+  cells: Map<string, Paths>;
+  tiles: Map<string, Tile>;
+  fill: ZoneFill;
+  /** A number of its own for every fill that came out differently. */
+  serial: number;
+  copper?: Paths;
+}
+
+const memos = new Map<string, Memo>();
+let serials = 0;
+/** How many squares the last fills were made of, and how many of those had to be worked out: for tests and for measuring. */
+export const fillWork = { squares: 0, made: 0 };
+
+/** Cut a shape into the squares it reaches, each with a rim of `rim` Clipper units: halves, and halves of those. */
+function squaresOf(shape: Paths, rim: number, tile: number): Map<string, Paths> {
+  const out = new Map<string, Paths>();
+  if (!shape.length) return out;
+  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+  for (const path of shape) {
+    for (const pt of path) {
+      x1 = Math.min(x1, pt.X);
+      x2 = Math.max(x2, pt.X);
+      y1 = Math.min(y1, pt.Y);
+      y2 = Math.max(y2, pt.Y);
+    }
+  }
+  const i0 = Math.floor(x1 / tile), i1 = Math.max(i0, Math.ceil(x2 / tile) - 1), j0 = Math.floor(y1 / tile), j1 = Math.max(j0, Math.ceil(y2 / tile) - 1);
+  const within = (paths: Paths, a: number, b: number, c: number, d: number): Paths => clip(ClipperLib.ClipType.ctIntersection, paths, [rect(a * tile - rim, c * tile - rim, (b + 1) * tile + rim, (d + 1) * tile + rim)]);
+  const go = (paths: Paths, a: number, b: number, c: number, d: number): void => {
+    if (!paths.length) return;
+    if (a === b && c === d) {
+      out.set(`${a},${c}`, paths);
+      return;
+    }
+    if (b - a >= d - c) {
+      const mid = (a + b) >> 1;
+      go(within(paths, a, mid, c, d), a, mid, c, d);
+      go(within(paths, mid + 1, b, c, d), mid + 1, b, c, d);
+    } else {
+      const mid = (c + d) >> 1;
+      go(within(paths, a, b, c, mid), a, b, c, mid);
+      go(within(paths, a, b, mid + 1, d), a, b, mid + 1, d);
+    }
+  };
+  go(shape, i0, i1, j0, j1);
+  return out;
+}
+
+/** Which squares a box reaches when it is grown by `by` mm. */
+function* squaresAt(box: Box, by: number, tileMm: number): Generator<string> {
+  const i0 = Math.floor((box[0] - by) / tileMm), i1 = Math.floor((box[2] + by) / tileMm), j0 = Math.floor((box[1] - by) / tileMm), j1 = Math.floor((box[3] + by) / tileMm);
+  for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) yield `${i},${j}`;
 }
 
 /**
- * Open a gap round each pad and bridge it with up to four spokes, and clear
- * the result of slivers. `area` is where copper may go. A spoke is used only
- * where it runs through clear copper all the way; a pad left with fewer than two
- * stays solid, so relief never cuts a pad off.
+ * The spokes across the gap round each pad that gets one: up to four, used only where they run
+ * through clear copper all the way. A pad left with fewer than two gets its copper back, so
+ * relief never cuts a pad off. `solid` is where copper may go, `main` the copper with the gaps open.
  */
-function relieve(area: Paths, pads: Obstacle[], gap: number, minWidth: number): Paths {
+function spokesFor(pads: Obstacle[], gap: number, minWidth: number, solid: (x: number, y: number) => boolean, main: (x: number, y: number) => boolean, area: (box: Box) => Paths): Paths {
   const ring = (it: Obstacle, by: number): Path => toPath(primOutline({ pts: it.prim.pts, r: it.prim.r + by }, 8));
-  const open = withoutSlivers(clip(ClipperLib.ClipType.ctDifference, area, pads.map((it) => ring(it, gap))), minWidth);
-  const solid = copperTest(area), main = copperTest(open);
   const OVERLAP = 0.06;
   const add: Paths = [];
   for (const it of pads) {
@@ -159,105 +282,238 @@ function relieve(area: Paths, pads: Obstacle[], gap: number, minWidth: number): 
     const diagonal = straight.length < 4 ? spokes(45) : [];
     const best = diagonal.length > straight.length ? diagonal : straight;
     if (best.length >= 2) add.push(...best);
-    else add.push(...withoutSlivers(clip(ClipperLib.ClipType.ctIntersection, [ring(it, gap + OVERLAP + minWidth)], area), minWidth));
+    else {
+      const by = gap + OVERLAP + minWidth;
+      add.push(...withoutSlivers(clip(ClipperLib.ClipType.ctIntersection, [ring(it, by)], area([it.box[0] - by, it.box[1] - by, it.box[2] + by, it.box[3] + by])), minWidth));
+    }
   }
-  return clip(ClipperLib.ClipType.ctUnion, [...open, ...add], []);
+  return add;
 }
 
-function fillOne(project: Project, zone: Zone, boardArea: Paths, items: Obstacle[], holes: Prim[], otherPours: Paths): ZoneFill {
-  if (zone.pts.length < 6) return [];
+interface Given {
+  /** Where copper may be on the board at all: inside it, back from its edge and its cutouts, out of the bare areas. */
+  boardArea: Paths;
+  boardKey: string;
+  /** Pads, tracks and vias on the zone's layer. */
+  items: Obstacle[];
+  /** Unplated holes. */
+  holes: Obstacle[];
+  /** Pours on other nets that take priority on this layer. */
+  others: Memo[];
+  /** Side of the squares, mm. */
+  tile: number;
+}
+
+function fillOne(project: Project, zone: Zone, given: Given, before: Memo | undefined): Memo {
+  const { items, holes, others, tile: tileMm } = given;
   const rules = project.board.rules;
   const clearance = zone.clearance ?? rules.clearance;
-  // Stay inside the board, back from its edge.
-  let area = clip(ClipperLib.ClipType.ctIntersection, [toPath(zone.pts)], boardArea);
-  if (!area.length) return [];
-  // Keep clear of everything on another net, and of unplated holes.
-  const keepOut: Paths = [];
-  for (const it of items) {
-    if (it.net && it.net === zone.net) continue;
-    keepOut.push(toPath(primOutline({ pts: it.prim.pts, r: it.prim.r + clearance }, 6)));
-  }
-  for (const h of holes) keepOut.push(toPath(primOutline({ pts: h.pts, r: h.r + Math.max(clearance, rules.edgeClearance) }, 6)));
-  if (keepOut.length) area = clip(ClipperLib.ClipType.ctDifference, area, keepOut);
-  // And of the copper of pours on other nets that take priority on this layer.
-  if (otherPours.length) area = clip(ClipperLib.ClipType.ctDifference, area, offset(otherPours, clearance));
   const w = zoneMinWidth(project.board);
+  const gap = reliefGap(clearance);
+  const holeGap = Math.max(clearance, rules.edgeClearance);
+  const base = JSON.stringify([zone.pts, zone.net, zone.layer, clearance, zone.relief ?? '', w, holeGap, tileMm, given.boardKey, others.map((o) => o.serial)]);
+  const sig = `${base}\n${items.map((it) => it.key).join(';')}\n${holes.map((h) => h.key).join(';')}`;
+  if (before && before.sig === sig) return before;
+  const done = (fill: ZoneFill, cells: Map<string, Paths>, tiles: Map<string, Tile>, fed = ''): Memo => ({ base, sig, fed, cells, tiles, fill, serial: ++serials });
+  if (zone.pts.length < 6 || !given.boardArea.length) return done([], new Map(), new Map());
+
+  const tile = Math.round(tileMm * S);
+  // What a square holds depends on the board up to this far beyond it: slivers are taken out over the minimum width.
+  const rimMm = w + 0.05, rim = Math.round(rimMm * S);
+  let cells: Map<string, Paths>;
+  if (before && before.base === base) cells = before.cells;
+  else {
+    // Stay inside the board, back from its edge, and off the copper of pours on other nets that take priority on this layer.
+    let allowed = clip(ClipperLib.ClipType.ctIntersection, [toPath(zone.pts)], given.boardArea);
+    const taken = others.flatMap((o) => (o.copper ??= o.fill.flatMap((poly) => poly.map(toPath))));
+    if (taken.length && allowed.length) allowed = clip(ClipperLib.ClipType.ctDifference, allowed, offset(taken, clearance));
+    cells = squaresOf(allowed, rim, tile);
+  }
+
+  // Everything on another net, and unplated holes, is kept clear of; pads of its own net that get relief have a gap opened round them.
   const mine = items.filter((it) => it.net === zone.net);
   const relieved = mine.filter((it) => wantsRelief(zone, it));
-  area = relieved.length ? relieve(area, relieved, reliefGap(clearance), w) : withoutSlivers(area, w);
+  const inSquare = (list: Obstacle[], by: number): Map<string, Obstacle[]> => {
+    const out = new Map<string, Obstacle[]>();
+    for (const it of list) {
+      for (const id of squaresAt(it.box, by + rimMm, tileMm)) {
+        if (!cells.has(id)) continue;
+        const at = out.get(id);
+        if (at) at.push(it);
+        else out.set(id, [it]);
+      }
+    }
+    return out;
+  };
+  const others1 = inSquare(items.filter((it) => !(it.net && it.net === zone.net)), clearance);
+  const holes1 = inSquare(holes, holeGap);
+  const gaps1 = inSquare(relieved, gap);
+  const outline = (it: Obstacle, by: number, steps: number): Path => toPath(primOutline({ pts: it.prim.pts, r: it.prim.r + by }, steps));
+  const keys = (list: Obstacle[] | undefined): string => (list ? list.map((it) => it.key).join(';') : '');
+
+  const tiles = new Map<string, Tile>();
+  let same = before?.base === base;
+  for (const [id, cell] of cells) {
+    const ko = others1.get(id), hs = holes1.get(id), gs = gaps1.get(id);
+    const key = `${keys(ko)}#${keys(hs)}#${keys(gs)}`;
+    fillWork.squares++;
+    const was = before?.base === base ? before.tiles.get(id) : undefined;
+    if (was && was.key === key) {
+      tiles.set(id, was);
+      continue;
+    }
+    fillWork.made++;
+    same = false;
+    const keepOut: Paths = [];
+    for (const it of ko ?? []) keepOut.push(outline(it, clearance, 6));
+    for (const h of hs ?? []) keepOut.push(outline(h, holeGap, 6));
+    const raw = keepOut.length ? clip(ClipperLib.ClipType.ctDifference, cell, keepOut) : cell;
+    const cut = gs ? clip(ClipperLib.ClipType.ctDifference, raw, gs.map((it) => outline(it, gap, 8))) : raw;
+    const [i, j] = id.split(',').map(Number);
+    const open = clip(ClipperLib.ClipType.ctIntersection, withoutSlivers(cut, w), [rect(i * tile - SEAM, j * tile - SEAM, (i + 1) * tile + SEAM, (j + 1) * tile + SEAM)]);
+    tiles.set(id, { key, raw, open });
+  }
+
+  // Every square as it was, and the same things on the zone's own net: something changed on the layer, but nothing
+  // that this fill can tell. It is the fill it was, also to a pour that gives way to it.
+  const fed = mine.map((it) => it.key).join(';');
+  if (same && before && before.fed === fed) return { ...before, sig };
+
+  const copper: Paths = [];
+  for (const t of tiles.values()) for (const path of t.open) copper.push(path);
+  if (relieved.length) {
+    const at = (x: number, y: number): Tile | undefined => tiles.get(`${Math.floor(x / tileMm)},${Math.floor(y / tileMm)}`);
+    const solid = (x: number, y: number): boolean => {
+      const t = at(x, y);
+      return !!t && inRings((t.rawRings ??= ringsOf(t.raw)), x, y);
+    };
+    const main = (x: number, y: number): boolean => {
+      const t = at(x, y);
+      return !!t && inRings((t.openRings ??= ringsOf(t.open)), x, y);
+    };
+    const area = (box: Box): Paths => {
+      const out: Paths = [];
+      for (const id of squaresAt(box, 0, tileMm)) for (const path of tiles.get(id)?.raw ?? []) out.push(path);
+      return out;
+    };
+    for (const path of spokesFor(relieved, gap, w, solid, main, area)) copper.push(path);
+  }
+
   const out: ZoneFill = [];
-  for (const ex of toExPolygons(area)) {
+  for (const ex of toExPolygons(copper)) {
     const outer = fromPath(ex.outer);
     if (outer.length < 6) continue;
     const holesOut = ex.holes.map(fromPath).filter((h) => h.length >= 6);
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (let i = 0; i < outer.length; i += 2) {
+      x1 = Math.min(x1, outer[i]);
+      x2 = Math.max(x2, outer[i]);
+      y1 = Math.min(y1, outer[i + 1]);
+      y2 = Math.max(y2, outer[i + 1]);
+    }
     // An island touching nothing on its own net is dead copper: drop it.
-    const inside = (x: number, y: number) => pointInPoly(x, y, outer) && !holesOut.some((h) => pointInPoly(x, y, h));
+    const inside = (x: number, y: number) => x >= x1 && x <= x2 && y >= y1 && y <= y2 && pointInPoly(x, y, outer) && !holesOut.some((h) => pointInPoly(x, y, h));
     // A track feeds the pour if its middle or either end is in it.
     const live = mine.some((it) => inside(it.x, it.y) || (!it.pad && it.prim.pts.length === 4 && (inside(it.prim.pts[0], it.prim.pts[1]) || inside(it.prim.pts[2], it.prim.pts[3]))));
     if (live) out.push([outer, ...holesOut]);
   }
-  return out;
+  return done(out, cells, tiles, fed);
 }
 
 let cache: { board: Board; footprints: Project['footprints']; fills: Map<string, ZoneFill> } | null = null;
 
-/** Fill of every zone on the board, keyed by zone id. Cached until the board changes. */
+/** Fill of every zone on the board, keyed by zone id. Remembered until the board changes, and then made from what is still true of it. */
 export function zoneFills(project: Project): Map<string, ZoneFill> {
   const board = project.board;
   if (cache && cache.board === board && cache.footprints === project.footprints) return cache.fills;
+  const fills = fillsOf(project, TILE);
+  cache = { board, footprints: project.footprints, fills };
+  return fills;
+}
+
+/** Fills worked out elsewhere (in the background, by the same code) for this very board: asked for here again, they are known. */
+export function rememberFills(project: Project, fills: Map<string, ZoneFill>): void {
+  cache = { board: project.board, footprints: project.footprints, fills };
+}
+
+/** The same worked out for the whole board at once, with nothing remembered: what the squares have to add up to. Slow; for tests. */
+export const fillWhole = (project: Project): Map<string, ZoneFill> => fillsOf(project, 1e6, false);
+
+function fillsOf(project: Project, tile: number, remember = true): Map<string, ZoneFill> {
+  const board = project.board;
   const fills = new Map<string, ZoneFill>();
-  if (board.zones.length) {
-    const outline = outlineToPoly(board.outline, 0.01);
-    let boardArea: Paths = outline.length >= 6 ? offset([toPath(outline)], -board.rules.edgeClearance) : [];
-    const cutouts = board.cutouts.filter((c) => c.pts.length >= 2).map((c) => toPath(outlineToPoly(c, 0.01)));
-    const bare = keepoutAreas(project).map((k) => toPath(k.pts));
-    if (bare.length && boardArea.length) boardArea = clip(ClipperLib.ClipType.ctDifference, boardArea, bare);
-    if (cutouts.length && boardArea.length) boardArea = clip(ClipperLib.ClipType.ctDifference, boardArea, offset(cutouts, board.rules.edgeClearance));
-    const fpCache = new Map<string, FootprintDef | undefined>();
-    const fpOf = (id: string) => {
-      if (!fpCache.has(id)) fpCache.set(id, findFootprint(project, id));
-      return fpCache.get(id);
-    };
-    // Where pours of different nets overlap on a layer, the smaller outline wins and the
-    // larger one flows round its copper at the rule clearance (an island of supply copper
-    // inside a ground plane, say). Fill smallest first so each can avoid those before it.
-    const order = board.zones.map((zone, i) => ({ zone, i, area: Math.abs(ringArea(zone.pts)) })).sort((a, b) => a.area - b.area || a.i - b.i);
-    const done: { zone: Zone; copper: Paths }[] = [];
-    for (const { zone } of order) {
-      if (zone.keepout) {
-        fills.set(zone.id, []);
+  if (!board.zones.length) return fills;
+  const outline = outlineToPoly(board.outline, 0.01);
+  let boardArea: Paths = outline.length >= 6 ? offset([toPath(outline)], -board.rules.edgeClearance) : [];
+  const cutouts = board.cutouts.filter((c) => c.pts.length >= 2).map((c) => outlineToPoly(c, 0.01));
+  const bare = keepoutAreas(project).map((k) => k.pts);
+  if (bare.length && boardArea.length) boardArea = clip(ClipperLib.ClipType.ctDifference, boardArea, bare.map(toPath));
+  if (cutouts.length && boardArea.length) boardArea = clip(ClipperLib.ClipType.ctDifference, boardArea, offset(cutouts.map(toPath), board.rules.edgeClearance));
+  const boardKey = JSON.stringify([outline, cutouts, bare, board.rules.edgeClearance]);
+  const fpCache = new Map<string, FootprintDef | undefined>();
+  const fpOf = (id: string) => {
+    if (!fpCache.has(id)) fpCache.set(id, findFootprint(project, id));
+    return fpCache.get(id);
+  };
+  // What is on each layer, worked out once however many pours lie on it.
+  const holes: Obstacle[] = [];
+  const pads = new Map<CopperLayer, Obstacle[]>();
+  const layers = new Set(board.zones.filter((z) => !z.keepout).map((z) => z.layer));
+  for (const l of layers) pads.set(l, []);
+  for (const c of board.components) {
+    const fp = fpOf(c.footprintId);
+    for (const pad of fp?.pads ?? []) {
+      if (pad.type === 'npth') {
+        const h = padHole(c, pad);
+        if (h) holes.push(obstacle('', h, 0, 0));
         continue;
       }
-      const items: Obstacle[] = [];
-      const holes: Prim[] = [];
-      for (const c of board.components) {
-        const fp = fpOf(c.footprintId);
-        for (const pad of fp?.pads ?? []) {
-          if (pad.type === 'npth') {
-            const h = padHole(c, pad);
-            if (h) holes.push(h);
-            continue;
-          }
-          if (!padLayers(c, pad, board.copperLayers).includes(zone.layer)) continue;
-          const prim = padPrim(c, pad);
-          const n = prim.pts.length / 2;
-          let x = 0, y = 0;
-          for (let i = 0; i < prim.pts.length; i += 2) {
-            x += prim.pts[i] / n;
-            y += prim.pts[i + 1] / n;
-          }
-          items.push({ net: c.padNets[pad.number] ?? '', prim, x, y, pad: { rot: fpRot(c, pad.rot ?? 0), thru: pad.type === 'thru', narrow: Math.min(pad.w, pad.h) } });
-        }
+      const on = padLayers(c, pad, board.copperLayers).filter((l) => layers.has(l));
+      if (!on.length) continue;
+      const prim = padPrim(c, pad);
+      const n = prim.pts.length / 2;
+      let x = 0, y = 0;
+      for (let i = 0; i < prim.pts.length; i += 2) {
+        x += prim.pts[i] / n;
+        y += prim.pts[i + 1] / n;
       }
-      for (const t of board.tracks) if (t.layer === zone.layer) items.push({ net: t.net, prim: trackPrim(t), x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2 });
-      for (const v of board.vias) items.push({ net: v.net, prim: viaPrim(v), x: v.x, y: v.y });
-      const others = done.filter((o) => o.zone.layer === zone.layer && !(zone.net && o.zone.net === zone.net)).flatMap((o) => o.copper);
-      const fill = boardArea.length ? fillOne(project, zone, boardArea, items, holes, others) : [];
-      fills.set(zone.id, fill);
-      done.push({ zone, copper: fill.flatMap((poly) => poly.map(toPath)) });
+      const it = obstacle(c.padNets[pad.number] ?? '', prim, x, y, { rot: fpRot(c, pad.rot ?? 0), thru: pad.type === 'thru', narrow: Math.min(pad.w, pad.h) });
+      for (const l of on) pads.get(l)!.push(it);
     }
   }
-  cache = { board, footprints: project.footprints, fills };
+  const vias = board.vias.map((v) => obstacle(v.net, viaPrim(v), v.x, v.y));
+  const onLayer = new Map<CopperLayer, Obstacle[]>();
+  const itemsOn = (layer: CopperLayer): Obstacle[] => {
+    let items = onLayer.get(layer);
+    if (!items) {
+      items = [...pads.get(layer)!];
+      for (const t of board.tracks) if (t.layer === layer) items.push(obstacle(t.net, trackPrim(t), (t.x1 + t.x2) / 2, (t.y1 + t.y2) / 2));
+      for (const v of vias) items.push(v);
+      onLayer.set(layer, items);
+    }
+    return items;
+  };
+  // Where pours of different nets overlap on a layer, the smaller outline wins and the
+  // larger one flows round its copper at the rule clearance (an island of supply copper
+  // inside a ground plane, say). Fill smallest first so each can avoid those before it.
+  const order = board.zones.map((zone, i) => ({ zone, i, area: Math.abs(ringArea(zone.pts)) })).sort((a, b) => a.area - b.area || a.i - b.i);
+  const done: { zone: Zone; memo: Memo }[] = [];
+  for (const { zone } of order) {
+    if (zone.keepout) {
+      fills.set(zone.id, []);
+      continue;
+    }
+    const others = done.filter((o) => o.zone.layer === zone.layer && !(zone.net && o.zone.net === zone.net)).map((o) => o.memo);
+    const memo = fillOne(project, zone, { boardArea, boardKey, items: itemsOn(zone.layer), holes, others, tile }, remember ? memos.get(zone.id) : undefined);
+    if (remember) {
+      // The one used last is the last to be forgotten.
+      memos.delete(zone.id);
+      memos.set(zone.id, memo);
+      if (memos.size > 24) memos.delete(memos.keys().next().value!);
+    }
+    fills.set(zone.id, memo.fill);
+    done.push({ zone, memo });
+  }
   return fills;
 }
 

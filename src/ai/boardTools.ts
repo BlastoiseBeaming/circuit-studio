@@ -10,7 +10,7 @@ import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, poin
 import { buildNetlist } from '../core/netlist';
 import { strokeWidth, textWidth } from '../core/strokeFont';
 import { applyLabels, tidyLabels } from '../core/labels';
-import { zoneFills } from '../core/zones';
+import { planeLayers, zoneFills } from '../core/zones';
 import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { findFootprint } from '../library';
@@ -19,7 +19,7 @@ import { schematicHeat } from '../core/heat';
 import { keepoutAreas } from '../core/keepout';
 import { moveOfPart, moveWithTracks } from '../pcb/follow';
 import { applyPlacement, type Edge, edgeSpots, isOnBoard, opensOntoBoard, suggestBoardSize } from '../pcb/autoplace';
-import { FINE_PITCH_RULES, tooFineForRules } from '../pcb/autoroute';
+import { FINE_PITCH_RULES, routeBudget, tooFineForRules } from '../pcb/autoroute';
 import { applyLayout } from '../pcb/autolayout';
 import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
 import { edit, type Handler, num, obj, str, ToolError } from './toolkit';
@@ -74,22 +74,24 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'auto_layout',
-    description: 'Place the parts and route the board in one go, trying several arrangements and keeping the one with the fewest open connections. This is the best way to finish a board: whether everything can be routed depends on the arrangement. It deletes all existing tracks. By default it moves only the parts still parked off the board. Set the outline, the design rules, net widths and copper pours first, and put connectors where they belong with place_part. Takes up to two minutes.',
+    description: 'Place the parts and route the board in one go, trying several arrangements and keeping the one with the fewest open connections. This is the best way to finish a board: whether everything can be routed depends on the arrangement. It replaces all existing tracks; if what it finds is worse than the board as it stands (more parts off the board, or more connections open), the board is left as it was and the answer says so. By default it moves only the parts still parked off the board. Set the outline, the design rules, net widths and copper pours first, and put connectors where they belong with place_part. Takes up to two minutes.',
     input_schema: obj({
       rearrange: { type: 'boolean', description: 'Move every part, including placed ones, except those in keep' },
       keep: { type: 'array', items: { type: 'string' }, description: 'With rearrange: parts that must not move' },
       spacing: num('Minimum gap between parts in mm. Default: chosen from the room available'),
       seed: num('Any whole number; a different one tries a different set of arrangements'),
+      even_if_worse: { type: 'boolean', description: 'Take the new layout even when it leaves more open than the board as it stands' },
     }),
   },
   {
     name: 'set_design_rules',
-    description: 'Change the board-wide design rules: clearance between copper of different nets, default track width, via size. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Set the rules before routing.',
+    description: 'Change the board-wide design rules: clearance between copper of different nets, default track width, via size, and how many copper layers the board has. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias, two layers) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Four layers add In1.Cu and In2.Cu inside the board, usually poured as ground and supply. Set the rules before routing.',
     input_schema: obj({
       clearance: num('Minimum gap between copper of different nets, mm'),
       track_width: num('Default track width, mm'),
       via_diameter: num('Via pad diameter, mm'),
       via_drill: num('Via hole diameter, mm'),
+      copper_layers: { type: 'number', enum: [2, 4], description: 'Number of copper layers: 2 (F.Cu, B.Cu) or 4 (with In1.Cu and In2.Cu between them)' },
     }),
   },
   {
@@ -129,8 +131,13 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'autoroute',
-    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain.',
-    input_schema: obj({ nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' } }),
+    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
+    input_schema: obj({
+      nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' },
+      again: { type: 'boolean', description: 'Take the existing tracks and vias off and route afresh; kept only if fewer connections stay open than now' },
+      seed: num('Any whole number: another order of routing, for another try with again. Default: the usual order'),
+      use_plane_layers: { type: 'boolean', description: 'On a four-layer board: let tracks onto an inner layer that is poured all over (a ground or supply plane). Left out, such layers stay whole, as they should; give it only when the outer layers cannot hold the rest, and say that the planes get cut' },
+    }),
   },
   {
     name: 'clear_routing',
@@ -431,6 +438,16 @@ export const boardHandlers: Record<string, Handler> = {
     const r = await layoutInBackground(p, { refs, spacing, seed: input.seed === undefined ? undefined : Math.round(Number(input.seed)) });
     unchangedSince(p);
     if (!r) throw new ToolError('No arrangement was finished in time. Try a larger board, or auto_place and autoroute separately.');
+    // Never hand back a worse board than the one that was there: more parts off it, or more connections open.
+    const was = { off: parkedParts(p).length, open: analyzeConnectivity(p).ratsnest.length };
+    const found = { off: r.place.unplaced.length, open: r.route.failed.length };
+    if (!input.even_if_worse && (found.off > was.off || (found.off === was.off && found.open > was.open))) {
+      return {
+        kept: 'the board as it was',
+        because: `The best arrangement found leaves ${found.open} connection${found.open === 1 ? '' : 's'} open${found.off ? ` and ${found.off} part${found.off === 1 ? '' : 's'} off the board` : ''}; the board as it stands has ${was.open} open${was.off ? ` and ${was.off} off the board` : ''}.`,
+        next: 'Another seed tries other arrangements; more room (set_board_outline, spacing) helps most. even_if_worse takes the new layout regardless.',
+      };
+    }
     edit(ctx, (d) => {
       applyLayout(d, r);
       applyLabels(d, tidyLabels(d));
@@ -459,12 +476,26 @@ export const boardHandlers: Record<string, Handler> = {
     if (!(next.clearance >= 0.1 && next.clearance <= 5)) throw new ToolError('clearance must be between 0.1 and 5 mm.');
     if (!(next.trackWidth >= rules.minTrackWidth && next.trackWidth <= 10)) throw new ToolError(`track_width must be between ${rules.minTrackWidth} mm (the minimum in the design rules) and 10 mm.`);
     if (!(next.viaDrill >= rules.minDrill && next.viaDrill <= 3)) throw new ToolError(`via_drill must be between ${rules.minDrill} and 3 mm.`);
+    const board = doc.get().board;
+    const layers = input.copper_layers === undefined ? board.copperLayers : Number(input.copper_layers);
+    if (layers !== 2 && layers !== 4) throw new ToolError('copper_layers must be 2 or 4.');
+    if (layers === 2 && board.copperLayers === 4) {
+      // Copper on a layer that is no longer there would stay in the project and count for nothing.
+      const inside = (l: string): boolean => l.startsWith('In');
+      const tracks = board.tracks.filter((t) => inside(t.layer)).length, pours = board.zones.filter((z) => !z.keepout && inside(z.layer)).length;
+      if (tracks || pours) throw new ToolError(`There is copper on the inner layers (${[tracks ? `${tracks} piece${tracks === 1 ? '' : 's'} of track` : '', pours ? `${pours} pour${pours === 1 ? '' : 's'}` : ''].filter(Boolean).join(' and ')}). Take it away first (clear_routing, remove_copper_pour), or keep four layers.`);
+    }
     if (!((next.viaDia - next.viaDrill) / 2 >= rules.minAnnular - 1e-9)) throw new ToolError(`That via leaves a copper ring of ${mm((next.viaDia - next.viaDrill) / 2)} mm; it needs at least ${rules.minAnnular} mm, so via_diameter of ${mm(next.viaDrill + 2 * rules.minAnnular)} or more.`);
     edit(ctx, (d) => {
       Object.assign(d.board.rules, next);
+      d.board.copperLayers = layers;
     });
     const laid = doc.get().board.tracks.length;
-    return { clearance: next.clearance, track_width: next.trackWidth, via: `${next.viaDia}/${next.viaDrill}`, ...(laid ? { note: 'Tracks already laid are unchanged. clear_routing and autoroute to redo them with the new rules.' } : {}) };
+    return {
+      clearance: next.clearance, track_width: next.trackWidth, via: `${next.viaDia}/${next.viaDrill}`, copper_layers: layers,
+      ...(layers !== board.copperLayers ? { layers: layers === 4 ? 'F.Cu, In1.Cu, In2.Cu, B.Cu. The inner layers are usually poured: add_copper_pour with GND on In1.Cu and the main supply on In2.Cu.' : 'F.Cu, B.Cu' } : {}),
+      ...(laid ? { note: 'Tracks already laid are unchanged. clear_routing and autoroute to redo them with the new rules.' } : {}),
+    };
   },
 
   set_net_width(input, ctx) {
@@ -556,21 +587,43 @@ export const boardHandlers: Record<string, Handler> = {
     if (parked.length === p.board.components.length) throw new ToolError('No part is on the board yet, so there is nothing to route. Use place_part and auto_place first.');
     const nets = strings(input.nets);
     if (nets.length) knownNets(p, nets);
-    const r = await routeInBackground(p, { nets: nets.length ? nets : undefined, timeBudgetMs: 45_000 });
+    const seed = input.seed === undefined ? undefined : Math.round(Number(input.seed));
+    if (seed !== undefined && !Number.isFinite(seed)) throw new ToolError('seed must be a whole number.');
+    // Routing afresh starts from the board without the tracks in question, and is compared with the board as it stands.
+    const again = input.again === true;
+    const off = (net: string): boolean => again && (!nets.length || nets.includes(net));
+    const start: Project = again ? { ...p, board: { ...p.board, tracks: p.board.tracks.filter((t) => !off(t.net)), vias: p.board.vias.filter((v) => !off(v.net)) } } : p;
+    const was = analyzeConnectivity(p).ratsnest.length;
+    const planes = [...planeLayers(p.board).keys()];
+    const usePlanes = input.use_plane_layers === true;
+    const r = await routeInBackground(start, { nets: nets.length ? nets : undefined, timeBudgetMs: routeBudget(start), seed, ...(usePlanes ? { usePlanes } : {}) });
     unchangedSince(p);
     const fine = r.failed.length ? tooFineForRules(p) : [];
-    if (r.tracks.length || r.vias.length) {
+    const next: Project = { ...start, board: { ...start.board, tracks: [...start.board.tracks, ...r.tracks], vias: [...start.board.vias, ...r.vias] } };
+    const open = analyzeConnectivity(next).ratsnest.length;
+    const clock = r.byClock ? { stopped_by_the_clock: 'The router ran out of time, so another run may come out differently; what it had by then is what is reported.' } : {};
+    if (again && open >= was) {
+      return {
+        kept: 'the board as it was', open_connections: was, the_new_routing_left_open: open, ...clock,
+        hint: 'Another seed takes the connections in another order. To finish single connections by hand: look_at_board at one end, then route_track and place_via.',
+      };
+    }
+    if (again || r.tracks.length || r.vias.length) {
       edit(ctx, (d) => {
-        d.board.tracks.push(...r.tracks);
-        d.board.vias.push(...r.vias);
+        d.board.tracks = next.board.tracks;
+        d.board.vias = next.board.vias;
       });
     }
     return {
       routed_connections: r.routed, vias_added: r.vias.length,
+      ...(again ? { kept: 'the new routing', open_connections_before: was } : {}),
+      open_connections: open,
       still_unrouted: r.failed.slice(0, 40).map((f) => `${f.net}: ${f.from} to ${f.to}`),
+      ...clock,
       ...(parked.length ? { parked_parts_cannot_be_routed: parked } : {}),
       ...(fine.length ? { rules_too_coarse: `${fine.join(', ')} has pads at 0.4 mm pitch or finer. clear_routing, then set_design_rules { clearance: ${FINE_PITCH_RULES.clearance}, track_width: ${FINE_PITCH_RULES.trackWidth} } and autoroute again.` } : {}),
-      ...(r.failed.length ? { hint: 'Ways to get the rest through: move the parts involved further apart, or clear_routing and auto_place with rearrange and another seed, then route again. What is still left the person routes by hand.' } : {}),
+      ...(r.failed.length ? { hint: 'Ways to get the rest through: look_at_board at one end of an open connection and finish it with route_track and place_via; move the parts involved further apart; autoroute with again and another seed, which keeps the better of the two; or clear_routing and auto_place with rearrange and another seed, then route again.' } : {}),
+      ...(r.failed.length && planes.length && !usePlanes ? { planes_kept_whole: `${planes.join(' and ')} ${planes.length === 1 ? 'is a plane' : 'are planes'} and got no tracks. use_plane_layers lets the router onto ${planes.length === 1 ? 'it' : 'them'} for what is left, which cuts ${planes.length === 1 ? 'it' : 'them'} up: a last resort.` } : {}),
     };
   },
 

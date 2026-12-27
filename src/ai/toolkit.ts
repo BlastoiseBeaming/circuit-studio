@@ -23,10 +23,13 @@ export interface ToolContext {
   loose: Set<string>;
   /** Where the next automatically placed part goes. */
   cursor: { x0: number; x: number; y: number; rowH: number } | null;
+  /** The tool call being carried out: its name, and a number that goes up with every call. */
+  tool: string;
+  call: number;
 }
 
 export function newToolContext(): ToolContext {
-  return { project: doc.generation, sheetId: ui.get().sheetId, changed: false, made: new Map(), loose: new Set(), cursor: null };
+  return { project: doc.generation, sheetId: ui.get().sheetId, changed: false, made: new Map(), loose: new Set(), cursor: null, tool: '', call: 0 };
 }
 
 /** A problem the model can act on. Its message is passed on as it is. */
@@ -35,11 +38,70 @@ export class ToolError extends Error {}
 /** The person opened another project since the turn began: nothing more may be written. */
 export const projectGone = (ctx: ToolContext): boolean => doc.generation !== ctx.project;
 
+// What the assistants changed, call by call, newest last, so that the `undo` tool can take it back.
+// The person's own Undo knows nothing of this and needs nothing from it: an entry counts only while
+// the design is still exactly what that call left behind.
+interface Done {
+  tool: string;
+  ctx: ToolContext;
+  call: number;
+  generation: number;
+  before: Project;
+  after: Project;
+}
+const KEPT = 40;
+let journal: Done[] = [];
+/** What a call is named while the schematic is being arranged and wired for it (draw.ts). */
+export const TIDYING = 'arranging the schematic';
+
+function note(ctx: ToolContext, before: Project): void {
+  const after = doc.get();
+  if (after === before) return;
+  const top = journal[journal.length - 1];
+  // Several edits of one call are one entry, and the arranging that follows a change belongs to that change.
+  if (top && top.after === before && top.ctx === ctx && (top.call === ctx.call || ctx.tool === TIDYING)) {
+    top.after = after;
+    if (top.tool === TIDYING) top.tool = ctx.tool;
+  } else journal = [...journal.filter((d) => d.generation === doc.generation), { tool: ctx.tool || 'a change', ctx, call: ctx.call, generation: doc.generation, before, after }].slice(-KEPT);
+}
+
 /** Change the design. The chat loop commits everything from one turn as one undo step. */
 export function edit(ctx: ToolContext, fn: (d: Project) => void): void {
   if (projectGone(ctx)) throw new ToolError('The person opened another project while this was running, so nothing was changed.');
+  const before = doc.get();
   doc.update(fn, { transient: true });
   ctx.changed = true;
+  note(ctx, before);
+}
+
+/**
+ * Take back what the last `steps` tool calls changed, newest first, and say which they were.
+ * It stops where the design is no longer what a call left behind: the person has edited or
+ * undone something since, and what lies under their work is not the assistant's to take back.
+ */
+export function takeBack(ctx: ToolContext, steps: number): string[] {
+  if (projectGone(ctx)) throw new ToolError('The person opened another project while this was running, so nothing was changed.');
+  journal = journal.filter((d) => d.generation === doc.generation);
+  const taken: string[] = [];
+  while (taken.length < steps) {
+    const top = journal[journal.length - 1];
+    if (!top || doc.get() !== top.after) break;
+    journal.pop();
+    doc.update(() => top.before as unknown as void, { transient: true });
+    ctx.changed = true;
+    taken.push(top.tool);
+  }
+  return taken;
+}
+
+/** How many changes `takeBack` could take back right now. */
+export function takeable(): number {
+  let n = 0, state = doc.get();
+  for (let i = journal.length - 1; i >= 0 && journal[i].generation === doc.generation && journal[i].after === state; i--) {
+    state = journal[i].before;
+    n++;
+  }
+  return n;
 }
 
 export type Handler = (input: Input, ctx: ToolContext) => unknown | Promise<unknown>;

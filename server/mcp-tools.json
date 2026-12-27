@@ -1,5 +1,5 @@
 {
- "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports. Never present a board with open connections as finished.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
+ "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports. Connections left open: autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
  "tools": [
   {
    "name": "app_status",
@@ -13,7 +13,7 @@
   },
   {
    "name": "use_project",
-   "description": "Choose which open project the tools work on, by name, when more than one tab of Circuit Studio is open. Without it they work on the tab the person looked at last.",
+   "description": "Choose which open project the tools work on, by name, when more than one tab of Circuit Studio is open. Without it they stay on the project they were first used on (the one the person looked at last at that moment), whichever tab is used afterwards.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -874,7 +874,7 @@
   },
   {
    "name": "auto_layout",
-   "description": "Place the parts and route the board in one go, trying several arrangements and keeping the one with the fewest open connections. This is the best way to finish a board: whether everything can be routed depends on the arrangement. It deletes all existing tracks. By default it moves only the parts still parked off the board. Set the outline, the design rules, net widths and copper pours first, and put connectors where they belong with place_part. Takes up to two minutes.",
+   "description": "Place the parts and route the board in one go, trying several arrangements and keeping the one with the fewest open connections. This is the best way to finish a board: whether everything can be routed depends on the arrangement. It replaces all existing tracks; if what it finds is worse than the board as it stands (more parts off the board, or more connections open), the board is left as it was and the answer says so. By default it moves only the parts still parked off the board. Set the outline, the design rules, net widths and copper pours first, and put connectors where they belong with place_part. Takes up to two minutes.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -896,6 +896,10 @@
      "seed": {
       "type": "number",
       "description": "Any whole number; a different one tries a different set of arrangements"
+     },
+     "even_if_worse": {
+      "type": "boolean",
+      "description": "Take the new layout even when it leaves more open than the board as it stands"
      }
     },
     "required": [],
@@ -904,7 +908,7 @@
   },
   {
    "name": "set_design_rules",
-   "description": "Change the board-wide design rules: clearance between copper of different nets, default track width, via size. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Set the rules before routing.",
+   "description": "Change the board-wide design rules: clearance between copper of different nets, default track width, via size, and how many copper layers the board has. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias, two layers) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Four layers add In1.Cu and In2.Cu inside the board, usually poured as ground and supply. Set the rules before routing.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -923,6 +927,14 @@
      "via_drill": {
       "type": "number",
       "description": "Via hole diameter, mm"
+     },
+     "copper_layers": {
+      "type": "number",
+      "enum": [
+       2,
+       4
+      ],
+      "description": "Number of copper layers: 2 (F.Cu, B.Cu) or 4 (with In1.Cu and In2.Cu between them)"
      }
     },
     "required": [],
@@ -1076,7 +1088,7 @@
   },
   {
    "name": "autoroute",
-   "description": "Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain.",
+   "description": "Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1086,6 +1098,18 @@
        "type": "string"
       },
       "description": "Route only these nets (optional)"
+     },
+     "again": {
+      "type": "boolean",
+      "description": "Take the existing tracks and vias off and route afresh; kept only if fewer connections stay open than now"
+     },
+     "seed": {
+      "type": "number",
+      "description": "Any whole number: another order of routing, for another try with again. Default: the usual order"
+     },
+     "use_plane_layers": {
+      "type": "boolean",
+      "description": "On a four-layer board: let tracks onto an inner layer that is poured all over (a ground or supply plane). Left out, such layers stay whole, as they should; give it only when the outer layers cannot hold the rest, and say that the planes get cut"
      }
     },
     "required": [],
@@ -1171,6 +1195,212 @@
    "input_schema": {
     "type": "object",
     "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "look_at_board",
+   "description": "Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters. Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via. Coordinates are mm with Y down.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "at": {
+      "type": "string",
+      "description": "What to centre on: a part (\"U3\") or one of its pads (\"U3.14\")"
+     },
+     "x": {
+      "type": "number",
+      "description": "Instead of at: X of the centre in mm"
+     },
+     "y": {
+      "type": "number",
+      "description": "Instead of at: Y of the centre in mm"
+     },
+     "radius": {
+      "type": "number",
+      "description": "Half the width of the square looked at, in mm. Default 4, at most 25. A small one reads best"
+     },
+     "layer": {
+      "type": "string",
+      "enum": [
+       "F.Cu",
+       "B.Cu",
+       "In1.Cu",
+       "In2.Cu"
+      ],
+      "description": "Layer of the picture. Default: the layer of the pad named in at, else F.Cu"
+     },
+     "picture": {
+      "type": "boolean",
+      "description": "false leaves the picture out and gives the lists only"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "route_track",
+   "description": "Draw a track by hand on one layer, along the points given, for connections the router left open. It starts at the pad named in from (if any), passes through points, and ends at the pad named in to (if any); the pieces between are straight, so give a corner point for every bend (45 degree bends are usual). Nothing is placed if any piece would touch another net, come nearer than the clearance to it, or break another rule: the answer then says what is in the way and where, and look_at_board there shows the room there is. To change layer end the track with via_at_end and go on from that point on the other layer. Returns the ids of the pieces, what each end touches, and how many connections of the net are still open.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "from": {
+      "type": "string",
+      "description": "Pad to start at, e.g. \"U3.14\""
+     },
+     "to": {
+      "type": "string",
+      "description": "Pad to end at, e.g. \"R7.1\""
+     },
+     "points": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      },
+      "description": "Points on the way in order, as a flat list x1, y1, x2, y2, ... in mm. Without from and to they are the whole track"
+     },
+     "layer": {
+      "type": "string",
+      "enum": [
+       "F.Cu",
+       "B.Cu",
+       "In1.Cu",
+       "In2.Cu"
+      ],
+      "description": "Layer of the track. Not needed when it starts or ends on a surface-mount pad"
+     },
+     "net": {
+      "type": "string",
+      "description": "Net of the track. Not needed with from or to"
+     },
+     "width": {
+      "type": "number",
+      "description": "Width in mm for this track only, for example a thin branch of a wide supply net that only senses a voltage. Default: the width of the net"
+     },
+     "via_at_end": {
+      "type": "boolean",
+      "description": "Put a via at the last point"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "place_via",
+   "description": "Put one via on the board: a plated hole that joins the copper of its net on all layers at that point, for changing layer by hand or for tying a track or pad to a pour on another layer. A supply track that carries amps wants several vias side by side, or a larger one (diameter and drill). Nothing is placed where it would come too near another net or another hole.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "x": {
+      "type": "number",
+      "description": "X in mm"
+     },
+     "y": {
+      "type": "number",
+      "description": "Y in mm"
+     },
+     "net": {
+      "type": "string",
+      "description": "Net of the via. Not needed when it lands on copper of one net"
+     },
+     "diameter": {
+      "type": "number",
+      "description": "Pad diameter in mm, for this via only. Default: the board rule"
+     },
+     "drill": {
+      "type": "number",
+      "description": "Hole diameter in mm, for this via only. Default: the board rule"
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "remove_copper",
+   "description": "Take away single pieces of track and vias: those with the given ids (look_at_board and route_track give them), or everything of one net that reaches into a box. For clearing whole nets there is clear_routing. It removes what the person drew as well, so on a board they worked on say first what you take away.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Ids of track pieces and vias"
+     },
+     "net": {
+      "type": "string",
+      "description": "Instead of ids: take away copper of this net"
+     },
+     "x1": {
+      "type": "number",
+      "description": "With net: left edge of the box in mm"
+     },
+     "y1": {
+      "type": "number",
+      "description": "With net: top edge of the box"
+     },
+     "x2": {
+      "type": "number",
+      "description": "With net: right edge of the box"
+     },
+     "y2": {
+      "type": "number",
+      "description": "With net: bottom edge of the box"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "undo",
+   "description": "Take back what your own last tool call changed (or the last few), on the schematic or the board. It works only while nothing else has changed the design since: once the person has edited or undone something, their work is on top and this refuses. To return to an earlier board after several attempts, save_board before and restore_board after are the surer way.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "steps": {
+      "type": "number",
+      "description": "How many of your changes to take back, newest first. Default 1"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "save_board",
+   "description": "Remember the board as it is now (placement, tracks, vias, pours, outline, rules) under a name, so that restore_board can bring it back. Do it before trying something that may come out worse: another arrangement, routing again. States are kept until the page is reloaded or another project is opened; the project file does not hold them.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "A name to find it by, e.g. \"16 open\". Default: numbered"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "restore_board",
+   "description": "Put the board back to a state remembered with save_board. The schematic is not touched. The person can undo this like any other change.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "Name of the state. Default: the one saved last"
+     }
+    },
     "required": [],
     "additionalProperties": false
    }

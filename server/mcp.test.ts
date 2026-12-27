@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { OUTSIDE_INSTRUCTIONS, OUTSIDE_TOOLS, SERVER_TOOLS } from '../src/ai/outsideTools';
 import { TOOLS } from '../src/ai/tools';
 import { announce, Bridge, type Call, handleBridge } from './bridge';
@@ -153,15 +153,15 @@ describe('the MCP server at work', () => {
     void page('tab-radio', 'Radio', 5000, (c) => ({ content: `radio:${c.tool}`, isError: false }));
     await new Promise((r) => setTimeout(r, 30));
     const s = JSON.parse((await client.tool('app_status')).text) as { open_projects: { name: string; tools_work_here?: boolean }[]; note: string };
-    // The tab that was used last comes first, and is where the tools work.
-    expect(s.open_projects.map((p) => [p.name, !!p.tools_work_here])).toEqual([['Radio', true], ['Lamp', false]]);
+    // The tab that was used last comes first; the tools are where they have been working.
+    expect(s.open_projects.map((p) => [p.name, !!p.tools_work_here])).toEqual([['Radio', false], ['Lamp', true]]);
     expect(s.note).toMatch(/More than one tab/);
-    expect((await client.tool('run_checks')).text).toBe('radio:run_checks');
-    expect(await client.tool('use_project', { name: 'Piano' })).toEqual({ text: 'No open tab shows a project called "Piano". Open: "Radio", "Lamp".', isError: true });
-    expect(await client.tool('use_project', { name: 'lamp' })).toEqual({ text: '{"working_on":"Lamp"}', isError: false });
     expect((await client.tool('run_checks')).text).toBe('{"tool":"run_checks","input":{}}');
+    expect(await client.tool('use_project', { name: 'Piano' })).toEqual({ text: 'No open tab shows a project called "Piano". Open: "Radio", "Lamp".', isError: true });
+    expect(await client.tool('use_project', { name: 'radio' })).toEqual({ text: '{"working_on":"Radio"}', isError: false });
+    expect((await client.tool('run_checks')).text).toBe('radio:run_checks');
     const again = JSON.parse((await client.tool('app_status')).text) as typeof s;
-    expect(again.open_projects.map((p) => [p.name, !!p.tools_work_here])).toEqual([['Radio', false], ['Lamp', true]]);
+    expect(again.open_projects.map((p) => [p.name, !!p.tools_work_here])).toEqual([['Radio', true], ['Lamp', false]]);
   });
 
   it('answers what it does not know and what it cannot read as the protocol says', async () => {
@@ -188,3 +188,150 @@ describe('the MCP server at work', () => {
     other.close();
   });
 });
+
+// An assistant in the middle of a job must stay in the project it works on. The tools used to go, on every call, to
+// the tab the person had used last: a second tab opened meanwhile, and the next tool ran in another project.
+describe('the tab the MCP server works in', () => {
+  let server: Server, port = 0, forget = () => {};
+  // Pages that stop asking count as closed after a moment here, not after most of a minute.
+  const bridge = new Bridge(() => Date.now(), { hold: 200, gone: 150, patience: 60_000 });
+  const pages = new Map<string, { project: string; active: number; open: boolean }>();
+  const ran: string[] = [];
+  /** A browser tab with a project in it: answers every call with its tab and what it was asked. */
+  const open = (tab: string, project: string, active: number): void => {
+    const me = { project, active, open: true };
+    pages.set(tab, me);
+    void (async () => {
+      while (me.open) {
+        const call = await bridge.next(tab, me.project, me.active);
+        if (!call || !me.open) continue;
+        ran.push(`${tab}:${call.tool}`);
+        // A new project is started in the tab, as the app does it; everything else is answered with the project and the tool.
+        if (call.tool === 'new_project') me.project = String((call.input as { name: string }).name);
+        bridge.result(tab, call.id, { content: call.tool === 'new_project' ? JSON.stringify({ project: me.project }) : `${me.project}:${call.tool}`, isError: false });
+      }
+    })();
+  };
+  const close = async (tab: string): Promise<void> => {
+    pages.get(tab)!.open = false;
+    bridge.hungUp(tab);
+    await new Promise((r) => setTimeout(r, 400));
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 40));
+  let client: Client;
+
+  beforeAll(async () => {
+    server = createServer((req, res) => void handleBridge(bridge, 'the-word', req, res));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    port = (server.address() as AddressInfo).port;
+    forget = announce(process.cwd(), port, 'the-word');
+  });
+  beforeEach(() => {
+    client = new Client(port);
+  });
+  afterEach(async () => {
+    client.close();
+    for (const tab of [...pages.keys()].filter((t) => pages.get(t)!.open)) await close(tab);
+    pages.clear();
+    ran.length = 0;
+  });
+  afterAll(() => {
+    forget();
+    server.closeAllConnections();
+    server.close();
+  });
+
+  it('is the one it was first used in, whichever tab the person uses afterwards', async () => {
+    open('tab-ups', 'Supply', 1000);
+    await settle();
+    expect((await client.tool('get_design')).text).toBe('Supply:get_design');
+    // A second tab is opened and looked at: it is the one used last now.
+    open('tab-other', 'Blinker', 9000);
+    await settle();
+    expect((await client.tool('add_component')).text).toBe('Supply:add_component');
+    expect((await client.tool('run_checks')).text).toBe('Supply:run_checks');
+    expect(ran).toEqual(['tab-ups:get_design', 'tab-ups:add_component', 'tab-ups:run_checks']);
+    // And says so when asked, although the other tab comes first as the one used last.
+    const s = JSON.parse((await client.tool('app_status')).text) as { open_projects: { name: string; tools_work_here?: boolean }[]; note: string };
+    expect(s.open_projects.map((p) => [p.name, !!p.tools_work_here])).toEqual([['Blinker', false], ['Supply', true]]);
+    expect(s.note).toMatch(/stay there, whichever tab the person uses; use_project chooses another/);
+    // Told otherwise, it goes there and stays there.
+    expect((await client.tool('use_project', { name: 'Blinker' })).text).toBe('{"working_on":"Blinker"}');
+    pages.get('tab-ups')!.active = 20_000;
+    await new Promise((r) => setTimeout(r, 260));
+    expect((await client.tool('run_checks')).text).toBe('Blinker:run_checks');
+  });
+
+  it('is the one app_status named, even if another tab is used before the first tool', async () => {
+    open('tab-a', 'Alpha', 5000);
+    open('tab-b', 'Beta', 1000);
+    await settle();
+    const s = JSON.parse((await client.tool('app_status')).text) as { open_projects: { name: string; tools_work_here?: boolean }[] };
+    expect(s.open_projects.map((p) => [p.name, !!p.tools_work_here])).toEqual([['Alpha', true], ['Beta', false]]);
+    pages.get('tab-b')!.active = 30_000;
+    await new Promise((r) => setTimeout(r, 260));
+    expect((await client.tool('get_design')).text).toBe('Alpha:get_design');
+  });
+
+  it('goes on in the same project when its page was loaded anew, and does nothing in another project when its tab was closed', async () => {
+    open('tab-1', 'Supply', 1000);
+    open('tab-x', 'Blinker', 500);
+    await settle();
+    expect((await client.tool('get_design')).text).toBe('Supply:get_design');
+    // The page is loaded again: another tab to the server, the same project to the person.
+    await close('tab-1');
+    open('tab-2', 'Supply', 700);
+    await settle();
+    expect(await client.tool('add_component')).toEqual({ text: 'Supply:add_component', isError: false });
+    expect(ran.at(-1)).toBe('tab-2:add_component');
+    // Closed for good: the tab that is left shows another project, and nothing is done there.
+    await close('tab-2');
+    const refused = await client.tool('add_component');
+    expect(refused).toEqual({ text: 'Nothing was done: the tab these tools were working in ("Supply") has been closed. Open now: "Blinker". Call use_project to go on in one of them.', isError: true });
+    expect(ran.filter((r) => r.startsWith('tab-x'))).toEqual([]);
+    // Until it is told to go on there.
+    expect((await client.tool('use_project', { name: 'Blinker' })).isError).toBe(false);
+    expect((await client.tool('add_component')).text).toBe('Blinker:add_component');
+  });
+
+  it('does not guess between two tabs that show a project of the same name', async () => {
+    open('tab-1', 'Supply', 1000);
+    await settle();
+    expect((await client.tool('get_design')).text).toBe('Supply:get_design');
+    await close('tab-1');
+    // Two copies of it are open now (a backup opened beside the project, say): which one was meant cannot be told.
+    open('tab-2', 'Supply', 700);
+    open('tab-3', 'Supply', 600);
+    await settle();
+    expect(await client.tool('add_component')).toEqual({ text: 'Nothing was done: the tab these tools were working in ("Supply") has been closed. Open now: "Supply", "Supply". Call use_project to go on in one of them.', isError: true });
+    expect(ran).toEqual(['tab-1:get_design']);
+  });
+
+  it('does nothing when the tab it works in shows another project than before, until it is told to go on there', async () => {
+    open('tab-1', 'Supply', 1000);
+    open('tab-x', 'Blinker', 500);
+    await settle();
+    expect((await client.tool('get_design')).text).toBe('Supply:get_design');
+    // The person opens another project in that same tab.
+    pages.get('tab-1')!.project = 'Radio';
+    await new Promise((r) => setTimeout(r, 260));
+    const refused = await client.tool('add_component');
+    expect(refused).toEqual({ text: 'Nothing was done: the tab these tools were working in now shows "Radio"; it showed "Supply" before. Call use_project with "Radio" to go on in it, or with another open project ("Blinker").', isError: true });
+    expect((await client.tool('run_checks')).isError).toBe(true);
+    expect(ran).toEqual(['tab-1:get_design']);
+    expect((await client.tool('use_project', { name: 'Radio' })).text).toBe('{"working_on":"Radio"}');
+    expect((await client.tool('add_component')).text).toBe('Radio:add_component');
+  });
+
+  it('goes on in a new project that it started itself', async () => {
+    open('tab-1', 'Supply', 1000);
+    await settle();
+    expect((await client.tool('get_design')).text).toBe('Supply:get_design');
+    expect((await client.tool('new_project', { name: 'Supply two' })).text).toBe('{"project":"Supply two"}');
+    // At once, and after the page has told the server its new name.
+    expect((await client.tool('get_design')).text).toBe('Supply two:get_design');
+    await new Promise((r) => setTimeout(r, 260));
+    expect((await client.tool('add_component')).text).toBe('Supply two:add_component');
+  });
+});
+

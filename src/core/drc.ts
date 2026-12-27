@@ -10,7 +10,7 @@ import { keepoutAreas, reachesInto } from './keepout';
 import { placedGraphics } from './labels';
 import { strokeWidth, textStrokes } from './strokeFont';
 import { switcherProblems } from './switcherCheck';
-import { pointInFill, zoneFills } from './zones';
+import { planeLayers, pointInFill, zoneFills } from './zones';
 import { findFootprint } from '../library';
 
 function gapToPolyEdges(prim: Prim, poly: number[]): number {
@@ -152,6 +152,18 @@ export function runDrc(project: Project): Violation[] {
         x: z.pts[0], y: z.pts[1], layer: z.layer, ids: [z.id],
       });
     }
+  }
+
+  // Tracks of other nets on a plane: each one cuts it, and with it the way back of every signal that runs above.
+  for (const [layer, net] of planeLayers(board)) {
+    const cuts = board.tracks.filter((t) => t.layer === layer && t.net !== net);
+    if (!cuts.length) continue;
+    const nets = [...new Set(cuts.map((t) => t.net || 'no net'))];
+    out.push({
+      severity: 'warning', code: 'plane-cut',
+      message: `${cuts.length} piece${cuts.length === 1 ? '' : 's'} of track of ${nets.length === 1 ? nets[0] : `${nets.length} other nets (${nets.slice(0, 4).join(', ')}${nets.length > 4 ? ', ...' : ''})`} ${cuts.length === 1 ? 'runs' : 'run'} on ${layer}, which is poured as the ${net} plane, and cut${cuts.length === 1 ? 's' : ''} it up. A plane does its work only while it is whole: route them on the outer layers`,
+      x: (cuts[0].x1 + cuts[0].x2) / 2, y: (cuts[0].y1 + cuts[0].y2) / 2, layer, ids: cuts.slice(0, 200).map((t) => t.id),
+    });
   }
 
   // Copper whose net no longer exists on any pad.

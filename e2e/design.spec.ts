@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { unzipSync, strFromU8 } from 'fflate';
 import { clickAt, demo, dragTo, expect, menu, panel, project, tab, test } from './app';
+import { copperItems } from '../src/core/board';
 
 test('draws a circuit by hand: place, wire, edit, undo', async ({ app }) => {
   const place = async (name: string, x: number, y: number) => {
@@ -93,6 +94,15 @@ test('drags a part on the board, and the autorouter finishes the rest', async ({
   await demo(app);
   await tab(app, 'PCB');
   let p = await project(app);
+  // Connections still to route are work left to do, counted by themselves: they are not errors.
+  const open = Number((await app.locator('.pill.warn').textContent())!.match(/^(\d+) connections? to route$/)![1]);
+  expect(open).toBeGreaterThan(0);
+  await expect(app.locator('.checks-btn')).toHaveText(`${open} to route`);
+  await panel(app, 'Checks');
+  await expect(app.locator('.check-summary')).toHaveText(`0 errors${open} to route0 warnings`);
+  await expect(app.locator('.check-row.open')).toHaveCount(open);
+  await expect(app.locator('.check-row.error')).toHaveCount(0);
+  await panel(app, 'Properties');
   const c = p.board.components.find((k) => /^[RC]\d/.test(k.ref))!;
   await dragTo(app, [c.x, c.y], [c.x + 3, c.y + 2]);
   p = await project(app);
@@ -141,6 +151,50 @@ test('tracks follow a part that is dragged, turned or placed by numbers, and one
   await dragTo(app, [c.x, c.y], [c.x + 3, c.y + 2]);
   await expect(app.locator('.pill.warn', { hasText: 'to route' })).toBeVisible();
   expect((await project(app)).board.tracks).toEqual(start.tracks);
+});
+
+test('routes by hand: a pour gives way behind the track, and a track that would touch another net is not placed unless told twice', async ({ app }) => {
+  await demo(app);
+  await tab(app, 'PCB');
+  await app.getByRole('button', { name: 'Autoroute' }).click();
+  await expect(app.locator('.pill.ok', { hasText: 'Fully routed' })).toBeVisible({ timeout: 45_000 });
+  // Ground poured over the whole front.
+  await app.getByTitle(/^Draw copper pour/).click();
+  await app.getByRole('button', { name: 'Cover whole board' }).click();
+  await app.locator('.modal .chip', { hasText: /^GND$/ }).click();
+  const fill = app.locator('.pcb-zone-fill');
+  // The fill is worked out in the background and comes a moment after the pour.
+  await expect.poll(async () => (await fill.getAttribute('d'))?.length ?? 0).toBeGreaterThan(200);
+  const before = await project(app);
+  const filled = await fill.getAttribute('d');
+  const layer = before.board.zones.at(-1)!.layer;
+
+  // A track of one net on that layer, and a pad of another net on it to start from.
+  const items = copperItems(before);
+  const pad = items.find((it) => it.kind === 'pad' && it.layers.length === 1 && it.layers[0] === layer && it.net && it.net !== 'GND')!;
+  const other = items.filter((it) => it.kind === 'track' && it.layers[0] === layer && it.net !== pad.net && it.net !== 'GND' && Math.hypot(it.x - pad.x, it.y - pad.y) > 3)
+    .sort((a, b) => Math.hypot(a.x - pad.x, a.y - pad.y) - Math.hypot(b.x - pad.x, b.y - pad.y))[0];
+  expect(pad && other, 'a pad and a track of another net on the poured layer').toBeTruthy();
+  await app.keyboard.press('x');
+  await clickAt(app, pad.x, pad.y);
+  await expect(app.locator('.canvas-hint')).toContainText(`Routing ${pad.net} on ${layer}`);
+  // Onto the middle of the other net's track: refused, and nothing is put down.
+  await clickAt(app, other.x, other.y);
+  await expect(app.locator('.toast', { hasText: 'Not placed: the track would' })).toBeVisible();
+  await expect(app.locator('.canvas-hint')).toContainText('too close to another net here');
+  expect((await project(app)).board.tracks).toEqual(before.board.tracks);
+  // With Shift it is the person's own business.
+  await app.keyboard.down('Shift');
+  await clickAt(app, other.x, other.y);
+  await app.keyboard.up('Shift');
+  const after = await project(app);
+  expect(after.board.tracks.length).toBeGreaterThan(before.board.tracks.length);
+  expect(after.board.tracks.at(-1)).toMatchObject({ net: pad.net, layer });
+  await app.keyboard.press('Escape');
+  // The pour has made room for the new track, without anybody asking; and the check has seen what was done.
+  await expect.poll(() => fill.getAttribute('d')).not.toBe(filled);
+  await panel(app, 'Checks');
+  await expect(app.locator('.check-row.error').first()).toBeVisible();
 });
 
 test('shows the board in 3D and exports a STEP file', async ({ app }) => {

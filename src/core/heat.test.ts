@@ -10,7 +10,7 @@ import { boardHeat, heatNote, packageOf, partHeat, schematicHeat, trackWidthOf, 
 import { runErc } from './netlist';
 import { DEFAULT_RULES, newProject } from './project';
 import { sampleProject } from './sample';
-import { builtinFootprints, getBuiltinFootprint } from '../library';
+import { builtinFootprints, findSymbol, getBuiltinFootprint } from '../library';
 import { SUPPLIES, stepDown } from '../examples/supplies';
 import { autoroute } from '../pcb/autoroute';
 
@@ -139,6 +139,63 @@ describe('resistors and diodes', () => {
     expect(said(circuit([d('SS14', 'D_SMA')], { LOAD: 1 }))).toEqual([]);
     expect(said(circuit([d('1N4148W', 'D_SOD-123')], { LOAD: 1 }))[0]).toMatch(/D1 \(1N4148W\) has about 0\.9 V across it at 1 A/);
   });
+
+  // A diode on a rail is not for that reason in the way of the rail's current. On a real board three 12 V Zeners
+  // from supply rails to the gates of transistors were said to carry the rails' 5 A and to reach 1800 degrees.
+  const diode = (symbol: string, value: string, cathode: string, anode: string, ref = 'D1'): Row => [symbol, ref, value, 'D_SOD-123', { '1': cathode, '2': anode }];
+  it('say nothing of a Zener or a suppressor, whichever way round it sits on a rail', () => {
+    expect(said(circuit([diode('D', 'BZT52C12S 12V', 'RAIL', 'GATE')], { RAIL: 5 }))).toEqual([]);
+    expect(said(circuit([diode('D', 'BZT52C12S 12V', 'GATE', 'RAIL')], { RAIL: 5 }))).toEqual([]);
+    // Known by its symbol where its value says only a voltage, and by what it is called otherwise.
+    expect(said(circuit([diode('D_Zener', '12V', 'RAIL', 'GATE')], { RAIL: 5 }))).toEqual([]);
+    for (const value of ['MMSZ5242B', '1N4742A', '1N5242B', 'SMAJ15A', 'P6KE18A', 'PESD5V0S1BA', 'TVS 15V']) expect(said(circuit([diode('D', value, 'LOAD', 'RAIL')], { LOAD: 5 })), value).toEqual([]);
+    // 1N58xx are Schottky diodes: one in the supply's way is judged like any other.
+    expect(said(circuit([diode('D_Schottky', '1N5819', 'LOAD', '+5V')], { LOAD: 3 }))[0]).toMatch(/D1 \(1N5819\) has about 0\.45 V across it at 3 A/);
+  });
+  it('take a diode to carry what the net behind it draws, the way it passes current', () => {
+    // Anode on the supply, cathode on the load: the load's current goes through it.
+    expect(said(circuit([diode('D', '1N4148W', 'LOAD', '+5V')], { LOAD: 1 }))[0]).toMatch(/D1 \(1N4148W\) has about 0\.9 V across it at 1 A/);
+    // The other way round it blocks: the rail at its cathode is not fed through it.
+    expect(said(circuit([diode('D', '1N4148W', '+5V', 'GATE')], { '+5V': 5 }))).toEqual([]);
+    // Which pin the cathode is goes by its name in the symbol, not by its number.
+    const usual = findSymbol(null, 'D')!;
+    expect(usual.pins.map((k) => `${k.number}${k.name}`).sort()).toEqual(['1K', '2A']);
+    const turned = produce(circuit([diode('D', '1N4148W', '+5V', 'GATE')], { '+5V': 5 }), (d) => {
+      d.symbols.own = { ...usual, id: 'own', pins: usual.pins.map((k) => ({ ...k, name: k.name === 'K' ? 'A' : 'K' })) };
+      d.sheets[0].components[0].symbolId = 'own';
+    });
+    expect(said(turned)[0]).toMatch(/D1 \(1N4148W\) has about 0\.9 V across it at 5 A/);
+  });
+  it('do not give a diode that branches off a rail the current of the rail', () => {
+    const rail = { RAIL: 2 };
+    const parts: Row[] = [['Conn_01x02', 'J1', 'IN', 'PinHeader_1x02_P2.54', { '1': 'RAIL', '2': 'GND' }], ['C', 'C1', '10u', 'C_0603', { '1': 'RAIL', '2': 'GND' }]];
+    // Behind a connector and a capacitor it is the one way on: what comes in goes through it.
+    expect(said(circuit([...parts, diode('D', '1N4148W', 'ON', 'RAIL')], rail))[0]).toMatch(/D1 \(1N4148W\) has about 0\.9 V across it at 2 A/);
+    // A suppressor to ground and a Zener beside it change nothing about that.
+    expect(said(circuit([...parts, diode('D', '1N4148W', 'ON', 'RAIL'), diode('D', 'SMAJ15A', 'RAIL', 'GND', 'D2'), diode('D_Zener', '12V', 'RAIL', 'GATE', 'D3')], rail))[0]).toMatch(/D1 .* at 2 A/);
+    // With a fuse that takes the rail on as well, how much goes into the branch is not known: nothing is said.
+    expect(said(circuit([...parts, diode('D', '1N4148W', 'AUX', 'RAIL'), ['F', 'F1', '2A', 'R_1206', { '1': 'RAIL', '2': 'MAIN' }]], rail))).toEqual([]);
+    // Unless it is said what the branch draws.
+    expect(said(circuit([...parts, diode('D', '1N4148W', 'AUX', 'RAIL'), ['F', 'F1', '2A', 'R_1206', { '1': 'RAIL', '2': 'MAIN' }]], { ...rail, AUX: 0.5 }))[0]).toMatch(/D1 .* at 0\.5 A/);
+  });
+  it('take the net behind a fuse or a bead for a supply as well', () => {
+    // The rail comes through a fuse to a net with no name of a supply and no current stated: a diode from there on
+    // to the load is in the supply's way all the same.
+    const after = (ref: string, symbol: string): Row[] => [[symbol, ref, 'x', 'R_1206', { '1': 'VBUS', '2': 'MIDDLE' }], diode('D', '1N4148W', 'LOAD', 'MIDDLE')];
+    expect(said(circuit(after('F1', 'F'), { LOAD: 1 }))[0]).toMatch(/D1 \(1N4148W\) has about 0\.9 V across it at 1 A/);
+    expect(said(circuit(after('FB1', 'FB'), { LOAD: 1 }))[0]).toMatch(/D1 .* at 1 A/);
+    // Behind a resistor it is not: that is how a signal is made from a rail.
+    expect(said(circuit([res('10k', '0603', 'VBUS', 'MIDDLE'), diode('D', '1N4148W', 'LOAD', 'MIDDLE')], { LOAD: 1 }))).toEqual([]);
+  });
+  it('follow a current back through a diode only the way the diode passes it, and through a Zener not at all', () => {
+    const hot = /U1 \(AMS1117\) drops 12 V to 5 V at 1 A/;
+    const d = (symbol: string, value: string, cathode: string, anode: string): Row => [symbol, 'D1', value, 'D_SMA', { '1': cathode, '2': anode }];
+    // The regulator feeds the load through the diode: the load's ampere is the regulator's.
+    expect(said(circuit([ldo('+12V', '+5V'), d('D_Schottky', 'SS14', 'LOAD', '+5V')], { LOAD: 1 })).some((m) => hot.test(m))).toBe(true);
+    // Turned round the diode lets nothing through to the load, and a Zener in its place neither: the regulator's current is not known.
+    expect(said(circuit([ldo('+12V', '+5V'), d('D_Schottky', 'SS14', '+5V', 'LOAD')], { LOAD: 1 }))).toEqual([]);
+    expect(said(circuit([ldo('+12V', '+5V'), d('D_Zener', '5V6', 'LOAD', '+5V')], { LOAD: 1 }))).toEqual([]);
+  });
 });
 
 describe('on the board', () => {
@@ -181,6 +238,29 @@ describe('on the board', () => {
     expect(runDrc(p).some((v) => v.code === 'track-current')).toBe(true);
     const wide = laid({ width: 0.6, currents: { '+3V3': 1.5 } });
     expect(boardHeat(wide, copperItems(wide)).filter((v) => v.code === 'track-current')).toEqual([]);
+  });
+
+  it('asks for no wide copper to a Zener that hangs on the rail, only to a diode the current goes through', () => {
+    // The supply comes in at J1; all else on the rail is one diode, on a track of 0.2 mm.
+    const thin = (symbol: string, value: string, cathode: string, anode: string): string[] => {
+      const p = produce(circuit([['Conn_01x02', 'J1', 'IN', 'PinHeader_1x02_P2.54', { '1': 'RAIL', '2': 'GND' }], [symbol, 'D1', value, 'D_SOD-123', { '1': cathode, '2': anode }]], { RAIL: 3 }), (d) => {
+        d.board.outline = rectOutline(0, 0, 60, 40, 0);
+        syncBoard(d);
+        Object.assign(d.board.components.find((c) => c.ref === 'J1')!, { x: 5, y: 20 });
+        Object.assign(d.board.components.find((c) => c.ref === 'D1')!, { x: 30, y: 20 });
+      });
+      const end = (label: string) => copperItems(p).find((i) => i.label === label)!;
+      const a = end('J1.1'), b = end(`D1.${cathode === 'RAIL' ? 1 : 2}`);
+      const q = produce(p, (d) => void d.board.tracks.push({ id: 'thin', net: 'RAIL', layer: 'F.Cu', width: 0.2, x1: a.x, y1: a.y, x2: b.x, y2: b.y }));
+      return boardHeat(q, copperItems(q)).filter((v) => v.code === 'track-current').map((v) => v.message);
+    };
+    // A diode that takes the rail on to something: its 3 A go this way, and 0.2 mm is not enough.
+    expect(thin('D_Schottky', 'SS34', 'NEXT', 'RAIL')[0]).toMatch(/RAIL carries up to 3 A, and the widest way from \S+ to \S+ goes through track only 0\.20 mm wide/);
+    // A Zener from the rail to a gate takes nothing of it: 0.2 mm to it is plenty.
+    expect(thin('D_Zener', 'BZT52C12S 12V', 'RAIL', 'GATE')).toEqual([]);
+    expect(thin('D', 'SMAJ15A', 'RAIL', 'OTHER')).toEqual([]);
+    // Nor an ordinary diode whose anode is on a signal: nothing can come out of that into the rail.
+    expect(thin('D', '1N4148W', 'RAIL', 'SIGNAL')).toEqual([]);
   });
 
   it('takes the widest of several ways, and the narrowest place on it', () => {

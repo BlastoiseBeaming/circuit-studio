@@ -112,12 +112,17 @@ export class Bridge {
     t.waiting = null;
   }
 
-  /** A page says what came of a call. False when nobody was waiting for that any more. */
-  result(tab: string, id: string, outcome: Outcome): boolean {
+  /**
+   * A page says what came of a call, and what project it shows now (a tool may have started a new one: whoever
+   * called has to find that name here at once, not when the page next asks for work). False when nobody was
+   * waiting for that any more.
+   */
+  result(tab: string, id: string, outcome: Outcome, project?: string): boolean {
     const t = this.tabs.get(tab);
     if (t) {
       t.busy = false;
       t.seen = this.now();
+      if (project) t.project = project;
     }
     const p = this.pending.get(id);
     if (!p || p.tab !== tab) return false;
@@ -195,7 +200,7 @@ export async function handleBridge(bridge: Bridge, token: string, req: IncomingM
       const b = (await body(req)) as Record<string, unknown> | null;
       const tab = text(b?.tab);
       if (!/^[\w-]{4,40}$/.test(tab)) return send(400, { error: 'which tab?' });
-      if (path === '/result') return send(200, { taken: bridge.result(tab, text(b?.id), { content: text(b?.content), isError: !!b?.isError }) });
+      if (path === '/result') return send(200, { taken: bridge.result(tab, text(b?.id), { content: text(b?.content), isError: !!b?.isError }, text(b?.project).slice(0, 200) || undefined) });
       res.on('close', () => {
         if (!res.writableEnded) bridge.hungUp(tab);
       });

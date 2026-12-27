@@ -22,8 +22,15 @@ const port = Number(process.env.CIRCUIT_STUDIO_PORT) || 5173;
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const NOT_RUNNING = `Circuit Studio is not running on this computer (nothing answers on port ${port}). Ask the person to start it with its desktop icon, or start.cmd in its folder, and to leave its browser tab open. Then try again.`;
 
-/** The tab the tools work in, once one was chosen with use_project. */
+/**
+ * The tab the tools work in, and the project it showed then: the tab they were first used in, or
+ * that app_status named, or that use_project chose. They stay there whichever tab the person
+ * looks at afterwards: an assistant in the middle of a job must not find itself in another
+ * project because a second tab was opened (which is what happened, when the tools went to the
+ * tab used last on every call).
+ */
 let chosen = null;
+let project = null;
 
 /** The word the app's server wrote down when it started; only programs on this computer can read it. */
 function token() {
@@ -75,14 +82,23 @@ async function status() {
   const r = await ask('GET', '/status');
   if (r.status !== 200 || r.value?.app !== 'circuit-studio') return said(trouble(r), true);
   const tabs = r.value.tabs ?? [];
-  if (!tabs.length) return said(`Circuit Studio is running, but no tab of it is open in a browser. Ask the person to open http://127.0.0.1:${port}/ and try again.`, true);
-  if (chosen && !tabs.some((t) => t.tab === chosen)) chosen = null;
-  const working = chosen ?? tabs[0].tab;
+  if (!tabs.length) return said(NO_TAB, true);
+  if (chosen && !tabs.some((t) => t.tab === chosen)) chosen = reopened(tabs)?.tab ?? null;
+  // What is said here stays true: the tools are in this tab from now on.
+  const working = tabs.find((t) => t.tab === chosen) ?? tabs[0];
+  chosen = working.tab;
+  project = working.project;
   return said(JSON.stringify({
     running: true,
-    open_projects: tabs.map((t) => ({ name: t.project, last_used: when(t.active), ...(t.busy ? { busy: true } : {}), ...(t.tab === working ? { tools_work_here: true } : {}) })),
-    note: tabs.length > 1 ? 'More than one tab is open. The tools work in the one marked; use_project chooses another.' : 'The tools work on this project. get_design shows what is in it.',
+    open_projects: tabs.map((t) => ({ name: t.project, last_used: when(t.active), ...(t.busy ? { busy: true } : {}), ...(t.tab === working.tab ? { tools_work_here: true } : {}) })),
+    note: tabs.length > 1 ? 'More than one tab is open. The tools work in the one marked and stay there, whichever tab the person uses; use_project chooses another.' : 'The tools work on this project. get_design shows what is in it.',
   }));
+}
+
+/** The tab the tools were in is gone. If exactly one open tab shows the project it showed, that is it again (the page was loaded anew). */
+function reopened(tabs) {
+  const same = tabs.filter((t) => project !== null && t.project === project);
+  return same.length === 1 ? same[0] : null;
 }
 
 async function useProject(input) {
@@ -93,22 +109,60 @@ async function useProject(input) {
   const hit = tabs.find((t) => t.project === name) ?? tabs.find((t) => t.project.toLowerCase() === name.toLowerCase());
   if (!hit) return said(`No open tab shows a project called "${name}". Open: ${tabs.map((t) => `"${t.project}"`).join(', ') || 'none'}.`, true);
   chosen = hit.tab;
+  project = hit.project;
   return said(JSON.stringify({ working_on: hit.project }));
+}
+
+const NO_TAB = `Circuit Studio is running, but no tab of it is open in a browser. Ask the person to open http://127.0.0.1:${port}/ and try again.`;
+
+/**
+ * The tab a tool is to run in now, or what to say instead when it must not run: asked before
+ * every call, so that nothing is done in a project the assistant was not working on.
+ */
+async function where() {
+  const r = await ask('GET', '/status');
+  if (r.status !== 200 || r.value?.app !== 'circuit-studio') return { stop: said(trouble(r), true) };
+  const tabs = r.value.tabs ?? [];
+  if (!tabs.length) return { stop: said(NO_TAB, true) };
+  // The first tool goes to the tab the person used last, and that is where the tools then are.
+  if (!chosen) return { tab: tabs[0] };
+  // The same project in one other tab is the page loaded anew: the tools go on there.
+  const tab = tabs.find((t) => t.tab === chosen) ?? reopened(tabs);
+  const open = (but) => tabs.filter((t) => t !== but).map((t) => `"${t.project}"`).join(', ');
+  if (!tab) {
+    const was = project;
+    chosen = null;
+    project = null;
+    return { stop: said(`Nothing was done: the tab these tools were working in${was ? ` ("${was}")` : ''} has been closed. Open now: ${open()}. Call use_project to go on in one of them.`, true) };
+  }
+  if (project !== null && tab.project !== project) {
+    // The person opened another project in that tab, or gave this one another name: which, cannot be told from here.
+    const others = open(tab);
+    return { stop: said(`Nothing was done: the tab these tools were working in now shows "${tab.project}"; it showed "${project}" before. Call use_project with "${tab.project}" to go on in it${others ? `, or with another open project (${others})` : ''}.`, true) };
+  }
+  return { tab };
 }
 
 async function callTool(name, input) {
   if (!tools.some((t) => t.name === name)) return said(`Unknown tool "${name}".`, true);
   if (name === 'app_status') return status();
   if (name === 'use_project') return useProject(input);
-  let r = await ask('POST', '/call', { tool: name, input: input ?? {}, ...(chosen ? { tab: chosen } : {}) });
-  if (r.status === 409 && chosen) {
-    // The chosen tab was closed: go on in the one that is used now, and say so.
-    chosen = null;
-    r = await ask('POST', '/call', { tool: name, input: input ?? {} });
-    if (r.status === 200) return said(`${r.value.content}\n(The tab chosen with use_project was closed; this ran in the tab that is open now.)`, !!r.value.isError);
-  }
-  if (r.status === 409) return said(`Circuit Studio is running, but no tab of it is open in a browser. Ask the person to open http://127.0.0.1:${port}/ and try again.`, true);
+  const at = await where();
+  if (at.stop) return at.stop;
+  chosen = at.tab.tab;
+  project = at.tab.project;
+  const r = await ask('POST', '/call', { tool: name, input: input ?? {}, tab: chosen });
+  if (r.status === 409) return said('Nothing was done: the tab these tools were working in was closed just now. Try again.', true);
   if (r.status !== 200 || typeof r.value?.content !== 'string') return said(trouble(r), true);
+  if (name === 'new_project' && !r.value.isError) {
+    // The tab shows the new project now, by the tools' own doing.
+    try {
+      const made = JSON.parse(r.value.content).project;
+      if (typeof made === 'string') project = made;
+    } catch {
+      project = null;
+    }
+  }
   return said(r.value.content, !!r.value.isError);
 }
 

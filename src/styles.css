@@ -198,6 +198,7 @@ textarea.input { resize: vertical; min-height: 60px; }
 .check-row .icon { margin-top: 2px; }
 .check-row.error .icon { color: var(--err); }
 .check-row.warning .icon { color: var(--warn); }
+.check-row.open .icon { color: var(--warn); }
 .all-clear { display: flex; align-items: center; gap: 10px; color: var(--ok); padding: 14px 4px; }
 
 /* ---------------------------------------------------------- editor */

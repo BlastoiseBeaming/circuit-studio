@@ -348,6 +348,33 @@ describe('board tools', () => {
     expect(await fails('set_design_rules', { via_drill: 0.1 })).toMatch(/via_drill/);
   });
 
+  it('set how many copper layers the board has, and do not drop layers that still hold copper', async () => {
+    expect(doc.get().board.copperLayers).toBe(2);
+    // Nothing said about layers leaves them as they are.
+    expect(await call<{ copper_layers: number; layers?: string }>('set_design_rules', { clearance: 0.2 })).toMatchObject({ copper_layers: 2 });
+    const four = await call<{ copper_layers: number; layers?: string }>('set_design_rules', { copper_layers: 4 });
+    expect(four.copper_layers).toBe(4);
+    expect(four.layers).toMatch(/^F\.Cu, In1\.Cu, In2\.Cu, B\.Cu\./);
+    expect(doc.get().board.copperLayers).toBe(4);
+    // The other rules stay as they were, and it is one step to undo.
+    expect(doc.get().board.rules).toMatchObject({ clearance: 0.2, trackWidth: 0.25 });
+    expect(await fails('set_design_rules', { copper_layers: 3 })).toMatch(/copper_layers.*2.*4/);
+    expect(await fails('set_design_rules', { copper_layers: 6 })).toMatch(/copper_layers.*2.*4/);
+    expect(doc.get().board.copperLayers).toBe(4);
+    // With copper on an inner layer the board cannot go back to two layers.
+    doc.update((d) => void d.board.zones.push({ id: 'plane', net: 'GND', layer: 'In1.Cu', pts: [0, 0, 20, 0, 20, 20, 0, 20] }));
+    expect(await fails('set_design_rules', { copper_layers: 2 })).toBe('There is copper on the inner layers (1 pour). Take it away first (clear_routing, remove_copper_pour), or keep four layers.');
+    doc.update((d) => void d.board.tracks.push({ id: 'inner', net: 'GND', layer: 'In2.Cu', width: 0.25, x1: 1, y1: 1, x2: 5, y2: 1 }));
+    expect(await fails('set_design_rules', { copper_layers: 2 })).toMatch(/^There is copper on the inner layers \(1 piece of track and 1 pour\)/);
+    expect(doc.get().board.copperLayers).toBe(4);
+    doc.update((d) => {
+      d.board.tracks = [];
+      d.board.zones = [];
+    });
+    expect(await call<{ copper_layers: number; layers?: string }>('set_design_rules', { copper_layers: 2 })).toMatchObject({ copper_layers: 2, layers: 'F.Cu, B.Cu' });
+    expect(doc.get().board.copperLayers).toBe(2);
+  });
+
   it('refuse bad requests in words, changing nothing', async () => {
     expect(await fails('auto_place')).toMatch(/update_board/);
     expect(await fails('autoroute')).toMatch(/update_board/);

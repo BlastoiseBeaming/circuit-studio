@@ -9,7 +9,9 @@ export function ChecksPanel() {
   const drc = useUi((s) => s.drc);
   const isSch = view === 'schematic';
   const list = isSch ? erc : drc;
-  const errors = list.filter((v) => v.severity === 'error');
+  // Connections still to route are work left to do, not mistakes: listed and counted by themselves.
+  const open = list.filter((v) => v.code === 'unrouted');
+  const errors = list.filter((v) => v.severity === 'error' && v.code !== 'unrouted');
   const warnings = list.filter((v) => v.severity === 'warning');
   const go = (v: Violation) => {
     const patch: Parameters<typeof ui.patch>[0] = { selection: v.ids ?? [] };
@@ -18,8 +20,8 @@ export function ChecksPanel() {
     ui.patch(patch);
   };
   const row = (v: Violation, i: number) => (
-    <button key={i} className={`check-row ${v.severity}`} onClick={() => go(v)} title="Show on canvas">
-      <Icon name={v.severity === 'error' ? 'close' : 'warn'} size={14} />
+    <button key={`${v.code}${i}`} className={`check-row ${v.code === 'unrouted' ? 'open' : v.severity}`} onClick={() => go(v)} title="Show on canvas">
+      <Icon name={v.code === 'unrouted' ? 'route' : v.severity === 'error' ? 'close' : 'warn'} size={14} />
       <span>{v.message}</span>
     </button>
   );
@@ -28,6 +30,7 @@ export function ChecksPanel() {
       <div className="props-head">{isSch ? 'Electrical rule check' : 'Design rule check'}</div>
       <div className="check-summary">
         <span className={errors.length ? 'badge error' : 'badge ok'}>{errors.length} error{errors.length === 1 ? '' : 's'}</span>
+        {open.length > 0 && <span className="badge warn">{open.length} to route</span>}
         <span className={warnings.length ? 'badge warn' : 'badge ok'}>{warnings.length} warning{warnings.length === 1 ? '' : 's'}</span>
       </div>
       {list.length === 0 && (
@@ -38,6 +41,7 @@ export function ChecksPanel() {
       )}
       <div className="check-list">
         {errors.map(row)}
+        {open.map(row)}
         {warnings.map(row)}
       </div>
       <p className="muted small">Checks run automatically as you edit. Click a line to jump to it.</p>

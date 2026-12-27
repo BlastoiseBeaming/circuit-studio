@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { produce } from 'immer';
+import ClipperLib from 'clipper-lib';
 import type { Project, Zone } from './types';
 import { sampleProject } from './sample';
 import { newProject } from './project';
 import { analyzeConnectivity, copperItems } from './board';
 import { runDrc } from './drc';
-import { pointInFill, withZoneFills, zoneFills, zoneMinWidth } from './zones';
+import { fillWhole, fillWork, pointInFill, withZoneFills, type ZoneFill, zoneFills, zoneMinWidth } from './zones';
 import { pointPolyEdgeDist, polyArea, rectOutline } from './geom';
 import { primOutline } from './shapes';
+import { findFootprint } from '../library';
 
 const withPlane = (layer: 'F.Cu' | 'B.Cu', net = 'GND') =>
   produce(sampleProject(), (d) => {
@@ -234,3 +236,200 @@ describe('copper pours', () => {
     });
   });
 });
+
+// A fill is worked out in squares of the board and each square is remembered (see the head of zones.ts). What that
+// must not change: the copper. `fillWhole` works the same fill out for the whole board at once.
+describe('a fill worked out in squares', () => {
+  /** How much copper two fills do not share, mm2. */
+  const differs = (a: ZoneFill, b: ZoneFill): number => {
+    const S = 10000;
+    const paths = (f: ZoneFill) => f.flatMap((poly) => poly.map((ring) => Array.from({ length: ring.length / 2 }, (_, i) => ({ X: Math.round(ring[2 * i] * S), Y: Math.round(ring[2 * i + 1] * S) }))));
+    const c = new ClipperLib.Clipper();
+    c.AddPaths(paths(a), ClipperLib.PolyType.ptSubject, true);
+    c.AddPaths(paths(b), ClipperLib.PolyType.ptClip, true);
+    const out: { X: number; Y: number }[][] = [];
+    c.Execute(ClipperLib.ClipType.ctXor, out, ClipperLib.PolyFillType.pftEvenOdd, ClipperLib.PolyFillType.pftEvenOdd);
+    return out.reduce((n, q) => n + Math.abs(polyArea(q.flatMap((pt) => [pt.X / S, pt.Y / S]))), 0);
+  };
+  const copperOf = (f: ZoneFill): number => f.reduce((n, poly) => n + poly.reduce((m, ring, i) => m + (i ? -1 : 1) * Math.abs(polyArea(ring)), 0), 0);
+  /** The squares give the copper of the whole: the same areas with the same holes, to a hair. */
+  const sameAsWhole = (p: Project): void => {
+    const squares = zoneFills(p), whole = fillWhole(p);
+    for (const z of p.board.zones) {
+      const a = squares.get(z.id)!, b = whole.get(z.id)!;
+      expect(a.length, `${z.id}: areas`).toBe(b.length);
+      expect(a.reduce((n, poly) => n + poly.length, 0), `${z.id}: holes`).toBe(b.reduce((n, poly) => n + poly.length, 0));
+      // Less than a fiftieth of a square millimetre in a fill of thousands: the rounding of arcs where squares meet. One spoke is five times that.
+      expect(differs(a, b), `${z.id}: copper not shared`).toBeLessThan(0.02);
+      expect(copperOf(b), z.id).toBeGreaterThan(50);
+    }
+  };
+  const made = <T,>(f: () => T): { out: T; squares: number; made: number } => {
+    fillWork.squares = fillWork.made = 0;
+    const out = f();
+    return { out, squares: fillWork.squares, made: fillWork.made };
+  };
+
+  /**
+   * A board of 64 x 48 mm, crowded enough that every square has something in it: rows of resistors, tracks on both
+   * sides, vias, a row of through-hole ground pins that get spokes (one of them on the corner of four squares), ground
+   * on both sides and a smaller supply pour inside the one on top.
+   */
+  const crowded = (): Project =>
+    produce(newProject('crowded'), (d) => {
+      d.board.outline = rectOutline(0, 0, 64, 48, 2);
+      let seed = 7;
+      const rnd = (): number => (seed = (seed * 16807) % 2147483647) / 2147483647;
+      let n = 0;
+      for (let x = 4; x < 62; x += 5) {
+        for (let y = 5; y < 34; y += 4) {
+          n++;
+          d.board.components.push({ id: `r${n}`, ref: `R${n}`, value: '1k', footprintId: 'R_0603', x: x + rnd(), y: y + rnd(), rot: n % 3 === 0 ? 90 : 0, side: n % 4 === 0 ? 'bottom' : 'top', padNets: { 1: n % 5 === 0 ? '+5V' : `N${n % 9}`, 2: n % 2 ? 'GND' : `N${(n + 3) % 9}` } });
+        }
+      }
+      // Pin 1 of each header on a multiple of 8 mm both ways: on the corner of four squares.
+      const pin1 = findFootprint(null, 'PinHeader_1x02_P2.54')!.pads[0];
+      for (let i = 0; i < 8; i++) d.board.components.push({ id: `j${i}`, ref: `J${i}`, value: 'pin', footprintId: 'PinHeader_1x02_P2.54', x: 8 + i * 8 - pin1.x, y: 40 - pin1.y, rot: 0, side: 'top', padNets: { 1: 'GND', 2: i % 2 ? '+5V' : 'GND' } });
+      for (let i = 0; i < 60; i++) {
+        const x = 3 + rnd() * 56, y = 4 + rnd() * 38, len = 2 + rnd() * 9, flat = rnd() < 0.5;
+        d.board.tracks.push({ id: `t${i}`, net: `N${i % 9}`, layer: i % 2 ? 'B.Cu' : 'F.Cu', width: 0.25, x1: x, y1: y, x2: Math.min(61, x + (flat ? len : 0)), y2: Math.min(45, y + (flat ? 0 : len)) });
+      }
+      for (let i = 0; i < 20; i++) d.board.vias.push({ id: `v${i}`, net: i % 4 === 0 ? 'GND' : `N${i % 9}`, x: 5 + rnd() * 54, y: 5 + rnd() * 38, dia: 0.6, drill: 0.3 });
+      d.board.zones.push(
+        { id: 'top', net: 'GND', layer: 'F.Cu', pts: [-2, -2, 66, -2, 66, 50, -2, 50], relief: 'all' },
+        { id: 'supply', net: '+5V', layer: 'F.Cu', pts: [20, 30, 50, 30, 50, 46, 20, 46] },
+        { id: 'back', net: 'GND', layer: 'B.Cu', pts: [-2, -2, 66, -2, 66, 50, -2, 50] },
+      );
+    });
+
+  it('gives the copper of the whole board worked out at once', () => {
+    const p = crowded();
+    const first = made(() => zoneFills(p));
+    // Enough squares for it to mean something, all of them new.
+    expect(first.squares).toBeGreaterThan(100);
+    expect(first.made).toBe(first.squares);
+    expect(first.out.get('top')!.length).toBeGreaterThan(0);
+    expect(first.out.get('supply')!.length).toBeGreaterThan(0);
+    // A pin on the corner of four squares has its spokes all the same: J1 stands at (16, 40).
+    const j1 = copperItems(p).find((it) => it.label === 'J1.1')!;
+    expect([j1.x, j1.y, j1.net]).toEqual([16, 40, 'GND']);
+    sameAsWhole(p);
+    // And for the small boards of the tests above.
+    sameAsWhole(withPlane('B.Cu'));
+    sameAsWhole(withPlane('F.Cu'));
+  });
+
+  it('makes again only the squares a new track lies in', () => {
+    const p = crowded();
+    zoneFills(p);
+    const q = produce(p, (d) => void d.board.tracks.push({ id: 'new', net: 'N1', layer: 'F.Cu', width: 0.25, x1: 30.3, y1: 22.2, x2: 33.1, y2: 22.2 }));
+    const again = made(() => zoneFills(q));
+    expect(again.made).toBeGreaterThan(0);
+    // The track lies in one square or two; with their neighbours that are within reach, a handful of the 48 on top.
+    expect(again.made).toBeLessThanOrEqual(6);
+    // The pour on the other side has nothing to do with it: its fill is the one it was.
+    expect(again.out.get('back')).toBe(zoneFills(p).get('back'));
+    expect(again.out.get('top')).not.toBe(zoneFills(p).get('top'));
+    sameAsWhole(q);
+    // The track is kept clear of: its middle was in the copper, now it is not.
+    expect(pointInFill(zoneFills(p).get('top')!, 31.7, 22.2)).toBeGreaterThanOrEqual(0);
+    expect(pointInFill(again.out.get('top')!, 31.7, 22.2)).toBe(-1);
+  });
+
+  it('makes the squares round a via again on every layer, and all of them when a rule changes', () => {
+    const p = crowded();
+    zoneFills(p);
+    const via = produce(p, (d) => void d.board.vias.push({ id: 'new', net: 'N2', x: 44.4, y: 12.3, dia: 0.6, drill: 0.3 }));
+    const again = made(() => zoneFills(via));
+    expect(again.made).toBeGreaterThanOrEqual(2);
+    expect(again.made).toBeLessThanOrEqual(8);
+    expect(again.out.get('back')).not.toBe(zoneFills(p).get('back'));
+    sameAsWhole(via);
+    const wider = produce(via, (d) => void (d.board.rules.clearance = 0.3));
+    const all = made(() => zoneFills(wider));
+    expect(all.made).toBe(all.squares);
+    sameAsWhole(wider);
+  });
+
+  it('finds the fill it made for a board again in a copy of that board', () => {
+    const p = crowded();
+    const first = zoneFills(p);
+    // As a worker gets it: none of the objects is the same, everything in them is.
+    const copy = made(() => zoneFills(structuredClone(p)));
+    expect(copy.made).toBe(0);
+    for (const z of p.board.zones) expect(copy.out.get(z.id), z.id).toBe(first.get(z.id));
+  });
+
+  it('gives way to a smaller pour of another net the same, and follows it when it changes', () => {
+    const p = crowded();
+    sameAsWhole(p);
+    const top = zoneFills(p).get('top')!;
+    // Inside the supply pour the ground on top has no copper: a point of the supply's copper is not in the ground's.
+    const [x, y] = zoneFills(p).get('supply')![0][0];
+    expect(pointInFill(top, x + 0.3, y + 0.3) < 0 || pointInFill(zoneFills(p).get('supply')!, x + 0.3, y + 0.3) < 0).toBe(true);
+    const moved = produce(p, (d) => void (d.board.zones.find((z) => z.id === 'supply')!.pts = [10, 30, 40, 30, 40, 46, 10, 46]));
+    const again = made(() => zoneFills(moved));
+    expect(again.out.get('top')).not.toBe(top);
+    expect(again.out.get('back')).toBe(zoneFills(p).get('back'));
+    sameAsWhole(moved);
+  });
+
+  // A square, and a fill, are remembered by what they were made from. Whatever is left out of that goes unnoticed
+  // when it changes, and a fill that is no longer true is kept: each of these was once left out on purpose.
+  /** A board of 40 x 30 with ground poured over the front, fed by a via near the top left. */
+  const plain = (more: (d: Project) => void = () => {}): Project =>
+    produce(newProject('plain'), (d) => {
+      d.board.outline = rectOutline(0, 0, 40, 30, 0);
+      d.board.zones.push({ id: 'gnd', net: 'GND', layer: 'F.Cu', pts: [-2, -2, 42, -2, 42, 32, -2, 32] });
+      d.board.vias.push({ id: 'feed', net: 'GND', x: 5, y: 5, dia: 0.6, drill: 0.3 });
+      more(d);
+    });
+  const copperAt = (p: Project, x: number, y: number): boolean => pointInFill(zoneFills(p).get('gnd')!, x, y) >= 0;
+
+  it('notices when the net of something changes, though it lies where it lay', () => {
+    const p = plain((d) => void d.board.tracks.push({ id: 'sig', net: 'A', layer: 'F.Cu', width: 0.25, x1: 10, y1: 8, x2: 30, y2: 8 }));
+    expect(copperAt(p, 20, 8)).toBe(false);
+    // The same track on the pour's own net is part of the pour.
+    const own = produce(p, (d) => void (d.board.tracks[0].net = 'GND'));
+    expect(copperAt(own, 20, 8)).toBe(true);
+    sameAsWhole(own);
+    // And back.
+    expect(copperAt(produce(own, (d) => void (d.board.tracks[0].net = 'B')), 20, 8)).toBe(false);
+  });
+
+  it('notices when something gets wider, though its middle stays', () => {
+    const p = plain((d) => void d.board.tracks.push({ id: 'sig', net: 'A', layer: 'F.Cu', width: 0.25, x1: 10, y1: 8, x2: 30, y2: 8 }));
+    // 0.6 mm from the middle of a track of 0.25: beyond its edge and the clearance of 0.2.
+    expect(copperAt(p, 20, 8.6)).toBe(true);
+    const wide = produce(p, (d) => void (d.board.tracks[0].width = 2));
+    expect(copperAt(wide, 20, 8.6)).toBe(false);
+    expect(copperAt(wide, 20, 9.4)).toBe(true);
+    sameAsWhole(wide);
+  });
+
+  it('notices when an island of copper gets something of its own net, and is fed', () => {
+    // A track of another net from edge to edge cuts the pour in two; only the upper half has anything of ground in it.
+    const cut = plain((d) => void d.board.tracks.push({ id: 'wall', net: 'A', layer: 'F.Cu', width: 0.5, x1: -5, y1: 15, x2: 45, y2: 15 }));
+    expect(zoneFills(cut).get('gnd')!.length).toBe(1);
+    expect([copperAt(cut, 20, 5), copperAt(cut, 20, 25)]).toEqual([true, false]);
+    // A ground via in the lower half: not a thing the copper keeps clear of, so no square changes, but the island lives.
+    const fed = produce(cut, (d) => void d.board.vias.push({ id: 'second', net: 'GND', x: 30, y: 25, dia: 0.6, drill: 0.3 }));
+    const again = made(() => zoneFills(fed));
+    expect(again.made).toBe(0);
+    expect(again.out.get('gnd')!.length).toBe(2);
+    expect([copperAt(fed, 20, 5), copperAt(fed, 20, 25)]).toEqual([true, true]);
+    sameAsWhole(fed);
+    // Taken away again, the island is dead again.
+    expect(zoneFills(produce(fed, (d) => void d.board.vias.pop())).get('gnd')!.length).toBe(1);
+  });
+
+  it('keeps clear of a hole that is not plated, by the edge clearance', () => {
+    // A mounting hole of 3.2 mm at (30, 20): copper no nearer than 0.3 mm to its edge, which is 1.9 mm from its middle.
+    const p = plain((d) => void d.board.components.push({ id: 'h', ref: 'H1', value: 'M3', footprintId: 'MountingHole_3.2mm_M3', x: 30, y: 20, rot: 0, side: 'top', padNets: {} }));
+    expect(p.board.rules.edgeClearance).toBe(0.3);
+    expect([copperAt(p, 30, 20), copperAt(p, 31.75, 20), copperAt(p, 30, 18.2), copperAt(p, 32.2, 20), copperAt(p, 30, 17.8)]).toEqual([false, false, false, true, true]);
+    expect(copperAt(plain(), 30, 20)).toBe(true);
+    sameAsWhole(p);
+  });
+});
+

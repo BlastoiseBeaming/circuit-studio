@@ -15,7 +15,7 @@ export const OUTSIDE_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'use_project',
-    description: 'Choose which open project the tools work on, by name, when more than one tab of Circuit Studio is open. Without it they work on the tab the person looked at last.',
+    description: 'Choose which open project the tools work on, by name, when more than one tab of Circuit Studio is open. Without it they stay on the project they were first used on (the one the person looked at last at that moment), whichever tab is used afterwards.',
     input_schema: obj({ name: str('Name of the project, as app_status lists it') }, ['name']),
   },
   {
@@ -51,7 +51,7 @@ Schematic
 - When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.
 
 Board, only when asked for one
-1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports. Never present a board with open connections as finished.
+1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports. Connections left open: autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished.
 
 Honesty
 - What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.

@@ -120,6 +120,26 @@ describe('calls and pages', () => {
   });
 });
 
+describe('the name of a tab\'s project', () => {
+  it('is what the page said last, also when it says so with the result of a call', async () => {
+    const bridge = new Bridge();
+    const asked = bridge.next('tab-1', 'Supply', 1000);
+    const called = bridge.call('new_project', { name: 'Supply two' });
+    const call = (await asked)!;
+    expect(bridge.list()[0].project).toBe('Supply');
+    // The tool started a new project: the name comes with the answer, before the page asks for work again.
+    expect(bridge.result('tab-1', call.id, { content: 'made', isError: false }, 'Supply two')).toBe(true);
+    expect(await called).toEqual({ content: 'made', isError: false });
+    expect(bridge.list()[0].project).toBe('Supply two');
+    // An answer that names no project changes nothing.
+    const again = bridge.next('tab-1', 'Supply two', 1000);
+    const second = bridge.call('get_design', {});
+    bridge.result('tab-1', (await again)!.id, { content: 'x', isError: false });
+    await second;
+    expect(bridge.list()[0].project).toBe('Supply two');
+  });
+});
+
 describe('who is let in', () => {
   let server: Server, port = 0;
   const bridge = new Bridge();

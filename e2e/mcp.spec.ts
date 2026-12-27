@@ -116,6 +116,30 @@ test('lets an assistant outside the app build a circuit in the open project', as
     expect((await mcp.tool('show_view', { view: 'pcb' })).isError).toBe(false);
     await expect(app.locator('svg.canvas.pcb')).toBeVisible();
     expect(await mcp.tool('show_view', { view: 'kitchen' })).toEqual({ text: expect.stringMatching(/^Invalid input for show_view/), isError: true });
+
+    // A board, and its one connection finished by hand: looked at, drawn round the pads, taken back, then left to the router.
+    type Board = { board: { tracks: { net: string }[] } };
+    expect((await mcp.tool('update_board')).isError).toBe(false);
+    expect((await mcp.tool('set_board_outline', { shape: 'rectangle', width: 30, height: 20 })).isError).toBe(false);
+    expect((await mcp.tool('place_part', { ref: 'R1', x: 8, y: 10 })).isError).toBe(false);
+    expect((await mcp.tool('place_part', { ref: 'D1', x: 20, y: 10 })).isError).toBe(false);
+    const seen = JSON.parse((await mcp.tool('look_at_board', { at: 'R1', radius: 14 })).text) as { pads: { pad: string; net: string; at: [number, number] }[]; picture: { rows: string[]; nets: Record<string, string> }; open_connections: string[] };
+    const of = (ref: string) => seen.pads.filter((q) => q.pad.startsWith(`${ref}.`));
+    const from = of('R1').find((q) => of('D1').some((k) => k.net === q.net))!;
+    const to = of('D1').find((k) => k.net === from.net)!;
+    expect(seen.open_connections).toHaveLength(1);
+    expect(Object.values(seen.picture.nets)).toContain(from.net);
+    // Straight across would run over the other pad of one of the parts, which is refused in words.
+    const across = await mcp.tool('route_track', { net: from.net, layer: 'F.Cu', points: [6, 10, 22, 10] });
+    expect(across).toEqual({ text: expect.stringMatching(/^Not placed, nothing was changed: .* would touch pad /), isError: true });
+    const drawn = JSON.parse((await mcp.tool('route_track', { from: from.pad, to: to.pad, points: [from.at[0], 8, to.at[0], 8] })).text) as { pieces: string[]; open_connections_of_net: { before: number; now: number } };
+    expect(drawn.open_connections_of_net).toEqual({ before: 1, now: 0 });
+    expect((await project(app) as unknown as Board).board.tracks).toHaveLength(3);
+    expect(JSON.parse((await mcp.tool('undo')).text)).toMatchObject({ taken_back: ['route_track'] });
+    expect((await project(app) as unknown as Board).board.tracks).toHaveLength(0);
+    // The router works in its own thread of the page, and keeps what it finds because that is better than nothing.
+    expect(JSON.parse((await mcp.tool('autoroute', { again: true, seed: 2 })).text)).toMatchObject({ kept: 'the new routing', open_connections_before: 1, open_connections: 0 });
+    expect((await project(app) as unknown as Board).board.tracks.every((t) => t.net === from.net)).toBe(true);
     const fresh = await mcp.tool('new_project', { name: `${name} two` });
     expect(JSON.parse(fresh.text)).toMatchObject({ project: `${name} two` });
     await expect(app.locator('.project-name')).toHaveText(`${name} two`);

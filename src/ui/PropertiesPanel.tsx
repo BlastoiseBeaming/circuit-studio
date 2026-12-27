@@ -8,7 +8,7 @@ import { circleOutline, outlineBBox, rectOutline } from '../core/geom';
 import { copperLayers } from '../core/shapes';
 import { heatNote, trackWidthOf } from '../core/heat';
 import { labelAt, placedLabel } from '../core/labels';
-import { zoneFills } from '../core/zones';
+import { useCopper } from '../core/derive';
 import { allFootprints, embedDefs, findFootprint, findSymbol, libraryDevices } from '../library';
 import { moveItems, moveOfPart, moveWithTracks } from '../pcb/follow';
 import { frameOfPart, frameRefs, putInFrame, takeOut } from '../schematic/frames';
@@ -639,7 +639,6 @@ function BoardProps() {
       if (z) fn(z);
     });
     const nets = [...new Set(board.components.flatMap((c) => Object.values(c.padNets)))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    const fill = zoneFills(project).get(zone.id) ?? [];
     return (
       <div className="props">
         <div className="props-head">Copper pour</div>
@@ -666,8 +665,7 @@ function BoardProps() {
             <option value="none">None (solid)</option>
           </select>
         </Field>
-        <div className="stat-row"><span>Copper areas</span><strong>{fill.length}</strong></div>
-        {fill.length === 0 && <p className="muted small">No copper: nothing on net {zone.net || '(none)'} lies inside this pour on {zone.layer}.</p>}
+        <PourCopper zone={zone} />
         <p className="muted small">The copper refills itself whenever parts or tracks move. A pad with no room for at least two spokes is joined solidly.</p>
         <button className="btn small" onClick={() => { doc.update((d) => { d.board.zones = d.board.zones.filter((z) => z.id !== zone.id); }); ui.patch({ selection: [] }); }}>Delete pour</button>
       </div>
@@ -679,6 +677,18 @@ function BoardProps() {
       <div className="muted small">{[comps.length && `${comps.length} components`, tracks.length && `${tracks.length} tracks`, vias.length && `${vias.length} vias`].filter(Boolean).join(', ')}</div>
       <p className="muted small">Drag to move, R to rotate, F to flip to the other side, Del to delete.</p>
     </div>
+  );
+}
+
+/** How much copper a pour has. The fill is worked out in the background (core/derive.ts): until it is known, nothing is said. */
+function PourCopper({ zone }: { zone: Zone }) {
+  const fill = useCopper((c) => (c.board ? c.fills.get(zone.id) : undefined));
+  if (!fill) return <div className="stat-row"><span>Copper areas</span><strong>…</strong></div>;
+  return (
+    <>
+      <div className="stat-row"><span>Copper areas</span><strong>{fill.length}</strong></div>
+      {fill.length === 0 && <p className="muted small">No copper: nothing on net {zone.net || '(none)'} lies inside this pour on {zone.layer}.</p>}
+    </>
   );
 }
 

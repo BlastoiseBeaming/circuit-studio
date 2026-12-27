@@ -1,7 +1,10 @@
 // SVG drawing of placed footprints.
 import { memo } from 'react';
-import type { BoardComponent, BoardLayer, FootprintDef, FpGraphic, Pad } from '../core/types';
+import type { BoardComponent, BoardLayer, CopperLayer, FootprintDef, FpGraphic, Pad, Project, Track, Via, Zone } from '../core/types';
+import type { RatLine } from '../core/board';
 import { rotatePt } from '../core/geom';
+import { fillSvgPath, type ZoneFill } from '../core/zones';
+import { findFootprint } from '../library';
 import { placedGraphics } from '../core/labels';
 import { strokeWidth, textStrokes } from '../core/strokeFont';
 import { LAYER_COLORS, THRU_PAD_COLOR } from './layers';
@@ -71,6 +74,76 @@ export interface FootprintViewProps {
   padText?: boolean;
   dim?: boolean;
 }
+
+/** The fill and the outline of one pour. The path of a fill is long (tens of thousands of points on a big board): made again only when the fill is another. */
+const PourView = memo(function PourView({ zone, fill, selected, lit, color }: { zone: Zone; fill: ZoneFill | undefined; selected: boolean; lit: boolean; color: string }) {
+  return (
+    <g className={`pcb-zone${selected ? ' selected' : ''}${lit ? ' hl' : ''}`}>
+      <path className="pcb-zone-fill" d={fillSvgPath(fill ?? [])} fillRule="evenodd" fill={color} />
+      <polygon className="pcb-zone-outline" points={zone.pts.join(' ')} stroke={color} />
+    </g>
+  );
+});
+
+// The board is drawn by parts that are left alone until what they show changes: moving the pointer, the track
+// being drawn and the view (a transform on the group round them) cost nothing here, however much is on the board.
+// Whoever uses them has to pass the same lists and sets for as long as nothing in them changed.
+
+/** The pours and tracks of one copper layer. */
+export const LayerCopper = memo(function LayerCopper({ layer, active, zones, fills, tracks, selected, highlightNet }: { layer: CopperLayer; active: boolean; zones: Zone[]; fills: Map<string, ZoneFill>; tracks: Track[]; selected: Set<string>; highlightNet: string | null }) {
+  const color = LAYER_COLORS[layer];
+  return (
+    <g className={`pcb-layer${active ? ' active' : ''}`}>
+      {zones.filter((z) => z.layer === layer && !z.keepout).map((z) => (
+        <PourView key={z.id} zone={z} fill={fills.get(z.id)} selected={selected.has(z.id)} lit={!!highlightNet && z.net === highlightNet} color={color} />
+      ))}
+      {tracks.map((t) => (
+        <line
+          key={t.id}
+          className={`pcb-track${selected.has(t.id) ? ' selected' : ''}${highlightNet && t.net === highlightNet ? ' hl' : ''}`}
+          x1={t.x1} y1={t.y1} x2={t.x2} y2={t.y2}
+          stroke={color} strokeWidth={t.width}
+        />
+      ))}
+    </g>
+  );
+});
+
+export const ViaDots = memo(function ViaDots({ vias, selected, highlightNet }: { vias: Via[]; selected: Set<string>; highlightNet: string | null }) {
+  return (
+    <>
+      {vias.map((v) => (
+        <g key={v.id} className={`pcb-via${selected.has(v.id) ? ' selected' : ''}${highlightNet && v.net === highlightNet ? ' hl' : ''}`}>
+          <circle cx={v.x} cy={v.y} r={v.dia / 2} className="pcb-via-ring" />
+          <circle cx={v.x} cy={v.y} r={v.drill / 2} className="pcb-hole" />
+        </g>
+      ))}
+    </>
+  );
+});
+
+/** The connections still open. */
+export const RatLines = memo(function RatLines({ ratsnest, highlightNet }: { ratsnest: RatLine[]; highlightNet: string | null }) {
+  return (
+    <>
+      {ratsnest.map((r, i) => (
+        <line key={i} className={`pcb-rat${highlightNet && r.net === highlightNet ? ' hl' : ''}`} x1={r.x1} y1={r.y1} x2={r.x2} y2={r.y2} />
+      ))}
+    </>
+  );
+});
+
+/** Every part on the board. */
+export const Footprints = memo(function Footprints({ components, footprints, selected, highlightNet, hidden, padText }: { components: BoardComponent[]; footprints: Project['footprints']; selected: Set<string>; highlightNet: string | null; hidden: Set<BoardLayer>; padText: boolean }) {
+  const from = { footprints };
+  return (
+    <>
+      {components.map((c) => (
+        <FootprintView key={c.id} comp={c} fp={findFootprint(from, c.footprintId)} selected={selected.has(c.id)} highlightNet={highlightNet} hidden={hidden} padText={padText} />
+      ))}
+    </>
+  );
+});
 
 export const FootprintView = memo(function FootprintView({ comp, fp, selected, highlightNet, hidden, padText, dim }: FootprintViewProps) {
   const bottom = comp.side === 'bottom';

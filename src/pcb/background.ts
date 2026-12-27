@@ -35,8 +35,8 @@ function inWorker<T>(job: LayoutJob, signal: AbortSignal | undefined, onBetter: 
 /** Route in the background. Stopping it early returns the best result found so far. */
 export async function routeInBackground(project: Project, opts: Omit<AutorouteOptions, 'trace' | 'onBetter'> = {}, signal?: AbortSignal): Promise<AutorouteResult> {
   if (typeof Worker === 'undefined') return autoroute(project, opts);
-  let best: AutorouteResult = { tracks: [], vias: [], routed: 0, failed: [], timedOut: true };
-  return inWorker<AutorouteResult>({ kind: 'route', project, opts }, signal, (r) => { best = r; }, () => ({ ...best, timedOut: true }));
+  let best: AutorouteResult = { tracks: [], vias: [], routed: 0, failed: [], timedOut: true, byClock: true };
+  return inWorker<AutorouteResult>({ kind: 'route', project, opts }, signal, (r) => { best = r; }, () => ({ ...best, timedOut: true, byClock: true }));
 }
 
 /** Arrange and wire a schematic sheet. Null when there is nothing to arrange. */

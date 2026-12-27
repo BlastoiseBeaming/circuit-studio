@@ -51,7 +51,9 @@ async function listen(): Promise<void> {
       out = { content: `${call.tool} failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
     }
     try {
-      await post('result', { tab: TAB, id: call.id, ...out });
+      // With the name the project has now: a tool may have started a new one.
+      told = { ...told, project: doc.get().name };
+      await post('result', { tab: TAB, id: call.id, project: told.project, ...out });
     } catch {
       // Nobody to tell: whoever asked gives up by itself.
     }
