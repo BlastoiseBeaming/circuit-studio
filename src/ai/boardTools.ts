@@ -13,9 +13,11 @@ import { applyLabels, tidyLabels } from '../core/labels';
 import { planeLayers, zoneFills } from '../core/zones';
 import { doc } from '../core/store';
 import { uid } from '../core/ids';
-import { findFootprint } from '../library';
+import { findFootprint, findSymbol } from '../library';
 import { isGroundNetName } from '../core/build';
 import { schematicHeat } from '../core/heat';
+import { acceptWarnings, bringBack, warningName } from '../core/accept';
+import { copperOf } from '../core/ampacity';
 import { keepoutAreas } from '../core/keepout';
 import { moveOfPart, moveWithTracks } from '../pcb/follow';
 import { applyPlacement, type Edge, edgeSpots, isOnBoard, opensOntoBoard, suggestBoardSize } from '../pcb/autoplace';
@@ -85,13 +87,15 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'set_design_rules',
-    description: 'Change the board-wide design rules: clearance between copper of different nets, default track width, via size, and how many copper layers the board has. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias, two layers) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Four layers add In1.Cu and In2.Cu inside the board, usually poured as ground and supply. Set the rules before routing.',
+    description: 'Change the board-wide design rules: clearance between copper of different nets, default track width, via size, how many copper layers the board has, and how thick their copper is. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias, two layers, 1 oz copper outside and 0.5 oz inside) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Four layers add In1.Cu and In2.Cu inside the board, usually poured as ground and supply. Set the rules before routing. The copper thickness is what the board will be ordered with: it decides how much current a track is good for, so do not raise it to make a warning go away unless the person orders it that way.',
     input_schema: obj({
       clearance: num('Minimum gap between copper of different nets, mm'),
       track_width: num('Default track width, mm'),
       via_diameter: num('Via pad diameter, mm'),
       via_drill: num('Via hole diameter, mm'),
       copper_layers: { type: 'number', enum: [2, 4], description: 'Number of copper layers: 2 (F.Cu, B.Cu) or 4 (with In1.Cu and In2.Cu between them)' },
+      copper_oz: num('Finished copper of the outside layers in ounces: 1 is usual (0.035 mm), 2 for high currents'),
+      inner_copper_oz: num('Copper of the layers inside a four-layer board in ounces: 0.5 is what is made unless 1 or 2 is ordered'),
     }),
   },
   {
@@ -109,6 +113,14 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
       nets: { type: 'array', items: { type: 'string' }, description: 'Net names, e.g. ["+3V3"]' },
       amps: num('Largest current in amps'),
     }, ['nets', 'amps']),
+  },
+  {
+    name: 'set_pin_use',
+    description: 'Say what a pin on a supply net is for, where the check cannot tell by itself: "sense" for a pin that only measures or takes next to nothing (the input of a current-sense amplifier, a feedback or enable pin, a header pin that only passes a voltage on for reference), so that no wide copper has to lead to it; "power" for a pin of a chip or module that the whole current of its net goes through; "auto" takes a mark back. check_board judges the copper of supply nets by it (its track-current warnings name the parts it took the current to go through). Use it when such a warning names a pin that carries no real current, or when one that does is not judged. Connectors, fuses, beads, coils, measuring resistors, power transistors and the power pins of regulators are known without being told.',
+    input_schema: obj({
+      pins: { type: 'array', items: { type: 'string' }, description: 'Pins as REF.PIN by pin number, e.g. ["U5.3", "U5.4"]' },
+      use: { type: 'string', enum: ['sense', 'power', 'auto'], description: 'sense: only measures. power: carries its net\'s current. auto: let the check work it out again' },
+    }, ['pins', 'use']),
   },
   {
     name: 'add_copper_pour',
@@ -164,8 +176,17 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'check_board',
-    description: 'Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports.',
+    description: 'Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings.',
     input_schema: obj({}),
+  },
+  {
+    name: 'accept_warnings',
+    description: 'Set warnings of check_board aside as looked into and harmless here, with the reason: they are then listed apart and no longer counted. Only for a warning you have understood and that does no harm on this board (a via in the pad of a part soldered by hand, a thin track to a pin that turns out to carry next to nothing), never to make a board look finished, and never for something the person should decide: ask them then. Tell the person what you accepted and why. Errors cannot be accepted. A warning comes back by itself when the copper it is about is laid anew. For a pin that only measures, set_pin_use is the better answer: it corrects the cause.',
+    input_schema: obj({
+      warnings: { type: 'array', items: { type: 'string' }, description: 'The names check_board gives in brackets, e.g. ["w1x9k2ab"]' },
+      reason: str('Why they are harmless here, in a sentence the person will read'),
+      bring_back: { type: 'boolean', description: 'True to make accepted warnings count again instead' },
+    }, ['warnings']),
   },
 ];
 
@@ -283,7 +304,7 @@ export const boardHandlers: Record<string, Handler> = {
     return {
       outline: { extent: boxText(bb), width: mm(bb.x2 - bb.x1), height: mm(bb.y2 - bb.y1), corners: b.outline.pts.length, cutouts: b.cutouts.map((c) => boxText(outlineBBox(c))) },
       copper_layers: b.copperLayers,
-      rules: { clearance: b.rules.clearance, track_width: b.rules.trackWidth, edge_clearance: b.rules.edgeClearance, via: `${b.rules.viaDia}/${b.rules.viaDrill}`, net_widths: b.rules.netWidths ?? {}, net_currents_a: b.rules.netCurrents ?? {} },
+      rules: { clearance: b.rules.clearance, track_width: b.rules.trackWidth, edge_clearance: b.rules.edgeClearance, via: `${b.rules.viaDia}/${b.rules.viaDrill}`, net_widths: b.rules.netWidths ?? {}, net_currents_a: b.rules.netCurrents ?? {}, copper_oz: b.copperLayers === 4 ? { outside: copperOf(b.rules).outer, inside: copperOf(b.rules).inner } : { outside: copperOf(b.rules).outer } },
       parts: b.components.map((c) => ({
         ref: c.ref, value: c.value, footprint: c.footprintId, x: mm(c.x), y: mm(c.y), rotation: c.rot, ...(c.side === 'bottom' ? { side: 'bottom' } : {}), box: boxText(boxOf(p, c)),
         ...(isOnBoard(p, c) ? {} : { parked: true }),
@@ -473,6 +494,8 @@ export const boardHandlers: Record<string, Handler> = {
     const rules = doc.get().board.rules;
     const pick = (k: string, now: number): number => (input[k] === undefined ? now : Number(input[k]));
     const next = { clearance: pick('clearance', rules.clearance), trackWidth: pick('track_width', rules.trackWidth), viaDia: pick('via_diameter', rules.viaDia), viaDrill: pick('via_drill', rules.viaDrill) };
+    const copper = { ...(input.copper_oz === undefined ? {} : { copperOz: Number(input.copper_oz) }), ...(input.inner_copper_oz === undefined ? {} : { innerCopperOz: Number(input.inner_copper_oz) }) };
+    if (Object.values(copper).some((oz) => !(oz >= 0.25 && oz <= 6))) throw new ToolError('Copper is ordered in ounces: 0.5, 1 or 2 as a rule, between 0.25 and 6 here.');
     if (!(next.clearance >= 0.1 && next.clearance <= 5)) throw new ToolError('clearance must be between 0.1 and 5 mm.');
     if (!(next.trackWidth >= rules.minTrackWidth && next.trackWidth <= 10)) throw new ToolError(`track_width must be between ${rules.minTrackWidth} mm (the minimum in the design rules) and 10 mm.`);
     if (!(next.viaDrill >= rules.minDrill && next.viaDrill <= 3)) throw new ToolError(`via_drill must be between ${rules.minDrill} and 3 mm.`);
@@ -487,12 +510,13 @@ export const boardHandlers: Record<string, Handler> = {
     }
     if (!((next.viaDia - next.viaDrill) / 2 >= rules.minAnnular - 1e-9)) throw new ToolError(`That via leaves a copper ring of ${mm((next.viaDia - next.viaDrill) / 2)} mm; it needs at least ${rules.minAnnular} mm, so via_diameter of ${mm(next.viaDrill + 2 * rules.minAnnular)} or more.`);
     edit(ctx, (d) => {
-      Object.assign(d.board.rules, next);
+      Object.assign(d.board.rules, next, copper);
       d.board.copperLayers = layers;
     });
-    const laid = doc.get().board.tracks.length;
+    const laid = doc.get().board.tracks.length, cu = copperOf(doc.get().board.rules);
     return {
       clearance: next.clearance, track_width: next.trackWidth, via: `${next.viaDia}/${next.viaDrill}`, copper_layers: layers,
+      copper_oz: layers === 4 ? { outside: cu.outer, inside: cu.inner } : { outside: cu.outer },
       ...(layers !== board.copperLayers ? { layers: layers === 4 ? 'F.Cu, In1.Cu, In2.Cu, B.Cu. The inner layers are usually poured: add_copper_pour with GND on In1.Cu and the main supply on In2.Cu.' : 'F.Cu, B.Cu' } : {}),
       ...(laid ? { note: 'Tracks already laid are unchanged. clear_routing and autoroute to redo them with the new rules.' } : {}),
     };
@@ -510,6 +534,29 @@ export const boardHandlers: Record<string, Handler> = {
     });
     const laid = nets.filter((n) => p.board.tracks.some((t) => t.net === n));
     return { net_widths: doc.get().board.rules.netWidths, ...(laid.length ? { note: `Tracks already laid on ${laid.join(', ')} keep their old width. clear_routing and autoroute to redo them.` } : {}) };
+  },
+
+  set_pin_use(input, ctx) {
+    const pins = strings(input.pins), use = String(input.use), p = doc.get();
+    if (!pins.length) throw new ToolError('Give at least one pin.');
+    if (use !== 'sense' && use !== 'power' && use !== 'auto') throw new ToolError('use is "sense", "power" or "auto".');
+    const where = pins.map((text) => {
+      const dot = text.lastIndexOf('.'), ref = text.slice(0, dot), pin = text.slice(dot + 1);
+      if (dot < 1 || !pin) throw new ToolError(`Write a pin as REF.PIN by its number, like U1.8: "${text}" is not one.`);
+      for (const s of p.sheets) for (const c of s.components) if (c.ref === ref && findSymbol(p, c.symbolId)?.pins.some((k) => k.number === pin)) return { sheet: s.id, id: c.id, pin };
+      throw new ToolError(`There is no pin ${text}. get_pins lists the pin numbers of a part.`);
+    });
+    edit(ctx, (d) => {
+      for (const w of where) {
+        const c = d.sheets.find((s) => s.id === w.sheet)!.components.find((k) => k.id === w.id)!;
+        const all = { ...c.pinUse };
+        if (use === 'auto') delete all[w.pin];
+        else all[w.pin] = use;
+        if (Object.keys(all).length) c.pinUse = all;
+        else delete c.pinUse;
+      }
+    });
+    return { pins, now: use === 'sense' ? 'only measures: no wide copper has to lead there' : use === 'power' ? 'the current of its net goes through it' : 'worked out by the check again' };
   },
 
   set_net_current(input, ctx) {
@@ -697,14 +744,37 @@ export const boardHandlers: Record<string, Handler> = {
     const facing = p.board.components.filter((c) => opensOntoBoard(p, c)).map((c) => inward(p, c.ref));
     const unrouted = v.filter((x) => x.code === 'unrouted').map((x) => x.message.replace(/^Unrouted: /, ''));
     const at = (x: (typeof v)[number]): string => (x.x === undefined ? x.message : `${x.message} (near ${mm(x.x)}, ${mm(x.y ?? 0)})`);
+    // Warnings that were accepted are set aside: they neither count nor stand among the rest.
+    const set = real.filter((x) => x.accepted), open = real.filter((x) => !x.accepted);
     return {
-      ready: !real.length && !facing.length && !unrouted.length && !parked.length && !missing.length,
-      errors: real.filter((x) => x.severity === 'error').slice(0, 40).map(at),
-      warnings: [...facing, ...real.filter((x) => x.severity === 'warning').slice(0, 40).map(at)],
+      ready: !open.length && !facing.length && !unrouted.length && !parked.length && !missing.length,
+      errors: open.filter((x) => x.severity === 'error').slice(0, 40).map(at),
+      warnings: [...facing, ...open.filter((x) => x.severity === 'warning').slice(0, 40).map((x) => `${at(x)} [${warningName(x)}]`)],
+      ...(set.length ? { accepted_warnings: set.slice(0, 40).map((x) => `${x.message} [${warningName(x)}] Accepted: ${x.accepted!.note || 'no reason given'}`) } : {}),
       unrouted: unrouted.slice(0, 40),
       ...(unrouted.length > 40 ? { unrouted_total: unrouted.length } : {}),
       ...(parked.length ? { parked_off_board: parked } : {}),
       ...(missing.length ? { missing_from_board: missing } : {}),
     };
+  },
+
+  accept_warnings(input, ctx) {
+    const p = doc.get();
+    needParts(p);
+    const all = runDrc(p).filter((x) => x.severity === 'warning'), names = strings(input.warnings), back = input.bring_back === true;
+    if (!names.length) throw new ToolError('Name the warnings: check_board gives each one a name in brackets.');
+    const reason = String(input.reason ?? '').trim();
+    if (!back && reason.length < 8) throw new ToolError('Say why these warnings are harmless here: the person reads the reason beside them.');
+    const found = names.map((n) => all.find((x) => warningName(x) === n.replace(/^\[|\]$/g, '')));
+    const unknown = names.filter((_, i) => !found[i]);
+    if (unknown.length) throw new ToolError(`No warning is called ${unknown.join(', ')}. Run check_board again: a warning changes its name when the copper it is about changes. Errors cannot be accepted.`);
+    // Accepting again gives a warning its new reason; only what was accepted can be brought back.
+    const which = found.map((x) => x!).filter((x) => !back || !!x.accepted);
+    edit(ctx, (d) => {
+      if (back) bringBack(d.board, which);
+      else acceptWarnings(d.board, all, which, reason);
+    });
+    const left = runDrc(doc.get()).filter((x) => x.severity === 'warning');
+    return { [back ? 'count_again' : 'accepted']: which.map((x) => x.message), warnings_left: left.filter((x) => !x.accepted).length, accepted_in_all: left.filter((x) => x.accepted).length };
   },
 };

@@ -113,6 +113,18 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   how many rounds a board gets. `routeBudget(project)` is the allowance the tool and the editor's button give.
 - Planes: `planeLayers(board)` in `zones.ts` (an inner layer that one pour covers). The router lays no track of
   another net there unless told to (`usePlanes`), and the rule check warns of tracks that are there (`plane-cut`).
+- Current through copper: `src/core/ampacity.ts` says what a piece carries (a track by width, layer and the copper
+  the board is ordered with, a via by the wall of its hole, a short piece that ends on a pad by the heat the pad
+  takes), in amperes, so that pieces side by side add up; `flow.ts` is the copper of one net and how much gets across
+  it by all ways at once (`netCopper`, `carried`, which also names the narrow place); `terminalsOf` in `heat.ts` says
+  which parts a net's current goes through and how much through each. A new kind of part that carries current is
+  taught there, in one place. The copper is `copperOf(rules)` (1 oz outside, 0.5 oz inside unless set): never take
+  one ounce for granted. What a person says about a pin (`SchComponent.pinUse`: `sense`, `power`) overrules what is
+  worked out.
+- Accepted warnings (`src/core/accept.ts`): a warning of the board check that was looked into is kept in
+  `board.accepted` by what it is about (its kind and the ids it names), and `runDrc` marks it (`Violation.accepted`)
+  instead of leaving it out. Whoever counts or lists warnings has to set the marked ones apart; errors are never
+  marked. A warning gets its name for tools from `warningName`.
 - Browser code reaches supplier APIs through `/api/fetch?url=` (allowlist in `server/proxy.ts`).
 - What follows from the board and takes time (the fills of its pours, the connections still open, the checks) is worked
   out in a worker: `src/core/derive.ts` asks for it (`follow`, on every change), `deriveJob.ts` is the work (plain data
@@ -156,8 +168,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-26. `npm test`: 1156 passing,
-`npm run test:ui`: 40 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-27. `npm test`: 1221 passing,
+`npm run test:ui`: 41 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -224,7 +236,9 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-26. `n
   node on one layer, feedback round the noise; then `powerCopper.ts` widens up to 1 mm where nothing
   suffers and gives the ground pads vias of their own. A width set by the person always wins.
   Warnings in the rule check (`switcherCheck.ts`): `hot-loop`, `switch-node`, `feedback`, `thin-power`,
-  `ground-plane`. Auto-layout prefers arrangements without them and tries at least 6 before it accepts
+  `ground-plane`. A chip with the inductor between two of its pins is taken by its pins called VIN and VOUT where it
+  has both (2026-12-27: a divider on the input, which sets the voltage the chip starts at, used to make the input
+  the output). Auto-layout prefers arrangements without them and tries at least 6 before it accepts
   one that has any. Measured on four test supplies (`src/examples/supplies.ts`, only used by tests):
   loop 4-18 mm before, 3-6 mm now; the old layouts break the new rules 24 times of 24, the new ones never.
   Not recognised: converters with separate transistors, transformers or coupled inductors.
@@ -293,7 +307,8 @@ Done on 2026-12-17 (the user chose these from a list of gaps):
   datasheet dimensions or by hand. Own parts live in localStorage (`circuit-studio.own-parts`), ids start with `own:`.
   `swapSymbol` changes the symbol of placed parts and refuses if the circuit would not stay the same.
 - PDF / print (`src/print`, Ctrl+P): schematic sheets, board sides to scale, parts list. Own writer, standard fonts.
-- Heat (`src/core/heat.ts`): regulators, resistors, diodes, and tracks too thin for a stated current. Silent where a
+- Heat (`src/core/heat.ts`): regulators, resistors, diodes, and copper too thin for a stated current (for that see
+  "The current check" below). Silent where a
   voltage or current is not known. Estimates, good to about 30 %; package figures are typical datasheet values.
   A diode carries what the net at its cathode draws, and only when the net at its anode is a supply (`feeds`); one
   that branches off a rail is not given the rail's current; a Zener or a suppressor (`CLAMP`, by name or symbol) is
@@ -376,7 +391,7 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
 
 MCP server (2026-12-23, asked for by the user: "to use it here too"):
 - `.mcp.json` registers `circuit-studio` for Claude Code sessions in this folder (the desktop app's Code tab reads
-  it too); tools show up as `mcp__circuit-studio__<name>`. 49 tools: the assistant's 45 and `app_status`,
+  it too); tools show up as `mcp__circuit-studio__<name>`. 51 tools: the assistant's 47 and `app_status`,
   `use_project`, `new_project`, `show_view`. The instructions it sends are `OUTSIDE_INSTRUCTIONS` (Claude Code shows
   the first 4096 characters; a test keeps them shorter).
 - It works on the project in an open tab, live, and stays in the tab it was first used in (the one used last at that
@@ -585,6 +600,70 @@ The rest of that list (2026-12-26; the user: "let's continue building all that's
   has no button for routing again or for plane layers (the assistant's tools have); no check says that a supply
   crosses layers through too few vias.
 
+The current check, taught where the current goes (2026-12-27; the user passed on what the in-app assistant had
+missed while finishing that board by hand, router, checker and tools, and said: "Start with checker"):
+- What was wrong, seen on backup copies of that board: the check was content as soon as the best pair of power pads
+  on a net was joined by wide copper, so one good connection hid a pin that hung on a thread. It followed the single
+  widest way, so vias side by side counted as one and the warning's own advice ("put several vias side by side")
+  could never clear it. It took any chip pin for a load and named the input of a sense amplifier or the supply pin of
+  an op-amp as the far end. And the worst fault on that board it could not see at all: the output of a converter that
+  ran through one via and 0.15 mm, because the converter was taken the wrong way round (see switching regulators
+  above) and the measuring resistor behind it, written "10m", was not read as one.
+- Now: for every net with a current the parts it goes through for certain are found (`terminalsOf`): connectors,
+  fuses, beads, coils, diodes that pass it on, resistors of 1 ohm or less between two supplies (`ohmsOf` reads "10m",
+  "R010"), transistors by their drain and source (collector and emitter), capacitors of 0.1 F and more, and the power
+  pins of regulators and converters, by name (a converter's switch pin too, where a current is stated for the net
+  between it and the coil). Each with what goes through it: no more than the net behind it takes,
+  and shared among like parts side by side. All of these have to hang together by copper good for it, all ways
+  counted at once: parts between which the net's whole current gets form a lot; the others join by the best copper
+  there is, best first; where a lot joins by less, what has to get across is what the parts of either side take
+  together, and no more than the net carries; too little, and the side that takes less is said to be cut off. So a
+  thin piece is named once, with everything that hangs behind it. Chips count only where fewer than two such parts are
+  on a net: then the copper from the one part to all the chips together has to carry it, or, with chips alone, from
+  the chip with the best copper to the rest. Pins that measure or switch are left out by name (`MEASURES`), by kind
+  (`SIGNAL`), or because somebody said so.
+- A warning says who the current goes through, what the copper between is good for, the narrow place (one track, so
+  many vias, several pieces side by side; inside the board with the copper it took) and what clears it: a width, or
+  a number of vias, which then does clear it. It speaks up at twice the rise that is aimed at (`LEEWAY`) and asks for
+  the full width. A short piece that ends on a pad used to be free under 2 mm whatever the current; it now carries
+  what the heat going into the pad allows (`neckAmps`: 0.2 mm over 1 mm clear of the pad, 6.6 A).
+- Copper thickness is a design rule (`copperOz`, `innerCopperOz`; board properties and `set_design_rules`). Inside a
+  four-layer board it is half an ounce unless set, on top of the half that IPC-2221 allows inside: a track there now
+  carries about a third of what the check took it for before. On that board 1.85 mm inside is good for 1.5 A.
+- A person or an assistant can say what a pin is for (`pinUse`; the pin table in a part's properties, `set_pin_use`;
+  `get_pins` shows it), and can accept a warning with a reason (the Accept button beside it, `accept_warnings`; the
+  panel lists accepted ones apart with "Count again", and the count at the top leaves them out). `check_board` gives
+  every warning a name in brackets, lists accepted ones by themselves, and calls a board ready with them.
+- Measured on three backup copies of that board (267 parts; before / now): 10 / 15 warnings as the router left it,
+  10 / 19 in the middle of the assistant's work, 7 / 10 as it stands (5 with one-ounce copper inside). None of the old
+  7 stands: four named a sense pin or the supply pin of an op-amp as the far end, one held two loads against each
+  other, and two took one of several ways side by side for all there is. The new ones are about tracks inside the
+  board, but for one about 0.15 mm pieces between a measuring resistor and the converter behind it. The fault at the converter's output is said in the second copy, where it was ("good for about
+  0.25 A"). The check takes 0.14 s on that board where it took 0.8 s.
+- Checked: figures by hand against the formulas (`current.test.ts`: what copper carries, the flow on made-up
+  copper, boards for each kind of part and each way the check speaks), accepted warnings (`accept.test.ts`), the
+  tools (`checkTools.test.ts`), two click-through tests (`e2e/design.spec.ts`), and by looking at the panel.
+  Deliberate mistakes: 142 in the end, all noticed but one that changes nothing (a copper-free area taken for a
+  pour: it has no fill that could hold anything). Of the first round's 143, six were not noticed. Three got tests
+  (nothing had held copper that only comes near, a Zener with its anode on the rail, or a warning accepted twice),
+  two were lines that changed nothing and were taken out, and one showed a REAL WEAKNESS, since mended: parts were
+  each held against the rest one by one, so two fuses of 1 A behind one piece good for 1 A each found enough copper
+  as long as more than one part stood on the near side. Hence the lots, and what either side takes together.
+  Looking at what the old check said on the board as it stands turned up one more: a converter's own switch pin
+  was no part of the net between it and its coil, so a current stated there was not judged.
+- Limits, known: currents are not followed through transistors and measuring resistors, so state them on both sides
+  (a part whose far side is not known is passed over, or counts as a chip does); a pour carries whatever comes, so
+  ground pins that hang on thin strips of fill are not seen, and ground nets are not judged at all; thermal spokes
+  are not counted; IPC-2221 is harsh inside the board (IPC-2152 allows more); with nothing but chips on a net the
+  kindest guess is taken; `partHeat` still cannot read "10m", so a measuring resistor's own heat is not judged; the
+  router's rule for vias side by side (`viaCount.ts`) has a figure of its own, which asks for at least as many
+  vias of 0.3 mm as the check does; KiCad files carry neither the marks on pins, nor accepted warnings, nor the
+  copper thickness; warnings of the schematic check cannot be accepted.
+- The rest of what the assistant listed, not started: the router (no narrowing in the way of a current, extra vias
+  off pads, a via for each power ground pin, power before signals), tools (copper areas of any shape, a path between
+  two pins listed, a track changed in place, several vias at once, export, saved states that outlive the page), and
+  converters with separate transistors with parts placed along the way of the current.
+
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
    are tied to the chip supply pin they serve, read from schematic proximity; connectors with a front
@@ -617,13 +696,16 @@ or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
 - Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" above
+- The current check: its limits, and what is left of the assistant's second list, under "The current check" above
 - Auto-layout does not place parts by heat, and knows nothing about noise and current paths outside switching regulators;
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`
   for double-clicks. Dialogs opened from a canvas press must focus on a timer (see `ui/dialogs.tsx`).
 - Browser checks: start the preview with the launch configuration `circuit-studio-check` (port 5188, its own backup
   folder), never `circuit-studio`. `window.__circuit` exposes `{ doc, ui }` in dev. Dynamic `import('/src/...')` from
-  the console only shares module instances with the app right after a page reload.
+  the console only shares module instances with the app right after a page reload. That preview serves the program
+  folder, also when the work is in a worktree: to look at work that is still in a worktree, have a click-through
+  test there take pictures (`page.screenshot`), which runs against the worktree's own server.
 - Multi-unit symbols can be placed and their unit chosen, but the library has none of its own
 - KiCad export: see "KiCad export" above for what KiCad still says about a design and what comes out differently
 - Frames: a plain box has no handles (its size is set in Properties); a frame cannot hold another frame (of boxes

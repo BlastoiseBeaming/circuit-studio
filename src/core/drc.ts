@@ -4,6 +4,7 @@ import { produce } from 'immer';
 import type { BoardComponent, CopperLayer, Project, Side, Violation } from './types';
 import { type BBox, bboxOverlap, fpRot, fpToWorld, pointInPoly, polyArea } from './geom';
 import { type Prim, padHole, placedPads, primBBox, primGap, primSegGap } from './shapes';
+import { markAccepted } from './accept';
 import { analyzeConnectivity, boardPolygons, candidatePairs, copperItems, type CopperItem, courtyardBBox, sharesLayer, syncBoard } from './board';
 import { boardHeat } from './heat';
 import { keepoutAreas, reachesInto } from './keepout';
@@ -173,7 +174,7 @@ export function runDrc(project: Project): Violation[] {
   }
 
   out.push(...holeProblems(project, items), ...looseCopper(project, items), ...silkProblems(project), ...switcherProblems(project, items), ...boardHeat(project, items), ...boardDrift(project));
-  return out;
+  return markAccepted(out, board.accepted);
 }
 
 // ------------------------------------------------------------------ holes

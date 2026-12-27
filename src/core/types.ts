@@ -119,7 +119,15 @@ export interface SchComponent {
   props?: Record<string, string>;
   /** Do not populate: left out of the BOM and placement file. */
   dnp?: boolean;
+  /**
+   * What somebody said about pins on supply nets, by pin number: `sense` for a pin that only measures or
+   * takes next to nothing (no wide copper has to lead to it), `power` for one the net's current goes
+   * through. Everything else is worked out (core/heat.ts).
+   */
+  pinUse?: Record<string, PinUse>;
 }
+
+export type PinUse = 'sense' | 'power';
 
 export interface Wire {
   id: string;
@@ -415,6 +423,20 @@ export interface DesignRules {
   netWidths?: Record<string, number>;
   /** The most a net has to deliver, in amperes, e.g. { '+5V': 2 }. Heat and track widths are judged by it. */
   netCurrents?: Record<string, number>;
+  /** Finished copper of the outside layers, in ounces per square foot (1 oz is 0.035 mm). Default 1. Ask core/ampacity.ts. */
+  copperOz?: number;
+  /** Copper of the layers inside a four-layer board, in ounces. Default 0.5, which is what is made unless more is ordered. */
+  innerCopperOz?: number;
+}
+
+/**
+ * A warning of the board check that somebody looked into and found harmless here. It stays set aside
+ * for as long as it is about the same things (core/accept.ts); errors cannot be accepted.
+ */
+export interface AcceptedWarning {
+  key: string;
+  /** Why it is fine, in the words of whoever accepted it. */
+  note: string;
 }
 
 export interface Board {
@@ -429,6 +451,8 @@ export interface Board {
   zones: Zone[];
   graphics: BoardGraphic[];
   rules: DesignRules;
+  /** Warnings of the board check that were looked into and set aside. */
+  accepted?: AcceptedWarning[];
 }
 
 // ---------------------------------------------------------------- project
@@ -523,4 +547,6 @@ export interface Violation {
   layer?: BoardLayer;
   /** Ids of the objects involved, for selection. */
   ids?: string[];
+  /** Set on a warning of the board check that was accepted (core/accept.ts): not counted, listed apart. */
+  accepted?: { note: string };
 }

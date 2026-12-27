@@ -1,5 +1,5 @@
 {
- "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports. Connections left open: autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
+ "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports; a current warning that names a pin which only measures: set_pin_use. accept_warnings sets a harmless warning aside with the reason: say what you accepted. Connections left open: autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
  "tools": [
   {
    "name": "app_status",
@@ -908,7 +908,7 @@
   },
   {
    "name": "set_design_rules",
-   "description": "Change the board-wide design rules: clearance between copper of different nets, default track width, via size, and how many copper layers the board has. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias, two layers) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Four layers add In1.Cu and In2.Cu inside the board, usually poured as ground and supply. Set the rules before routing.",
+   "description": "Change the board-wide design rules: clearance between copper of different nets, default track width, via size, how many copper layers the board has, and how thick their copper is. The defaults (0.2 clearance, 0.25 tracks, 0.6/0.3 vias, two layers, 1 oz copper outside and 0.5 oz inside) suit most boards. A chip with 0.4 mm pitch pads (the RP2040, for example) needs clearance 0.15 and track width 0.2 to be routed, which the usual manufacturers make at no extra cost. Four layers add In1.Cu and In2.Cu inside the board, usually poured as ground and supply. Set the rules before routing. The copper thickness is what the board will be ordered with: it decides how much current a track is good for, so do not raise it to make a warning go away unless the person orders it that way.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -935,6 +935,14 @@
        4
       ],
       "description": "Number of copper layers: 2 (F.Cu, B.Cu) or 4 (with In1.Cu and In2.Cu between them)"
+     },
+     "copper_oz": {
+      "type": "number",
+      "description": "Finished copper of the outside layers in ounces: 1 is usual (0.035 mm), 2 for high currents"
+     },
+     "inner_copper_oz": {
+      "type": "number",
+      "description": "Copper of the layers inside a four-layer board in ounces: 0.5 is what is made unless 1 or 2 is ordered"
      }
     },
     "required": [],
@@ -987,6 +995,36 @@
     "required": [
      "nets",
      "amps"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "set_pin_use",
+   "description": "Say what a pin on a supply net is for, where the check cannot tell by itself: \"sense\" for a pin that only measures or takes next to nothing (the input of a current-sense amplifier, a feedback or enable pin, a header pin that only passes a voltage on for reference), so that no wide copper has to lead to it; \"power\" for a pin of a chip or module that the whole current of its net goes through; \"auto\" takes a mark back. check_board judges the copper of supply nets by it (its track-current warnings name the parts it took the current to go through). Use it when such a warning names a pin that carries no real current, or when one that does is not judged. Connectors, fuses, beads, coils, measuring resistors, power transistors and the power pins of regulators are known without being told.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "pins": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Pins as REF.PIN by pin number, e.g. [\"U5.3\", \"U5.4\"]"
+     },
+     "use": {
+      "type": "string",
+      "enum": [
+       "sense",
+       "power",
+       "auto"
+      ],
+      "description": "sense: only measures. power: carries its net's current. auto: let the check work it out again"
+     }
+    },
+    "required": [
+     "pins",
+     "use"
     ],
     "additionalProperties": false
    }
@@ -1191,11 +1229,39 @@
   },
   {
    "name": "check_board",
-   "description": "Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports.",
+   "description": "Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings.",
    "input_schema": {
     "type": "object",
     "properties": {},
     "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "accept_warnings",
+   "description": "Set warnings of check_board aside as looked into and harmless here, with the reason: they are then listed apart and no longer counted. Only for a warning you have understood and that does no harm on this board (a via in the pad of a part soldered by hand, a thin track to a pin that turns out to carry next to nothing), never to make a board look finished, and never for something the person should decide: ask them then. Tell the person what you accepted and why. Errors cannot be accepted. A warning comes back by itself when the copper it is about is laid anew. For a pin that only measures, set_pin_use is the better answer: it corrects the cause.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "warnings": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The names check_board gives in brackets, e.g. [\"w1x9k2ab\"]"
+     },
+     "reason": {
+      "type": "string",
+      "description": "Why they are harmless here, in a sentence the person will read"
+     },
+     "bring_back": {
+      "type": "boolean",
+      "description": "True to make accepted warnings count again instead"
+     }
+    },
+    "required": [
+     "warnings"
+    ],
     "additionalProperties": false
    }
   },

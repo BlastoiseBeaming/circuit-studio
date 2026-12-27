@@ -404,5 +404,63 @@ test('draws an area without copper, and shows what a supply does to a regulator'
   expect((await project(app)).board.rules.netCurrents).toEqual({ '+5V': 3 });
   await expect(row.locator('input').nth(1)).not.toHaveValue('0.25');
   await panel(app, 'Checks');
-  await expect(app.locator('.check-row.warning', { hasText: '+5V carries up to 3 A' })).toBeVisible();
+  const warning = app.locator('.check-row.warning', { hasText: '+5V: up to 3 A go through' });
+  await expect(warning).toHaveCount(1);
+  await expect(warning).toContainText('is good for about');
+
+  // A warning that was looked into is set aside with the reason, and no longer counted.
+  const warnings = async (): Promise<number> => Number((await app.locator('.check-summary').textContent())!.match(/(\d+) warnings?/)![1]);
+  const before = await warnings();
+  await app.locator('.check-item', { has: warning }).getByRole('button', { name: 'Accept' }).click();
+  const why = app.getByLabel('Why this warning is fine here');
+  await why.fill('only a test load');
+  await why.press('Enter');
+  await expect(warning).toHaveCount(0);
+  await expect(app.locator('.check-summary')).toContainText('1 accepted');
+  expect(await warnings()).toBe(before - 1);
+  // The count at the top of the window leaves it out too.
+  await expect(app.locator('.checks-btn')).toHaveText(before - 1 ? `${before - 1} warning${before - 1 === 1 ? '' : 's'}` : 'No problems');
+  expect((await project(app)).board.accepted).toEqual([{ key: expect.stringMatching(/^track-current\|/), note: 'only a test load' }]);
+  await app.locator('.check-accepted summary').click();
+  await expect(app.locator('.check-row.accepted')).toContainText('+5V: up to 3 A go through');
+  await expect(app.locator('.check-row.accepted')).toContainText('Accepted: only a test load');
+  // And counts again when asked.
+  await app.getByRole('button', { name: 'Count again' }).click();
+  await expect(warning).toHaveCount(1);
+  await expect(app.locator('.check-accepted')).toHaveCount(0);
+  expect((await project(app)).board.accepted).toBeUndefined();
+  expect(await warnings()).toBe(before);
+});
+
+test('says what a pin is for, and what copper the board is ordered with', async ({ app }) => {
+  await demo(app);
+  // The pins of a selected part each say what they are for on a supply line.
+  const chip = (await project(app)).sheets[0].components.find((c) => c.ref === 'U1')!;
+  await app.evaluate((id) => (window as unknown as { __circuit: { ui: { patch(p: { selection: string[] }): void } } }).__circuit.ui.patch({ selection: [id] }), chip.id);
+  await panel(app, 'Properties');
+  const use = app.locator('.pin-row.with-use').first().locator('select');
+  await expect(use).toHaveValue('');
+  await use.selectOption('sense');
+  const marks = async () => (await project(app)).sheets[0].components.find((c) => c.ref === 'U1')!.pinUse;
+  expect(Object.values((await marks())!)).toEqual(['sense']);
+  await use.selectOption('power');
+  expect(Object.values((await marks())!)).toEqual(['power']);
+  await use.selectOption('');
+  expect(await marks()).toBeUndefined();
+
+  // The board says what its copper is: outside always, inside when there is an inside.
+  await tab(app, 'PCB');
+  await app.evaluate(() => (window as unknown as { __circuit: { ui: { patch(p: { selection: string[] }): void } } }).__circuit.ui.patch({ selection: [] }));
+  await panel(app, 'Properties');
+  const field = (label: string) => app.locator('label.field', { hasText: label });
+  await expect(field('Copper outside').locator('input')).toHaveValue('1');
+  await expect(field('Copper inside')).toHaveCount(0);
+  await field('Copper outside').locator('input').fill('2');
+  await field('Copper outside').locator('input').press('Enter');
+  expect((await project(app)).board.rules.copperOz).toBe(2);
+  await field('Copper layers').locator('select').selectOption('4');
+  await expect(field('Copper inside').locator('input')).toHaveValue('0.5');
+  await field('Copper inside').locator('input').fill('1');
+  await field('Copper inside').locator('input').press('Enter');
+  expect((await project(app)).board.rules).toMatchObject({ copperOz: 2, innerCopperOz: 1 });
 });

@@ -1,11 +1,12 @@
 // Properties of whatever is selected, in either editor. With nothing selected
 // it shows project / board settings.
 import { useEffect, useMemo, useState } from 'react';
-import type { CopperLayer, FootprintDef, PartInfo, Project, SymbolDef, Zone } from '../core/types';
+import type { CopperLayer, FootprintDef, PartInfo, PinUse, Project, SymbolDef, Zone } from '../core/types';
 import { doc, ui, useDoc, useUi } from '../core/store';
 import { getSheet, isGroundNetName, isPowerNetName } from '../core/build';
 import { circleOutline, outlineBBox, rectOutline } from '../core/geom';
 import { copperLayers } from '../core/shapes';
+import { copperOf } from '../core/ampacity';
 import { heatNote, trackWidthOf } from '../core/heat';
 import { labelAt, placedLabel } from '../core/labels';
 import { useCopper } from '../core/derive';
@@ -268,7 +269,24 @@ function SchematicProps() {
             <div className="props-sub">Pins</div>
             <div className="pin-table">
               {sym.pins.map((p) => (
-                <div key={p.number} className="pin-row"><span className="mono">{p.number}</span><span>{p.name === '~' ? '' : p.name}</span><span className="muted">{p.type.replace('_', ' ')}</span></div>
+                <div key={p.number} className="pin-row with-use">
+                  <span className="mono">{p.number}</span><span>{p.name === '~' ? '' : p.name}</span><span className="muted">{p.type.replace('_', ' ')}</span>
+                  <select
+                    className="input pin-use" aria-label={`What pin ${p.number} is for on a supply line`} value={c.pinUse?.[p.number] ?? ''}
+                    title="On a supply line with a stated current: 'measures' for a pin that takes next to nothing, so that no wide copper has to lead to it; 'power' for a pin the whole current goes through. Left alone, the board check works it out"
+                    onChange={(e) => edit(c.id, (x) => {
+                      const all = { ...x.pinUse };
+                      if (e.target.value) all[p.number] = e.target.value as PinUse;
+                      else delete all[p.number];
+                      if (Object.keys(all).length) x.pinUse = all;
+                      else delete x.pinUse;
+                    })}
+                  >
+                    <option value="">auto</option>
+                    <option value="sense">measures</option>
+                    <option value="power">power</option>
+                  </select>
+                </div>
               ))}
             </div>
           </>
@@ -506,6 +524,14 @@ function BoardSettings() {
         <Field label="Min drill"><NumInput value={board.rules.minDrill} min={0.1} step={0.05} onCommit={(v) => rule('minDrill', v)} /></Field>
         <Field label="Min ring" hint="Minimum copper ring around a hole"><NumInput value={board.rules.minAnnular} min={0.05} step={0.01} onCommit={(v) => rule('minAnnular', v)} /></Field>
         <Field label="Hole spacing" hint="Minimum distance between the edges of two drilled holes"><NumInput value={board.rules.minHoleGap} min={0.1} step={0.05} onCommit={(v) => rule('minHoleGap', v)} /></Field>
+        <Field label="Copper outside" hint="Finished copper of the top and bottom layer, as ordered: 1 oz (0.035 mm) is usual. Decides how much current a track is good for">
+          <NumInput value={copperOf(board.rules).outer} min={0.25} max={6} step={0.5} unit="oz" onCommit={(v) => rule('copperOz', v)} />
+        </Field>
+        {board.copperLayers === 4 && (
+          <Field label="Copper inside" hint="Copper of the two layers inside the board: 0.5 oz is what is made unless more is ordered. Tracks there carry much less than outside">
+            <NumInput value={copperOf(board.rules).inner} min={0.25} max={6} step={0.5} unit="oz" onCommit={(v) => rule('innerCopperOz', v)} />
+          </Field>
+        )}
       </div>
       <p className="muted small">Defaults suit JLCPCB and PCBWay standard 2-layer service.</p>
       <SupplySettings />

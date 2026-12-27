@@ -208,8 +208,12 @@ export function findSwitchers(project: Project, given?: readonly CircuitPart[]):
     if (sw.length === 2) {
       // The inductor hangs between two pins: input and output are both chopped.
       if (chipOn(sw[1]) !== chip || rails.length < 2) continue;
-      const measured = rails.find((r) => dividerFor(r)) ?? rails.find((r) => padsOn(chip.ref, r).some((p) => /OUT/i.test(nameOf(chip.ref, p)))) ?? rails[1];
-      const input = rails.find((r) => r !== measured && padsOn(chip.ref, r).some((p) => /IN/i.test(nameOf(chip.ref, p)))) ?? rails.find((r) => r !== measured)!;
+      // Where the chip calls one pin VIN and another VOUT, that settles which side is which: a divider proves
+      // nothing here, since the one that sets the voltage the chip starts at hangs on the input.
+      const called = (re: RegExp): string | undefined => rails.find((r) => padsOn(chip.ref, r).some((p) => re.test(nameOf(chip.ref, p))));
+      const vin = called(/^P?VIN\d*$/i), vout = called(/^P?VOUT\d*$/i), told = !!vin && !!vout && vin !== vout;
+      const measured = told ? vout : rails.find((r) => dividerFor(r)) ?? rails.find((r) => padsOn(chip.ref, r).some((p) => /OUT/i.test(nameOf(chip.ref, p)))) ?? rails[1];
+      const input = told ? vin : rails.find((r) => r !== measured && padsOn(chip.ref, r).some((p) => /IN/i.test(nameOf(chip.ref, p)))) ?? rails.find((r) => r !== measured)!;
       out.push({
         chip: chip.ref, kind: 'step-up/down', inductor: l.ref, switchNets: sw, ground, input, output: measured,
         hot: [input, measured].map((net) => ({ net, at: at(chip.ref, net), ground: chipGround, caps: capsOn(net) })),

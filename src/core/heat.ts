@@ -10,16 +10,20 @@
 // from typical datasheet figures, between little copper and plenty of it, by how
 // much copper this board really has at the part; that is good to some 30 %, enough
 // to tell "fine" from "burns your finger" and not more.
-import type { CopperLayer, DesignRules, FootprintDef, Project, Violation } from './types';
-import { type CopperItem, candidatePairs, sharesLayer } from './board';
+import type { CopperLayer, DesignRules, FootprintDef, PinUse, Project, Violation } from './types';
+import { copperOf, isInner, RISE, viaAmps, widthForCurrent, widthOn } from './ampacity';
+import { type CopperItem, copperItems } from './board';
 import { isGroundNetName, isPowerNetName } from './build';
+import { type Carried, carried, netCopper, type NetCopper } from './flow';
 import { buildNetlist } from './netlist';
-import { padPrim, primGap } from './shapes';
+import { padPrim } from './shapes';
 import { findSwitchers, type CircuitPart } from './switcher';
 import { voltsFromNet } from './volts';
 import { pointInFill, zoneFills } from './zones';
 import { parsePassiveQuery } from '../parts/passives';
 import { findFootprint, findSymbol } from '../library';
+
+export { widthForCurrent } from './ampacity';
 
 /** Air around the board, C: a warm room, or a box that is not closed. */
 export const AMBIENT = 30;
@@ -32,21 +36,12 @@ const SOLDERED = 0.65;
 
 // ------------------------------------------------------------------ copper
 
-/**
- * Width a track needs for a current, mm (IPC-2221): `rise` degrees above the board, outer layer,
- * copper of `oz` ounces. Tracks inside the board need 2.6 times as much.
- */
-export const widthForCurrent = (amps: number, rise = 10, oz = 1): number => ((amps / (0.048 * rise ** 0.44)) ** (1 / 0.725) / (oz * 1.378)) * 0.0254;
-const INNER = 2.6;
-/** A track may get this much warmer than the board in normal use. */
-const RISE = 20;
-
-/** Width for new tracks of a net: what the person set, or else what its current needs. */
+/** Width for new tracks of a net: what the person set, or else what its current needs on an outside layer. */
 export function trackWidthOf(rules: DesignRules, net: string): number {
   const set = rules.netWidths?.[net];
   if (set !== undefined) return set;
   const amps = rules.netCurrents?.[net];
-  return amps ? Math.max(rules.trackWidth, Math.min(2, Math.ceil(widthForCurrent(amps, RISE) * 20) / 20)) : rules.trackWidth;
+  return amps ? Math.max(rules.trackWidth, Math.min(2, Math.ceil(widthForCurrent(amps, RISE, copperOf(rules).outer) * 20) / 20)) : rules.trackWidth;
 }
 
 // ----------------------------------------------------------------- packages
@@ -104,8 +99,13 @@ interface Circuit {
   volts: (net: string) => number | null;
   /** Current a net has to deliver, as far as it follows from what was given. */
   amps: (net: string) => number | null;
-  linear: { ref: string; value: string; input: string; output: string; footprintId?: string }[];
+  linear: { ref: string; value: string; input: string; output: string; footprintId?: string; inputPads: string[]; outputPads: string[] }[];
   switching: ReturnType<typeof findSwitchers>;
+  /** What a pin is called on its symbol, and what kind it is; empty when nothing says. */
+  pinName: (ref: string, pin: string) => string;
+  pinType: (ref: string, pin: string) => string;
+  /** What somebody said a pin is for. */
+  pinUse: (ref: string, pin: string) => PinUse | undefined;
   /** The two-pin diodes: which way they pass current, and whether they pass any on at all. */
   diodes: Map<string, Diode>;
   /** Current can come out of this net: it is a supply, or is reached from one. The net between a chip and a transistor's gate is not. */
@@ -140,6 +140,17 @@ function read(project: Project): Circuit {
   }
   const switching = findSwitchers(project, parts);
   const chips = new Set(switching.map((s) => s.chip)), coils = new Set(switching.map((s) => s.inductor)), diodes = new Set(switching.map((s) => s.diode));
+  const names = new Map<string, string>(), kinds = new Map<string, string>(), uses = new Map<string, PinUse>();
+  for (const sheet of project.sheets) {
+    for (const c of sheet.components) {
+      for (const pin of findSymbol(project, c.symbolId)?.pins ?? []) {
+        if (names.has(`${c.ref}.${pin.number}`)) continue;
+        names.set(`${c.ref}.${pin.number}`, pin.name);
+        kinds.set(`${c.ref}.${pin.number}`, pin.type);
+      }
+      for (const [pin, use] of Object.entries(c.pinUse ?? {})) uses.set(`${c.ref}.${pin}`, use);
+    }
+  }
 
   // Which way each two-pin diode passes current: into the net at its cathode. The cathode is the pin called so, else
   // pin 1 (as everywhere in this program). A diode on a rail is by no means in the way of the rail's current: a
@@ -163,11 +174,13 @@ function read(project: Project): Circuit {
     for (const c of sheet.components) {
       const sym = findSymbol(project, c.symbolId), p = byRef.get(c.ref);
       if (!sym || sym.power || !p || chips.has(c.ref) || sym.pins.length < 3 || sym.pins.length > 12) continue;
+      const isIn = (name: string): boolean => IN.test(name), isOut = (name: string, type: string): boolean => OUT.test(name) || type === 'power_out';
       const on = (test: (name: string, type: string) => boolean): string[] => [...new Set(sym.pins.filter((k) => test(k.name, k.type)).map((k) => p.padNets[k.number]).filter((n) => n && !isGroundNetName(n)))];
-      const inputs = on((name) => IN.test(name)), outputs = on((name, type) => OUT.test(name) || type === 'power_out').filter((n) => !inputs.includes(n));
+      const inputs = on(isIn), outputs = on(isOut).filter((n) => !inputs.includes(n));
       const a = inputs.length === 1 ? voltsFromNet(inputs[0]) : null, b = outputs.length === 1 ? voltsFromNet(outputs[0]) : null;
       if (a === null || b === null || a <= b || b <= 0) continue;
-      linear.push({ ref: c.ref, value: c.value, input: inputs[0], output: outputs[0], footprintId: c.footprintId });
+      const pads = (test: (name: string, type: string) => boolean, net: string): string[] => sym.pins.filter((k) => test(k.name, k.type) && p.padNets[k.number] === net).map((k) => k.number);
+      linear.push({ ref: c.ref, value: c.value, input: inputs[0], output: outputs[0], footprintId: c.footprintId, inputPads: pads(isIn, inputs[0]), outputPads: pads(isOut, outputs[0]) });
     }
   }
 
@@ -223,7 +236,7 @@ function read(project: Project): Circuit {
     if (!known.has(net)) known.set(net, demand(net, new Set()) || null);
     return known.get(net)!;
   };
-  return { parts, volts: voltsFromNet, amps, linear, switching, diodes: passing, feeds: (net) => feeds(net) };
+  return { parts, volts: voltsFromNet, amps, linear, switching, diodes: passing, feeds: (net) => feeds(net), pinName: (ref, pin) => names.get(`${ref}.${pin}`) ?? '', pinType: (ref, pin) => kinds.get(`${ref}.${pin}`) ?? '', pinUse: (ref, pin) => uses.get(`${ref}.${pin}`) };
 }
 
 // ----------------------------------------------------------------- warm parts
@@ -406,7 +419,7 @@ function coolingOn(project: Project): (ref: string, net: string | undefined) => 
   };
 }
 
-/** The board's side of it: parts with the copper they really have, and tracks too thin for their current. */
+/** The board's side of it: parts with the copper they really have, and copper too thin for the current that goes through it. */
 export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
   const { board } = project, given = board.rules.netCurrents;
   if (!given || !Object.values(given).some((v) => v > 0) || !board.components.length) return [];
@@ -420,104 +433,246 @@ export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
     }
   }
   if (!board.tracks.length) return out;
-  const c = read(project);
-  const ends = throughPads(project, c);
+  out.push(...thinCopper(project, items, read(project)));
+  return out;
+}
+
+// ------------------------------------------------- copper for the current
+//
+// A net's current goes through some of its pads for certain: where it comes in or leaves the board, the
+// fuses, beads and coils in its way, the power pins of regulators. Between all of those the copper has
+// to carry it, counting every way there is at once (vias and tracks side by side add up). Chips are only
+// places it may go to: they count where nothing else says where the current goes.
+
+/** Below this a current needs no thought: the thinnest track allowed carries a third of an ampere without getting warm. */
+const LEAST = 0.3;
+/** The check speaks up where copper gets twice as warm as it should, and then asks for the width that keeps it cool. */
+const LEEWAY = 2 ** 0.44;
+/** With nothing to say where a net's current comes in, this many chips at most are tried as the place. */
+const TRIED = 12;
+/** A resistor of no more than this, in ohms, in the way of a supply is there to measure its current. */
+const SHUNT = 1;
+/** A capacitor from this many farads on stores energy: what the net carries goes into it and comes out of it. */
+const STORE = 0.1;
+
+/** Ohms of a resistor from its value, the small ones included: "10m", "5mR", "R010", "0R01". Null when it cannot be read. */
+export function ohmsOf(value: string): number | null {
+  const first = value.trim().split(/[\s,/]+/)[0] ?? '';
+  const milli = /^(\d+(?:\.\d+)?)m(?:R|Ω|ohms?)?$/.exec(first), coded = /^R(\d+)$/i.exec(first);
+  return milli ? Number(milli[1]) / 1000 : coded ? Number(`0.${coded[1]}`) : parsePassiveQuery(first, 'resistor')?.value ?? null;
+}
+/** Farads of a capacitor that says them outright, "10F 3V": the ones that store energy do. */
+const faradsSaid = (value: string): number => Number(/^(\d+(?:\.\d+)?)\s*F\b/.exec(value.trim())?.[1] ?? 0);
+
+/** Pins that measure or switch something and take next to no current, by what they are called. */
+const MEASURES = /^[~/]?(N?EN\d*|ENA|ENABLE|N?SHDN|SHUTDOWN|RUN|ON\/?OFF|MODE|SYNC|PG|PGOOD|SS|FREQ|RT|FB\d*|VFB|ADJ|VOS|V?SENSE\w*|[IV]?SNS\w*|CS[PN+-]|ISEN\w*|IS[PN]|SR[PN]|IN[+-]|IN[PN]|AIN\d*|ADC\d*|UVLO|OVP?|ILIM|COMP|VREF|GATE\d*|G\d*|[HL]GATE|[HL]O|[TB]G)$/i;
+/** Kinds of pin that carry a signal, not a supply. */
+const SIGNAL = new Set(['input', 'output', 'bidirectional', 'tristate', 'open_collector', 'open_emitter', 'no_connect']);
+/** The pins of a transistor that its current goes through, either side. */
+const CHANNEL: [RegExp, RegExp] = [/^(D\d*|DRAIN\d*|C|COLLECTOR)$/i, /^(S\d*|SOURCE\d*|E|EMITTER)$/i];
+
+interface Terminal {
+  ref: string;
+  pads: CopperItem[];
+  /** The most that goes through it, A. */
+  amps: number;
+  /** It carries that for certain. A chip is only a place the current may go to. */
+  sure: boolean;
+}
+
+/** The parts on a net that its current goes through or may go to, with the pads it does so by. */
+function terminalsOf(project: Project, c: Circuit, net: string, amps: number, items: CopperItem[]): Terminal[] {
+  const pads = new Map<string, CopperItem[]>();
+  for (const i of items) {
+    if (i.kind !== 'pad' || i.net !== net) continue;
+    const ref = i.label.slice(0, i.label.lastIndexOf('.'));
+    pads.set(ref, [...(pads.get(ref) ?? []), i]);
+  }
+  /** What goes through a part that leads on to another net: no more than that one takes. */
+  const through = (far: string | undefined): number => {
+    const a = far && !isGroundNetName(far) ? c.amps(far) : null;
+    return a ? Math.min(amps, a) : amps;
+  };
+  /** Like parts between the same two nets share what goes through: two fuses, shunts, transistors or storage capacitors side by side. */
+  const alike = (part: { value: string }, far: string | undefined): number =>
+    far ? project.board.components.filter((o) => o.value === part.value && [net, far].every((n) => Object.values(o.padNets).includes(n))).length || 1 : 1;
+  const out: Terminal[] = [];
+  for (const part of project.board.components) {
+    const all = pads.get(part.ref);
+    if (!all) continue;
+    const { ref } = part, pin = (i: CopperItem): string => i.label.slice(ref.length + 1), name = (i: CopperItem): string => c.pinName(ref, pin(i));
+    const live = all.filter((i) => c.pinUse(ref, pin(i)) !== 'sense');
+    const told = live.filter((i) => c.pinUse(ref, pin(i)) === 'power');
+    const add = (list: CopperItem[], a: number, sure: boolean): void => {
+      if (list.length && a >= LEAST) out.push({ ref, pads: list, amps: a, sure });
+    };
+    if (!live.length) continue;
+    if (told.length) {
+      add(told, amps, true);
+      continue;
+    }
+    const nets = [...new Set(Object.values(part.padNets).filter(Boolean))], far = nets.length === 2 ? nets.find((n) => n !== net) : undefined;
+
+    const sw = c.switching.find((s) => s.chip === ref);
+    if (sw) {
+      const hot = sw.hot.find((h) => h.net === net && h.at.ref === ref);
+      if (hot) {
+        const a = c.volts(sw.input), b = c.volts(sw.output) ?? sw.beyond.map(c.volts).find((v) => v !== null) ?? null, load = c.amps(sw.output);
+        add(live.filter((i) => hot.at.pads.includes(pin(i))), net === sw.output || !a || !b || !load ? amps : Math.min(amps, (load * b) / (a * EFFICIENCY)), true);
+        continue;
+      }
+      // Between its switch pin and the coil goes what the coil carries, where somebody stated it.
+      if (sw.switchNets.includes(net)) {
+        add(live, amps, true);
+        continue;
+      }
+      // On its other nets the chip measures, or the coil or a diode carries the current.
+      if ([sw.input, sw.output, sw.smooth?.net].includes(net)) continue;
+    }
+    const lin = c.linear.find((r) => r.ref === ref);
+    if (lin && (net === lin.output || net === lin.input)) {
+      const mine = net === lin.output ? lin.outputPads : lin.inputPads, own = live.filter((i) => mine.includes(pin(i)));
+      add(own.length ? own : live, net === lin.output ? amps : through(lin.output), true);
+      continue;
+    }
+    if (/^(FB|F|L)\d/i.test(ref)) {
+      add(live, through(far) / alike(part, far), true);
+      continue;
+    }
+    if (/^D\d/i.test(ref)) {
+      // A diode only where current goes on through it: not a Zener or a suppressor that hangs on the rail, and not a
+      // diode whose anode sits on a signal.
+      const d = c.diodes.get(ref);
+      if (d && !d.clamp && c.feeds(d.from) && !nets.some(isGroundNetName)) add(live, through(far) / alike(part, far), true);
+      continue;
+    }
+    if (/^R\d/i.test(ref)) {
+      // A resistor of next to nothing between two supplies measures the current that goes through it.
+      const ohms = ohmsOf(part.value);
+      if (ohms !== null && ohms <= SHUNT && far && !isGroundNetName(far) && c.amps(far)) add(live, through(far) / alike(part, far), true);
+      continue;
+    }
+    if (/^C\d/i.test(ref)) {
+      if (faradsSaid(part.value) >= STORE) add(live, amps / alike(part, far), true);
+      continue;
+    }
+    if (/^(J|P|CN|CON|USB|USBC|X|BT)\d/i.test(ref)) {
+      add(live, amps, true);
+      continue;
+    }
+    if (!/^(U|IC|Q|M|K)\d/i.test(ref)) continue;
+    const side = (i: CopperItem): number => CHANNEL.findIndex((re) => re.test(name(i)));
+    const channel = /^Q\d/i.test(ref) ? live.filter((i) => side(i) >= 0) : [];
+    if (channel.length) {
+      // A transistor passes on what the net on its other side takes. Where that is not known it is a place like a chip.
+      const here = side(channel[0]);
+      const beyond = [...new Set(Object.entries(part.padNets).filter(([p, n]) => n && n !== net && CHANNEL[1 - here].test(c.pinName(ref, p))).map(([, n]) => n))];
+      const known = beyond.length === 1 && (isGroundNetName(beyond[0]) || !!c.amps(beyond[0]));
+      if (channel.every((i) => side(i) === here)) add(channel, known ? through(beyond[0]) / alike(part, beyond[0]) : amps, known);
+      continue;
+    }
+    add(live.filter((i) => !MEASURES.test(name(i)) && !SIGNAL.has(c.pinType(ref, pin(i)))), amps, false);
+  }
+  return out;
+}
+
+const said = (t: Terminal): string => (t.pads.length === 1 ? t.pads[0].label : t.ref);
+const listed = (names: string[]): string => (names.length < 2 ? names.join('') : names.length <= 3 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`);
+
+/** The narrow place in words, where to point, and what would help. */
+function narrowPlace(project: Project, g: NetCopper, narrow: number[], amps: number): { at: CopperItem; ids: string[]; what: string; fix: string } | null {
+  const { rules } = project.board;
+  const items = narrow.map((i) => g.places[i]).filter((p) => p.item).sort((a, b) => a.amps - b.amps).map((p) => p.item!);
+  if (!items.length) return null;
+  const at = items[0], mm = (v: number): string => v.toFixed(2);
+  // Inside the board the copper is thinner than outside unless more was ordered: say what was taken, so that it can be set right.
+  const track = (i: CopperItem): string => `${mm(2 * i.prim.r)} mm wide${isInner(i.layers[0]) ? ` inside the board (${copperOf(rules).inner} oz copper)` : ''}`, drillOf = (i: CopperItem): number => i.drill ?? rules.viaDrill;
+  const ids = [...new Set(items.map((i) => i.id))];
+  if (items.every((i) => i.kind === 'via')) {
+    const drill = Math.min(...items.map(drillOf));
+    return { at, ids, what: items.length === 1 ? `a single via of ${mm(drill)} mm` : `${items.length} vias of ${mm(drill)} mm`, fix: `Put ${Math.ceil(amps / viaAmps(drill) - 1e-9)} vias side by side` };
+  }
+  if (items.length === 1) {
+    const need = mm(Math.ceil(widthOn(rules, at.layers[0], amps) * 20) / 20);
+    return { at, ids, what: `a track only ${track(at)}`, fix: isInner(at.layers[0]) ? `Make it about ${need} mm wide, move it to an outside layer, or use a copper pour` : `Make it about ${need} mm wide, or use a copper pour` };
+  }
+  return { at, ids, what: `${items.length} pieces side by side, the thinnest ${at.kind === 'via' ? `a via of ${mm(drillOf(at))} mm` : `a track ${track(at)}`}`, fix: 'Widen them, add vias, or use a copper pour' };
+}
+
+/** For every net with a current worth judging: the parts it goes through (`sure`) or may go to, with the pins it does so by. */
+export function currentParts(project: Project, items: CopperItem[] = copperItems(project)): { net: string; amps: number; parts: { ref: string; pins: string[]; amps: number; sure: boolean }[] }[] {
+  const c = read(project), out: ReturnType<typeof currentParts> = [];
+  for (const net of new Set(items.map((i) => i.net).filter((n) => n && !isGroundNetName(n)))) {
+    const amps = c.amps(net);
+    if (!amps || amps < LEAST) continue;
+    const all = terminalsOf(project, c, net, amps, items).sort((a, b) => Number(b.sure) - Number(a.sure) || b.amps - a.amps || a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+    out.push({ net, amps, parts: all.map((t) => ({ ref: t.ref, pins: t.pads.map((p) => p.label.slice(t.ref.length + 1)), amps: t.amps, sure: t.sure })) });
+  }
+  return out;
+}
+
+/** Where the copper of a net is too thin for the current that has to go through it. */
+function thinCopper(project: Project, items: CopperItem[], c: Circuit): Violation[] {
+  const out: Violation[] = [];
   const nets = new Set(items.map((i) => i.net).filter((n) => n && !isGroundNetName(n)));
+  const natural = (a: string, b: string): number => a.localeCompare(b, undefined, { numeric: true });
   for (const net of nets) {
     const amps = c.amps(net);
-    // The thinnest track allowed carries a third of an ampere without getting warm.
-    if (!amps || amps < 0.3) continue;
-    const on = items.filter((i) => i.kind === 'pad' && i.net === net), several = (l: CopperItem[]): boolean => new Set(l.map((p) => p.id)).size > 1;
-    let pads = on.filter((i) => ends.has(i.label));
-    // With one such part only, the current goes to the chips on the net: to one of them at least there has to be a good way.
-    if (!several(pads)) pads = on.filter((i) => ends.has(i.label) || /^(U|IC|Q|M)\d/i.test(i.label));
-    if (!several(pads)) continue;
-    const best = widest(project, net, items, pads);
-    if (!best || best.width >= widthForCurrent(amps, RISE * 2) - 1e-6) continue;
-    const need = Math.ceil(widthForCurrent(amps, RISE) * 20) / 20;
-    const what = best.at.kind === 'via' ? `a single via of ${(best.at.drill ?? 0).toFixed(2)} mm` : `track only ${(2 * best.at.prim.r).toFixed(2)} mm wide${best.at.layers[0].startsWith('In') ? ' inside the board' : ''}`;
-    out.push({
-      severity: 'warning', code: 'track-current', x: best.at.x, y: best.at.y, layer: best.at.layers[0], ids: [best.at.id],
-      message: `${net} carries up to ${amount(amps)}, and the widest way from ${best.from} to ${best.to} goes through ${what}. ${best.at.kind === 'via' ? 'Put several vias side by side' : `Make it about ${need.toFixed(2)} mm wide, or use a copper pour`}`,
-    });
-  }
-  return out;
-}
+    if (!amps || amps < LEAST) continue;
+    const all = terminalsOf(project, c, net, amps, items);
+    const sure = all.filter((t) => t.sure).sort((a, b) => b.amps - a.amps || natural(a.ref, b.ref)), loose = all.filter((t) => !t.sure).sort((a, b) => natural(a.ref, b.ref));
+    if (sure.length + loose.length < 2) continue;
+    const g = netCopper(project, net, items);
+    const places = (list: Terminal[]): number[] => list.flatMap((t) => t.pads.map((p) => g.at.get(p)!));
+    /** Says so when less than `need` got from one lot of parts to the other. Nothing getting there is an open connection, which is said elsewhere. */
+    const say = (got: Carried, need: number, text: (good: string) => string): void => {
+      if (got.amps <= 0 || got.amps * LEEWAY >= need) return;
+      const thin = narrowPlace(project, g, got.narrow, need);
+      if (thin) out.push({ severity: 'warning', code: 'track-current', x: thin.at.x, y: thin.at.y, layer: thin.at.layers[0], ids: thin.ids, message: `${text(amount(got.amps))}: ${thin.what}. ${thin.fix}` });
+    };
+    const across = (from: Terminal[], to: Terminal[], need: number): Carried => carried(g, places(from), places(to), need / LEEWAY);
+    const sum = (list: Terminal[]): number => list.reduce((a, t) => a + t.amps, 0);
 
-/** Pads that the whole current of a net goes through: connectors, fuses, coils, and the power pins of regulators. */
-function throughPads(project: Project, c: Circuit): Set<string> {
-  const out = new Set<string>();
-  const regulators = new Map<string, Set<string>>([...c.linear.map((r): [string, Set<string>] => [r.ref, new Set([r.input, r.output])]), ...c.switching.map((s): [string, Set<string>] => [s.chip, new Set([s.input, s.output])])]);
-  for (const p of project.board.components) {
-    const nets = regulators.get(p.ref);
-    // A diode only where current goes on through it: not a Zener or a suppressor that hangs on the rail, and not a
-    // diode whose anode sits on a signal.
-    const d = c.diodes.get(p.ref);
-    const through = /^(J|P|CN|CON|USB|USBC|X|BT|F|FB|L|K)\d/i.test(p.ref) || (!!d && !d.clamp && c.feeds(d.from) && !Object.values(p.padNets).some(isGroundNetName));
-    for (const [pad, net] of Object.entries(p.padNets)) if (through || nets?.has(net)) out.add(`${p.ref}.${pad}`);
-  }
-  return out;
-}
-
-/**
- * The best way for a current between any two of these pads: its narrowest place, where that is, and between
- * which pads. Null when no two are joined, or when the copper is wide all along.
- */
-function widest(project: Project, net: string, items: CopperItem[], pads: CopperItem[]): { width: number; at: CopperItem; from: string; to: string } | null {
-  const nodes = items.filter((i) => i.net === net), index = new Map(nodes.map((n, i) => [n, i]));
-  const next: number[][] = nodes.map(() => []);
-  const join = (a: number, b: number): void => {
-    next[a].push(b);
-    next[b].push(a);
-  };
-  candidatePairs(nodes, 0.01, (a, b) => {
-    if (sharesLayer(a, b) && primGap(a.prim, b.prim) <= 0.005) join(index.get(a)!, index.get(b)!);
-  });
-  const fills = project.board.zones.some((z) => z.net === net) ? zoneFills(project) : null;
-  for (const z of project.board.zones) {
-    if (z.net !== net) continue;
-    const islands = new Map<number, number>();
-    nodes.forEach((n, i) => {
-      if (!n.layers.includes(z.layer)) return;
-      const k = pointInFill(fills?.get(z.id) ?? [], n.x, n.y);
-      if (k < 0) return;
-      const first = islands.get(k);
-      if (first === undefined) islands.set(k, i);
-      else join(first, i);
-    });
-  }
-  /** Width of outer track that carries as much. */
-  const room = (n: CopperItem): number => {
-    if (n.kind === 'pad') return Infinity;
-    // The wall of a plated hole is 0.018 mm thick or more, a layer of copper 0.035 mm.
-    if (n.kind === 'via') return (Math.PI * (n.drill ?? 0.3) * 0.018) / 0.035;
-    return (2 * n.prim.r) / (n.layers[0].startsWith('In') ? INNER : 1);
-  };
-  /** The short neck a track makes beside a small pad cools into the pad and the wide track behind it. */
-  const neck = (n: CopperItem): boolean => n.kind === 'track' && Math.hypot(n.prim.pts[2] - n.prim.pts[0], n.prim.pts[3] - n.prim.pts[1]) < 2 && next[index.get(n)!].some((k) => nodes[k].kind === 'pad');
-  let best: { width: number; at: CopperItem; from: string; to: string } | null = null;
-  for (const start of pads) {
-    const reach = nodes.map(() => 0), by = nodes.map((): CopperItem | null => null), done = nodes.map(() => false);
-    reach[index.get(start)!] = Infinity;
-    for (;;) {
-      let i = -1;
-      for (let k = 0; k < nodes.length; k++) if (!done[k] && reach[k] > 0 && (i < 0 || reach[k] > reach[i])) i = k;
-      if (i < 0) break;
-      done[i] = true;
-      const n = nodes[i];
-      if (n.kind === 'pad' && n.id !== start.id && pads.includes(n)) {
-        if (reach[i] === Infinity) return null;
-        if (!best || reach[i] > best.width) best = { width: reach[i], at: by[i]!, from: start.label, to: n.label };
+    if (sure.length >= 2) {
+      // Parts that the net's whole current gets between belong together. The rest come to them by the best copper
+      // there is, best first: where a lot joins another by less than the whole current, what has to get between the
+      // two is what the parts of either take together, and no more than the net carries. Too little, and the lot
+      // that takes less is said to be cut off. So a thin piece is named once, with all that hangs behind it.
+      const enough = amps / LEEWAY;
+      const pairs: { a: number; b: number; amps: number }[] = [];
+      for (let a = 0; a < sure.length; a++) for (let b = a + 1; b < sure.length; b++) pairs.push({ a, b, amps: across([sure[a]], [sure[b]], amps).amps });
+      pairs.sort((p, q) => q.amps - p.amps || p.a - q.a || p.b - q.b);
+      const lots = sure.map((t) => [t]), home = sure.map((_, i) => i);
+      for (const pair of pairs) {
+        // Nothing gets there at all: an open connection, which is said elsewhere.
+        if (pair.amps <= 0) break;
+        const [x, y] = [home[pair.a], home[pair.b]].sort((p, q) => p - q);
+        if (x === y) continue;
+        if (pair.amps < enough * (1 - 1e-9)) {
+          const A = lots[x], B = lots[y], need = Math.min(amps, sum(A), sum(B));
+          const [rest, cut] = sum(A) < sum(B) ? [B, A] : [A, B];
+          say(across(rest, cut, need), need, (good) => `${net}: up to ${amount(need)} go through ${listed(cut.map(said))}, and the copper between ${cut.length > 1 ? 'them' : 'it'} and ${listed(rest.map(said))} is good for about ${good}`);
+        }
+        lots[x] = [...lots[x], ...lots[y]].sort((p, q) => sure.indexOf(p) - sure.indexOf(q));
+        for (let i = 0; i < home.length; i++) if (home[i] === y) home[i] = x;
       }
-      for (const k of next[i]) {
-        const own = neck(nodes[k]) ? Infinity : room(nodes[k]), w = Math.min(reach[i], own);
-        if (w <= reach[k]) continue;
-        reach[k] = w;
-        by[k] = own < reach[i] ? nodes[k] : by[i];
+    } else if (sure.length && loose.length) {
+      // One part brings the current, and it goes to the chips: all the copper that leads to them together has to carry it.
+      const [s] = sure;
+      say(across(sure, loose, s.amps), s.amps, (good) => `${net}: up to ${amount(s.amps)} go through ${said(s)}, and the copper from there to ${listed(loose.map((t) => t.ref))} is good for about ${good}`);
+    } else if (loose.length >= 2) {
+      // Nothing says where the current comes in. It is one of the chips: the one with the best copper to the rest is taken.
+      let best: { t: Terminal; got: Carried } | null = null;
+      for (const t of loose.slice(0, TRIED)) {
+        const got = across([t], loose.filter((o) => o !== t), amps);
+        if (!best || got.amps > best.got.amps) best = { t, got };
+        if (got.amps * LEEWAY >= amps) break;
       }
+      const from = best!.t;
+      say(best!.got, amps, (good) => `${net} carries up to ${amount(amps)}, and the best copper there is from one chip on it to the rest, from ${said(from)}, is good for about ${good}`);
     }
   }
-  return best;
+  return out;
 }
 
 /** For the properties of one part: what is known about its heat, in a sentence. Null when nothing is. */

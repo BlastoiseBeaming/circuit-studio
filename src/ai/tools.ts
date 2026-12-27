@@ -326,7 +326,9 @@ const handlers: Record<string, Handler> = {
       const sym = findSymbol(p, hit.comp.symbolId);
       if (!sym) throw new ToolError(`${input.ref} has no symbol definition.`);
       const { pinNet } = buildNetlist(p).netlist;
-      return { ref: hit.comp.ref, value: hit.comp.value, pins: pinList(sym).map((x) => ({ ...x, net: pinNet[`${hit.comp.ref}.${x.number}`] ?? null })) };
+      // What somebody said a pin on a supply net is for (set_pin_use), on whichever unit of the part it was said.
+      const uses = Object.assign({}, ...p.sheets.flatMap((s) => s.components.filter((c) => c.ref === hit.comp.ref).map((c) => c.pinUse ?? {}))) as Record<string, string>;
+      return { ref: hit.comp.ref, value: hit.comp.value, pins: pinList(sym).map((x) => ({ ...x, net: pinNet[`${hit.comp.ref}.${x.number}`] ?? null, ...(uses[x.number] ? { use: uses[x.number] } : {}) })) };
     }
     if (typeof input.device === 'string' && input.device) {
       const dev = libraryDevices().find((d) => d.id === input.device);
@@ -803,6 +805,8 @@ export function describeCall(name: string, input: unknown): string {
     case 'remove_copper_pour': return `Removing the ${i.net ?? ''} copper pour`;
     case 'add_board_text': return `${i.remove ? 'Removing' : 'Printing'} "${i.text ?? ''}" on the board`;
     case 'check_board': return 'Checking the board';
+    case 'accept_warnings': return i.bring_back === true ? 'Making accepted warnings count again' : `Accepting ${Array.isArray(i.warnings) ? i.warnings.length : 0} warning${Array.isArray(i.warnings) && i.warnings.length === 1 ? '' : 's'} as harmless here`;
+    case 'set_pin_use': return `Noting what ${Array.isArray(i.pins) ? i.pins.join(', ') : ''} ${Array.isArray(i.pins) && i.pins.length === 1 ? 'is' : 'are'} for`;
     default: return describeRouteCall(name, i) ?? name;
   }
 }

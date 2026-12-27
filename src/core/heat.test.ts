@@ -234,7 +234,7 @@ describe('on the board', () => {
     const p = laid({ width: 0.2, pour: false, currents: { '+3V3': 1.5 } });
     const thin = boardHeat(p, copperItems(p)).filter((v) => v.code === 'track-current');
     expect(thin.map((v) => v.ids![0]).sort()).toEqual([expect.stringMatching(/^in/), 'out']);
-    expect(thin[0].message).toMatch(/carries up to 1\.5 A, and the widest way from \S+ to \S+ goes through track only 0\.20 mm wide\. Make it about 0\.35 mm wide/);
+    expect(thin[0].message).toMatch(/: up to 1\.5 A go through \S+, and the copper between it and \S+ is good for about 1 A: a track only 0\.20 mm wide\. Make it about 0\.35 mm wide/);
     expect(runDrc(p).some((v) => v.code === 'track-current')).toBe(true);
     const wide = laid({ width: 0.6, currents: { '+3V3': 1.5 } });
     expect(boardHeat(wide, copperItems(wide)).filter((v) => v.code === 'track-current')).toEqual([]);
@@ -255,15 +255,17 @@ describe('on the board', () => {
       return boardHeat(q, copperItems(q)).filter((v) => v.code === 'track-current').map((v) => v.message);
     };
     // A diode that takes the rail on to something: its 3 A go this way, and 0.2 mm is not enough.
-    expect(thin('D_Schottky', 'SS34', 'NEXT', 'RAIL')[0]).toMatch(/RAIL carries up to 3 A, and the widest way from \S+ to \S+ goes through track only 0\.20 mm wide/);
+    expect(thin('D_Schottky', 'SS34', 'NEXT', 'RAIL')[0]).toMatch(/RAIL: up to 3 A go through \S+, and the copper between it and \S+ is good for about 1 A: a track only 0\.20 mm wide/);
     // A Zener from the rail to a gate takes nothing of it: 0.2 mm to it is plenty.
     expect(thin('D_Zener', 'BZT52C12S 12V', 'RAIL', 'GATE')).toEqual([]);
     expect(thin('D', 'SMAJ15A', 'RAIL', 'OTHER')).toEqual([]);
+    // Nor does a Zener that sits the way a passing diode would, with its anode on the rail.
+    expect(thin('D_Zener', 'BZT52C5V1 5.1V', 'NEXT', 'RAIL')).toEqual([]);
     // Nor an ordinary diode whose anode is on a signal: nothing can come out of that into the rail.
     expect(thin('D', '1N4148W', 'RAIL', 'SIGNAL')).toEqual([]);
   });
 
-  it('takes the widest of several ways, and the narrowest place on it', () => {
+  it('takes all the ways there are, and names the narrow place', () => {
     const only = (tracks: Track[], more: Via[] = []) => {
       const p = laid({ currents: { '+3V3': 1.5 }, tracks, more });
       return boardHeat(p, copperItems(p)).filter((v) => v.code === 'track-current' && v.message.startsWith('+3V3'));
@@ -287,10 +289,10 @@ describe('on the board', () => {
       return boardHeat(p4, copperItems(p4)).filter((v) => v.code === 'track-current' && v.message.startsWith('+3V3'));
     };
     expect(four(outer)).toEqual([]);
-    expect(four(inner)[0].message).toMatch(/0\.40 mm wide inside the board/);
+    expect(four(inner)[0].message).toMatch(/0\.40 mm wide inside the board \(0\.5 oz copper\)/);
     const hop = [t('a', 0.8, [33.15, 20, 45, 20]), t('b', 0.8, [45, 20, 55, 18.73], 'B.Cu')];
     const p = laid({ currents: { '+3V3': 3 }, tracks: hop, more: [{ id: 'one', net: '+3V3', x: 45, y: 20, dia: 0.6, drill: 0.3 }] });
-    expect(boardHeat(p, copperItems(p)).find((v) => v.message.startsWith('+3V3'))!.message).toMatch(/a single via of 0\.30 mm.*several vias/);
+    expect(boardHeat(p, copperItems(p)).find((v) => v.message.startsWith('+3V3'))!.message).toMatch(/a single via of 0\.30 mm\. Put 2 vias side by side/);
   });
 
   it('follows the current of a supply to a chip when nothing else on the net takes it', () => {
@@ -301,7 +303,7 @@ describe('on the board', () => {
       d.board.vias.push(...r.vias);
       d.board.rules.netCurrents = { '+5V': 3 };
     });
-    expect(on(p).join()).toMatch(/\+5V carries up to 3 A, and the widest way from J1\.1 to U1\.[48]/);
+    expect(on(p).join()).toMatch(/\+5V: up to 3 A go through J1\.1, and the copper from there to U1 is good for about/);
     expect(on(produce(p, (d) => { d.board.rules.netCurrents = { '+5V': 0.5 }; }))).toEqual([]);
   });
 

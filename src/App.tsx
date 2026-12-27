@@ -260,7 +260,8 @@ export function App() {
   // errors says whether something is wrong.
   const openCount = problems.filter((v) => v.code === 'unrouted').length;
   const errCount = problems.filter((v) => v.severity === 'error').length - openCount;
-  const warnCount = problems.filter((v) => v.severity === 'warning').length;
+  // A warning that was accepted is set aside: the panel lists it apart and nothing counts it.
+  const warnCount = problems.filter((v) => v.severity === 'warning' && !v.accepted).length;
   const counted = [errCount ? `${errCount} error${errCount === 1 ? '' : 's'}` : '', openCount ? `${openCount} to route` : ''].filter(Boolean).join(', ')
     || (warnCount ? `${warnCount} warning${warnCount === 1 ? '' : 's'}` : 'No problems');
   const setView = (v: View) => {

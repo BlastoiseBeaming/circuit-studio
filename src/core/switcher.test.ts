@@ -50,6 +50,15 @@ describe('finding switching regulators', () => {
     expect(s.hot.map((h) => [h.net, h.at.pads, h.caps[0].ref])).toEqual([['VBAT', ['1'], 'C1'], ['+3V3', ['5'], 'C2']]);
   });
 
+  it('goes by the pins called VIN and VOUT of such a chip, though a divider hangs on its input', () => {
+    // The divider that sets the voltage a chip starts at looks like one that sets its output. Here it hangs on the
+    // battery, and the output has none: the output is still the pin called VOUT, and no part is taken for feedback.
+    const p = produce(stepUpDown(), (d) => { d.board.components.find((c) => c.ref === 'R1')!.padNets['1'] = 'VBAT'; });
+    const s = one(p);
+    expect(s).toMatchObject({ kind: 'step-up/down', input: 'VBAT', output: '+3V3', feedback: null });
+    expect(s.hot.map((h) => [h.net, h.at.pads])).toEqual([['VBAT', ['1']], ['+3V3', ['5']]]);
+  });
+
   it('tells up from down without a diode or a divider: by pin names', () => {
     // The same board with the parts round it swapped: the chip feeds a fixed output.
     const fixed = (pins: Record<string, string>): Project => produce(stepDown(), (d) => {

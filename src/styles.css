@@ -159,6 +159,8 @@ textarea.input { resize: vertical; min-height: 60px; }
 .pin-table { border: 1px solid var(--line); border-radius: 6px; max-height: 240px; overflow: auto; font-size: 12px; }
 .pin-row { display: grid; grid-template-columns: 44px 1fr auto; gap: 8px; padding: 3px 8px; border-bottom: 1px solid var(--line); }
 .pin-row:last-child { border-bottom: 0; }
+.pin-row.with-use { grid-template-columns: 44px 1fr auto 86px; align-items: center; }
+.pin-use { padding: 1px 4px; font-size: 11px; }
 .pin-row.as-btn { width: 100%; background: transparent; border-left: 0; border-right: 0; border-top: 0; text-align: left; cursor: pointer; grid-template-columns: 44px 1fr; }
 .pin-row.as-btn:hover { background: var(--bg-3); }
 .part-card { border: 1px solid var(--line); border-radius: 8px; padding: 9px; display: flex; flex-direction: column; gap: 4px; background: var(--bg); }
@@ -199,6 +201,16 @@ textarea.input { resize: vertical; min-height: 60px; }
 .check-row.error .icon { color: var(--err); }
 .check-row.warning .icon { color: var(--warn); }
 .check-row.open .icon { color: var(--warn); }
+.check-row.accepted .icon { color: var(--muted); }
+.check-row.accepted { color: var(--muted); }
+.check-item { display: flex; flex-direction: column; gap: 3px; }
+.check-pair { display: flex; gap: 2px; align-items: flex-start; }
+.check-pair .check-row { flex: 1; min-width: 0; }
+.check-accept { flex: none; color: var(--muted); white-space: nowrap; }
+.check-why { display: flex; gap: 6px; padding: 0 0 4px 22px; }
+.check-why .input { flex: 1; min-width: 0; }
+.check-note { display: block; font-style: normal; color: var(--muted); margin-top: 2px; }
+.check-accepted > summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 4px 0; }
 .all-clear { display: flex; align-items: center; gap: 10px; color: var(--ok); padding: 14px 4px; }
 
 /* ---------------------------------------------------------- editor */
