@@ -6,7 +6,7 @@ import type { BoardComponent, CopperLayer, OutlinePath, Project, Zone } from '..
 import { copperItems, analyzeConnectivity, courtyardBBox, syncBoard } from '../core/board';
 import { DRIFT_CODES, runDrc } from '../core/drc';
 import { copperLayers, primBBox } from '../core/shapes';
-import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, pointInPoly, rectOutline, rotatePt, polyBBox } from '../core/geom';
+import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, pointInPoly, rectOutline, rotatePt, polyBBox, selfCrossing } from '../core/geom';
 import { buildNetlist } from '../core/netlist';
 import { strokeWidth, textWidth } from '../core/strokeFont';
 import { applyLabels, tidyLabels } from '../core/labels';
@@ -24,7 +24,7 @@ import { applyPlacement, type Edge, edgeSpots, isOnBoard, opensOntoBoard, sugges
 import { FINE_PITCH_RULES, routeBudget, tooFineForRules, type AutorouteResult } from '../pcb/autoroute';
 import { applyLayout } from '../pcb/autolayout';
 import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
-import { edit, type Handler, num, obj, str, ToolError } from './toolkit';
+import { coversBoard, edit, type Handler, num, obj, pourLine, str, ToolError } from './toolkit';
 import { arrangeLoose } from './draw';
 
 export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
@@ -124,7 +124,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'add_copper_pour',
-    description: 'Add a copper pour (plane) covering the whole board on one copper layer, connected to one net, typically GND on the bottom layer. The pour keeps clear of other nets automatically and connects every pad and via of its net that it reaches, which removes most ground routing. Run update_board first so the parts are on the board.',
+    description: 'Add a copper pour (plane) covering the whole board on one copper layer, connected to one net, typically GND on the bottom layer. The pour keeps clear of other nets automatically and connects every pad and via of its net that it reaches, which removes most ground routing. Run update_board first so the parts are on the board. For copper over a part of the board only, in any shape, use add_copper_area.',
     input_schema: obj({
       net: str('Net the pour connects to, e.g. "GND"'),
       layer: { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'], description: 'Copper layer, default B.Cu' },
@@ -138,12 +138,12 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'remove_copper_pour',
-    description: 'Remove the copper pours of a net, on one layer or on all.',
-    input_schema: obj({ net: str('Net of the pour'), layer: { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'], description: 'Only this layer (optional)' } }, ['net']),
+    description: 'Remove copper pours and copper areas: the one with a given id (get_board lists them), or all those of a net, on one layer or on all.',
+    input_schema: obj({ id: str('Id of the one pour or area to remove'), net: str('Net whose pours and areas go'), layer: { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'], description: 'With net: only this layer (optional)' } }),
   },
   {
     name: 'autoroute',
-    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so, and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
+    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so (add_copper_area then gives it the room a track does not have), and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
     input_schema: obj({
       nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' },
       again: { type: 'boolean', description: 'Take the existing tracks and vias off and route afresh; kept only if fewer connections stay open than now' },
@@ -251,26 +251,11 @@ function placementProblems(p: Project, ref: string): string[] {
   return [...new Set(out)].slice(0, 12);
 }
 
-const coversBoard = (pts: number[]): number[] => {
+const extentOf = (pts: number[]): number[] => {
   const xs = pts.filter((_, i) => i % 2 === 0), ys = pts.filter((_, i) => i % 2 === 1);
   return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
 };
 const wholeBoard = (b: BBox): number[] => [b.x1 - 1, b.y1 - 1, b.x2 + 1, b.y1 - 1, b.x2 + 1, b.y2 + 1, b.x1 - 1, b.y2 + 1];
-
-/** True when two edges of a closed polygon cross, which would make it no shape at all. */
-function selfCrossing(pts: number[]): boolean {
-  const n = pts.length / 2;
-  const at = (i: number): [number, number] => [pts[(i % n) * 2], pts[(i % n) * 2 + 1]];
-  const side = (a: [number, number], b: [number, number], c: [number, number]) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      const a = at(i), b = at(i + 1), c = at(j), d = at(j + 1);
-      if (side(a, b, c) !== side(a, b, d) && side(c, d, a) !== side(c, d, b)) return true;
-    }
-  }
-  return false;
-}
 
 // -------------------------------------------------------------- handlers
 
@@ -279,7 +264,7 @@ const openLine = (f: AutorouteResult['failed'][number]): string => `${f.net}: ${
 /** What the router has to say about currents: connections it would not make too thin, and power parts without a ground via of their own. */
 const forCurrent = (r: AutorouteResult): Record<string, string | number> => ({
   ...(r.groundVias ? { ground_vias_added: r.groundVias, ground_vias_are: 'Vias from the ground pads of parts that carry a current into the ground pour, beside each pad: what comes in through such a part goes back that way. They are counted in the vias, and are no connection that was open.' } : {}),
-  ...(r.failed.some((f) => f.why) ? { left_open_for_current: 'Where a current is stated, the router joins the parts it goes through by copper that carries it, or not at all: a thin track there would look finished and overheat. Make room (move the parts closer together or other parts out of the way), give the net a copper pour on the layer its parts are on (add_copper_pour), or route it by hand; check_board judges what you lay.' } : {}),
+  ...(r.failed.some((f) => f.why) ? { left_open_for_current: 'Where a current is stated, the router joins the parts it goes through by copper that carries it, or not at all: a thin track there would look finished and overheat. Make room (move the parts closer together or other parts out of the way), give the net a copper area that takes in the pads to be joined (add_copper_area; on another layer where theirs is full, and autoroute brings them down into it), or route it by hand; check_board judges what you lay.' } : {}),
   ...(r.ungrounded?.length ? { no_ground_via: `${r.ungrounded.slice(0, 12).join(', ')}: ${r.ungrounded.length === 1 ? 'this ground pad of a part that carries a current has' : 'these ground pads of parts that carry a current have'} no via of ${r.ungrounded.length === 1 ? 'its' : 'their'} own into the ground pour, there was no room beside ${r.ungrounded.length === 1 ? 'it' : 'them'}. look_at_board there and place_via by hand where it fits.` } : {}),
 });
 
@@ -320,7 +305,7 @@ export const boardHandlers: Record<string, Handler> = {
       })),
       ...(missing.length ? { missing_from_board: missing } : {}),
       copper_free_areas: keepoutAreas(p).map((a) => ({ ...(a.ref ? { of: a.ref } : {}), box: boxText(polyBBox(a.pts)) })),
-      pours: b.zones.filter((z) => !z.keepout).map((z) => ({ net: z.net, layer: z.layer, has_copper: (fills.get(z.id) ?? []).length > 0 })),
+      pours: b.zones.filter((z) => !z.keepout).map((z) => pourLine(p, z, fills)),
       tracks: b.tracks.length,
       vias: b.vias.length,
       unrouted_connections: analyzeConnectivity(p).ratsnest.length,
@@ -358,7 +343,7 @@ export const boardHandlers: Record<string, Handler> = {
       d.board.outline = outline;
       // Pours drawn over the whole board go on covering it.
       for (const z of d.board.zones) {
-        const [x1, y1, x2, y2] = coversBoard(z.pts);
+        const [x1, y1, x2, y2] = extentOf(z.pts);
         if (z.pts.length === 8 && x1 <= old.x1 && y1 <= old.y1 && x2 >= old.x2 && y2 >= old.y2) z.pts = wholeBoard(next);
       }
       // Parts still parked keep clear of a board that grew towards them.
@@ -597,7 +582,7 @@ export const boardHandlers: Record<string, Handler> = {
     const layer = (typeof input.layer === 'string' ? input.layer : 'B.Cu') as CopperLayer;
     if (!copperLayers(p.board.copperLayers).includes(layer)) throw new ToolError(`The board has ${p.board.copperLayers} copper layers, so there is no ${layer}.`);
     knownNets(p, [net]);
-    if (p.board.zones.some((z) => z.net === net && z.layer === layer)) throw new ToolError(`There is already a ${net} pour on ${layer}.`);
+    if (p.board.zones.some((z) => !z.keepout && z.net === net && z.layer === layer && coversBoard(p, z))) throw new ToolError(`There is already a ${net} pour on ${layer}.`);
     const id = uid('z');
     edit(ctx, (d) => {
       d.board.zones.push({ id, net, layer, pts: wholeBoard(outlineBBox(p.board.outline)), ...(input.relief && input.relief !== 'through-hole' ? { relief: input.relief as Zone['relief'] } : {}) });
@@ -627,14 +612,15 @@ export const boardHandlers: Record<string, Handler> = {
 
   remove_copper_pour(input, ctx) {
     const p = doc.get();
-    const net = String(input.net).trim();
-    const hit = p.board.zones.filter((z) => z.net === net && (input.layer === undefined || z.layer === input.layer));
-    if (!hit.length) throw new ToolError(`There is no ${net} pour${input.layer ? ` on ${input.layer}` : ''}.`);
+    if (input.id === undefined && input.net === undefined) throw new ToolError('Say which: the id of one pour or area, or the net whose pours go.');
+    const net = String(input.net ?? '').trim();
+    const hit = p.board.zones.filter((z) => !z.keepout && (input.id !== undefined ? z.id === String(input.id) : z.net === net && (input.layer === undefined || z.layer === input.layer)));
+    if (!hit.length) throw new ToolError(input.id !== undefined ? `There is no pour or area with the id ${String(input.id)}. get_board lists them.` : `There is no ${net} pour${input.layer ? ` on ${input.layer}` : ''}.`);
     const ids = new Set(hit.map((z) => z.id));
     edit(ctx, (d) => {
       d.board.zones = d.board.zones.filter((z) => !ids.has(z.id));
     });
-    return { removed: hit.map((z) => `${z.net} on ${z.layer}`), unrouted_connections: analyzeConnectivity(doc.get()).ratsnest.length };
+    return { removed: hit.map((z) => `${z.net} on ${z.layer}${coversBoard(p, z) ? '' : ` (the area ${z.id})`}`), unrouted_connections: analyzeConnectivity(doc.get()).ratsnest.length };
   },
 
   async autoroute(input, ctx) {

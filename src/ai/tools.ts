@@ -24,6 +24,7 @@ import { BlockError, BLOCKS, findBlock, formatOhms, nearestStandard, SERIES } fr
 import { isOnBoard } from '../pcb/autoplace';
 import { BOARD_TOOLS, boardHandlers } from './boardTools';
 import { describeRouteCall, ROUTE_TOOLS, routeHandlers } from './routeTools';
+import { AREA_TOOLS, areaHandlers, describeAreaCall } from './areaTools';
 import { SIM_TOOLS, simHandlers } from './simTools';
 import { edit, type Handler, type Input, num, obj, type Schema, str, type ToolContext, ToolError } from './toolkit';
 import type { CadPart } from '../parts/types';
@@ -167,6 +168,7 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
   ...SIM_TOOLS,
   ...BOARD_TOOLS,
   ...ROUTE_TOOLS,
+  ...AREA_TOOLS,
 ].map((t) => ({ ...t, eager_input_streaming: true }));
 
 // ------------------------------------------------------------- validation
@@ -736,6 +738,7 @@ const handlers: Record<string, Handler> = {
   ...simHandlers,
   ...boardHandlers,
   ...routeHandlers,
+  ...areaHandlers,
 };
 
 export { newToolContext, type ToolContext } from './toolkit';
@@ -802,11 +805,11 @@ export function describeCall(name: string, input: unknown): string {
     case 'autoroute': return 'Autorouting the board';
     case 'clear_routing': return Array.isArray(i.nets) && i.nets.length ? `Clearing the tracks of ${i.nets.join(', ')}` : 'Clearing all tracks';
     case 'add_copper_pour': return `Adding a ${i.net ?? ''} copper pour on ${i.layer ?? 'B.Cu'}`;
-    case 'remove_copper_pour': return `Removing the ${i.net ?? ''} copper pour`;
+    case 'remove_copper_pour': return i.id ? 'Removing a copper area' : `Removing the ${i.net ?? ''} copper pour`;
     case 'add_board_text': return `${i.remove ? 'Removing' : 'Printing'} "${i.text ?? ''}" on the board`;
     case 'check_board': return 'Checking the board';
     case 'accept_warnings': return i.bring_back === true ? 'Making accepted warnings count again' : `Accepting ${Array.isArray(i.warnings) ? i.warnings.length : 0} warning${Array.isArray(i.warnings) && i.warnings.length === 1 ? '' : 's'} as harmless here`;
     case 'set_pin_use': return `Noting what ${Array.isArray(i.pins) ? i.pins.join(', ') : ''} ${Array.isArray(i.pins) && i.pins.length === 1 ? 'is' : 'are'} for`;
-    default: return describeRouteCall(name, i) ?? name;
+    default: return describeRouteCall(name, i) ?? describeAreaCall(name, i) ?? name;
   }
 }

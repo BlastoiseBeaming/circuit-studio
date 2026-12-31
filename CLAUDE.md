@@ -106,6 +106,15 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   changes goes through `edit` in `toolkit.ts`, which also notes it for the `undo` tool (`takeBack`): a tool that
   changed the design another way would be invisible to it. `save_board` / `restore_board` keep board states by
   reference for the page's lifetime, never in the project.
+- Copper areas: a pour of any shape is a `Zone` like any other, and nothing marks it as an area; what tells a pour over
+  the whole board from one is `coversBoard` (`src/ai/toolkit.ts`). A pour that nothing of its net touches has no
+  copper (`zoneFills` leaves such pieces out, everywhere: checks, Gerber, 3D); where it would have copper is
+  `unfedFills` (`zones.ts`), for whoever has to get into it: the router (`dry` and `unfed` in `autoroute.ts`, sampled
+  where pads of the net lie over the piece, and somewhere to arrive only when a pad that is not yet joined to the
+  side the search starts from lies over it), the assistant's picture of the board (`~`) and its lists of pours
+  (`pourLine`). How wide a piece of fill is between pads is `narrowestBetween` (`zones.ts`): by what a disc of that
+  width gets through, which is the pieces of the copper taken back by half the width, never that grown back out
+  again (the two sides of a short neck meet again in the middle of it).
 - The router is given work, not time: `AutorouteOptions.timeBudgetMs` is counted in steps of the search (`STEP_MS`,
   `TRY_MS`, `ITEM_MS`, `CELL_MS`, `SETUP_MS` in `autoroute.ts`, fitted to one computer), so the same board comes out the
   same however busy the machine is. The clock only steps in at three times that and marks the result `byClock`; whoever
@@ -179,7 +188,7 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1264 passing,
+Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1322 passing,
 `npm run test:ui`: 41 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
@@ -403,7 +412,7 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
 
 MCP server (2026-12-23, asked for by the user: "to use it here too"):
 - `.mcp.json` registers `circuit-studio` for Claude Code sessions in this folder (the desktop app's Code tab reads
-  it too); tools show up as `mcp__circuit-studio__<name>`. 51 tools: the assistant's 47 and `app_status`,
+  it too); tools show up as `mcp__circuit-studio__<name>`. 52 tools: the assistant's 48 and `app_status`,
   `use_project`, `new_project`, `show_view`. The instructions it sends are `OUTSIDE_INSTRUCTIONS` (Claude Code shows
   the first 4096 characters; a test keeps them shorter).
 - It works on the project in an open tab, live, and stays in the tab it was first used in (the one used last at that
@@ -671,9 +680,10 @@ missed while finishing that board by hand, router, checker and tools, and said: 
   rule for vias set beside another afterwards (`viaCount.ts`) goes by the width of the track, not by a current (where
   a current is known the router counts them by it, see below); KiCad files carry neither the marks on pins, nor
   accepted warnings, nor the copper thickness; warnings of the schematic check cannot be accepted.
-- Of what the assistant listed, the router followed on 2026-12-30 (next section). Not started: tools (copper areas of
-  any shape, a path between two pins listed, a track changed in place, several vias at once, export, saved states
-  that outlive the page), and converters with separate transistors with parts placed along the way of the current.
+- Of what the assistant listed, the router followed on 2026-12-30 (next section) and copper areas of any shape on
+  2026-12-31 (the section after it). Not started: the other tools (a path between two pins listed, a track changed
+  in place, several vias at once, export, saved states that outlive the page), and converters with separate
+  transistors with parts placed along the way of the current.
 
 The router, taught where the current goes (2026-12-30; the second part of what the in-app assistant listed after
 finishing that board by hand; the user: "Start the router"):
@@ -748,14 +758,81 @@ finishing that board by hand; the user: "Start the router"):
   part; where it did, the look at the end would take the track out).
 - Not checked: the tools with the live assistant, and the user's open project: only backup copies of it were read,
   routed from nothing and, once, finished as it stood.
-- Limits: a pour on another layer that nothing of its net touches yet has no copper (`zones.ts` drops such
-  islands), so the router does not see it and nothing drops into it: pour where the parts are, or have a part with
-  a hole feed it. A trunk does not go inside the board at all unless the copper there carries the current at the
-  width for outside: a wider track there is not tried. Where a part's pads share a current, the way of the first
+- Limits: a pour on another layer that nothing of its net touched yet had no copper for the router to see, so
+  nothing dropped into it (mended on 2026-12-31, see "Copper areas of any shape" below). A trunk does not go inside
+  the board at all unless the copper there carries the current at the width for outside: a wider track there is
+  not tried. Where a part's pads share a current, the way of the first
   is sized for one pad; the look at the end catches what that leaves, at the price of routes laid twice. The
   ground vias take the nearest free place and know nothing of their neighbours' way out. And the router knows what
   the check knows: a pour carries anything, currents are not followed through transistors and measuring
   resistors, any pad is taken to cool a neck however small it is.
+
+Copper areas of any shape (2026-12-31; the first of the tools the in-app assistant had asked for after finishing that
+board by hand; the user: "Start with copper areas"):
+- Why first: the router and the board check both answer "give this net copper" where a heavy current has no room for
+  a track, and an assistant could only pour a whole layer.
+- `add_copper_area` (`src/ai/areaTools.ts`). The shape is said, one way of four: `around` pads (their outline without
+  a dent, with a margin of 0.5 mm unless told; a part alone stands for all its pads on the net; the layer follows
+  from surface-mount pads that are on one side), `along` a line at a width, a `box`, or the corners (`points`).
+  `src/core/areaShapes.ts` makes the outlines (corners rounded with chords at most 0.03 mm inside the arc, kept to the
+  micron). The area is a pour like any other: it keeps clear of other nets, joins what it reaches of its own, and in
+  a larger pour of another net it keeps its place. Its pads are solid unless `relief` is asked for. `instead_of`
+  puts it in the place of another in one step (the same shape in its own place asks again what has come of it);
+  `remove_copper_pour` takes an `id`; `get_board` and `look_at_board` list every pour with its id, what it covers
+  ("the whole board" or a box) and whether it has copper.
+- The answer says what came of it, because what is left of a pour is never what was drawn: the copper in mm2; the
+  pads it joins, piece by piece where other nets cut it apart; pads in it that the copper does not get to, with the
+  nearest thing in the way; pads on another layer that lie over it and need a via each; what of other nets lies in
+  it; pours of other nets it meets, and which gives way; how wide it is at its narrowest between the pads and vias
+  it joins, in steps of 0.05 mm and never more than there is, held against the width the net's stated current asks
+  for on that layer; and what it waits for where it has no copper.
+- The narrowest place was first measured the usual way, by taking away what is narrower than a width and growing
+  the rest back, and came out as 1.6 mm for a neck of 0.95 mm: what is left on either side of a short neck reaches
+  into it again from both ends and meets. It now goes by what a disc gets through (see Conventions). Pads count as
+  in the copper across the gap that thermal relief leaves, so spokes are not taken for the narrow place.
+- A pour on a layer where nothing of its net is has no copper, and never had: the fill leaves out what nothing
+  feeds. The tool says so ("No copper yet ... place_via at the pads over it, or autoroute"), the board's picture
+  draws such a piece as `~`, and one via of the net in it makes it copper. The board check's `zone-empty` warning
+  was there before and still says it.
+- The router could not see such a pour, which was the limit written down the day before: with the parts on the
+  front and ground poured on the back, ground was laid as tracks across the board until some via happened to land
+  in the pour. Now the pieces that wait are sampled like copper where pads of their net lie over them. One is
+  somewhere to arrive only when a pad that is not joined to the side the search starts from lies over it: then that
+  side comes down into it by a via, the connection comes round again, and the other side comes down too. A known
+  current comes down by its group of vias, judged as laid like any trunk. Other nets pay for crossing such a piece
+  what they pay for crossing any pour. An area in a plane of another net is reached by vias though no track of its
+  net may go on that layer.
+- Measured. Four ground pads in the corners of a board with five signals between them and ground poured on the
+  back: four vias, one beside each pad, and no ground track longer than 1.5 mm. A 5 A supply walled off on the
+  front with an area on the back under both its parts: three vias at either end, nothing laid twice, no warning
+  about the current. The RP2040 board, 16 arrangements with the app's allowance for each, counted by work alone so
+  that two runs can be held against each other: 15 complete before, 16 now (number 2, which used to leave one
+  connection open, closes it; most arrangements lay the same number of tracks and vias as before). A backup copy
+  of the user's board of 267 parts routed from nothing with the planes kept whole: 3668 tracks, 399 vias and 10 open
+  either way, the work differing by one in 145 000, 356 s before and 366 s now with both running at once.
+- Checked: tests without a browser for the outlines, the pieces that wait and the narrowest place
+  (`src/core/areas.test.ts`), the tool and what it answers (`src/ai/areaTools.test.ts`), and the router
+  (`src/pcb/routeDry.test.ts`); the click-through test that works in the page through the real MCP server lays an
+  area round two pads, sees it drawn and takes it away again (`e2e/mcp.spec.ts`; the picture it took was looked at).
+  Deliberate mistakes: 161, all noticed in the end, 8 only after something was done about them. Seven got tests
+  (nothing had held a pad in a hole of the copper, a pad of the other side that is not "missed", an area inside the
+  board where the current asks for more, two pieces with a narrow place each, a pour removed on one layer of two,
+  one pad alone over the bare half of a pour that is half fed, and the pieces that wait being worked out a second
+  time, for which the fill code got a counter); one was a guard that changed nothing and went. Writing the list
+  had already taken out six more lines of that kind.
+- On the way: `selfCrossing` moved to `geom.ts`; a ground pad of the front on a board with ground poured on the back
+  now gets its via by being routed, so two tests of the ground vias that had relied on the pour being out of reach
+  were given a board on which it is.
+- Not checked: the tool with the live assistant; and the user's open project, of which only a backup copy was read
+  and routed.
+- Limits. The board check still takes a pour to carry any current: the narrow place is said by the tool when the
+  area is made or asked about again, not by `check_board`, and nothing judges it when a track is laid across the
+  area later. A short neck between wide copper is held against the width a long track would need, which is harsh,
+  and the answer says so. `around` is an outline without a dent, so an L round a corner needs `points`; an outline
+  has no hole, so a strip along a line that comes round takes in what it encloses. A pad is in the copper when its
+  middle is. The router's rule for arriving in a piece that waits goes by pads: a track of the net that passes
+  over one is not counted. The editor has no tool of its own for these shapes: a person draws a pour corner by
+  corner, as before.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors

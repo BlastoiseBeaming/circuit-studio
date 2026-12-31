@@ -609,6 +609,15 @@ describe('the ground pads of parts that carry a current', () => {
     const pad = copperItems(p).find((i) => i.label === label)!;
     return r.vias.filter((v) => v.net === 'GND' && primPointGap(pad.prim, v.x, v.y) < reach);
   };
+  /**
+   * The same with the small part right beside the connector's ground pad: the two are joined by a short track on the
+   * front, and nothing else of ground is there to meet in the pour on the back, so no route goes down into it.
+   */
+  const beside = (p: Project): Project =>
+    produce(p, (d) => {
+      const pad = copperItems(p).find((i) => i.label === 'J1.2')!;
+      Object.assign(d.board.components.find((c) => c.ref === 'R5')!, { x: pad.x + 2, y: pad.y });
+    });
 
   it('get vias of their own into the ground pour, as many as carry it back', () => {
     const p = grounded();
@@ -667,9 +676,10 @@ describe('the ground pads of parts that carry a current', () => {
       return { vias: round.findIndex((l) => l.startsWith('ground vias for')), last: round.map((l, i) => (l.includes(': routed') ? i : -1)).filter((i) => i >= 0).pop()! };
     };
     // One ampere through the connector: one via, when everything else is laid.
-    const light = produce(grounded(), (d) => { d.board.rules.netCurrents = { VBUS: 1 }; });
+    const light = produce(beside(grounded()), (d) => { d.board.rules.netCurrents = { VBUS: 1 }; });
     expect(turn(light).vias).toBeGreaterThan(turn(light).last);
     expect(near(light, autoroute(light), 'J1.2')).toHaveLength(1);
+    expect(autoroute(light).groundVias).toBe(1);
     expect(turn(grounded()).vias).toBeLessThan(turn(grounded()).last);
     // A regulator's power parts get theirs at the end, as they always did, unless what it carries puts it first.
     const bare = stepDown();
@@ -760,11 +770,20 @@ describe('the ground pads of parts that carry a current', () => {
   });
 
   it('none where no current is known, and none for a part that carries little', () => {
-    const none = produce(grounded(), (d) => { d.board.rules.netCurrents = {}; });
+    const none = produce(beside(grounded()), (d) => { d.board.rules.netCurrents = {}; });
     // The pad is joined to the resistor by a track on the front, as any pad would be.
     expect(near(none, autoroute(none), 'J1.2')).toEqual([]);
-    const little = produce(grounded(), (d) => { d.board.rules.netCurrents = { VBUS: 0.5 }; });
+    const little = produce(beside(grounded()), (d) => { d.board.rules.netCurrents = { VBUS: 0.5 }; });
     expect(near(little, autoroute(little), 'J1.2')).toEqual([]);
+    // With the resistor at the far end of the board the two meet in the pour on the back, each by the one via any
+    // pad gets to be joined at all: still none that is there for a current.
+    const far = produce(grounded(), (d) => { d.board.rules.netCurrents = {}; });
+    const r = autoroute(far);
+    expect(r.failed).toEqual([]);
+    expect(near(far, r, 'J1.2')).toHaveLength(1);
+    expect(near(far, r, 'R5.1')).toHaveLength(1);
+    expect(r.groundVias).toBeUndefined();
+    expect(r.tracks.filter((t) => t.net === 'GND').every((t) => Math.hypot(t.x2 - t.x1, t.y2 - t.y1) < 1.5)).toBe(true);
   });
 });
 

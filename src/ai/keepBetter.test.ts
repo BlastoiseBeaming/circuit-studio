@@ -151,7 +151,7 @@ describe('what the router says about a current', () => {
     const r = await call<{ still_unrouted: string[]; left_open_for_current?: string; no_ground_via?: string }>('autoroute');
     expect(r.still_unrouted).toEqual([`A: R2.1 to R3.1 (left open: ${why})`, 'IN: R1.1 to R9.1']);
     expect(r.left_open_for_current).toMatch(/copper that carries it, or not at all/);
-    expect(r.left_open_for_current).toMatch(/add_copper_pour/);
+    expect(r.left_open_for_current).toMatch(/add_copper_area/);
     expect(r.no_ground_via).toMatch(/^U1\.5, J1\.4: these ground pads of parts that carry a current have no via of their own/);
     // One pad is spoken of as one.
     found.route = () => routed([], { ungrounded: ['U1.5'] });

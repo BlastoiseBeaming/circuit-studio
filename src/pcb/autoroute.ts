@@ -34,11 +34,11 @@
 // It is meant for ordinary boards. Differential pairs and length matching are
 // beyond it.
 import type { CopperLayer, Project, Track, Via } from '../core/types';
-import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyArea } from '../core/geom';
+import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyArea, polyBBox } from '../core/geom';
 import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trackPrim, viaPrim } from '../core/shapes';
 import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
-import { planeLayers, pointInFill, zoneFills } from '../core/zones';
+import { planeLayers, pointInFill, unfedFills, zoneFills } from '../core/zones';
 import { currentParts, LEEWAY, thinTracks, trackWidthOf } from '../core/heat';
 import { copperOf, neckAmps, RISE, trackAmps, viaAmps, widthForCurrent } from '../core/ampacity';
 import { carried, netCopper } from '../core/flow';
@@ -789,19 +789,38 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   // copper to start from or arrive at, and other nets' pours are merely better left whole.
   // A new track can cut an island in two, so this is sampled again after every route: an old
   // picture would call a pad joined to copper that is by then on the far side of a track.
+  //
+  // A pour on a layer where nothing of its net is yet has no copper: the fill leaves out what
+  // nothing feeds. Such a piece is still where copper will be the moment a via of the net lands
+  // in it, so it is sampled too (`unfed`), where copper of its net lies over it on another layer:
+  // parts on top and their ground poured on the bottom meet there, each by a via of its own.
   const zoneNet = new Int32Array(plane * L);
   const zoneIsland = new Int32Array(plane * L);
+  const unfed = new Uint8Array(plane * L);
   const toll = new Float32Array(plane * L);
   const tollOf = board.zones.map((z) => (Math.abs(polyArea(z.pts)) < 0.6 * boardSize ? SUPPLY_POUR_COST : POUR_COST));
-  let zones: { z: Project['board']['zones'][number]; zi: number; l: number; fill: number[][][] }[] = [];
-  const samplePours = (fills: ReturnType<typeof zoneFills>) => {
+  /** Per pour with something to it: its copper, and after it the pieces nothing feeds yet, each with the pads of its net that lie over it. */
+  let zones: { z: Project['board']['zones'][number]; zi: number; l: number; fill: number[][][]; dry: { region: number[][]; over: CopperItem[] }[] }[] = [];
+  const samplePours = (p: Project) => {
+    const fills = zoneFills(p), waiting = unfedFills(p);
     zoneNet.fill(0);
     zoneIsland.fill(0);
-    zones = board.zones.map((z, zi) => ({ z, zi, l: layers.indexOf(z.layer), fill: fills.get(z.id) ?? [] })).filter((q) => q.l >= 0 && q.fill.length);
+    unfed.fill(0);
+    zones = board.zones
+      .map((z, zi) => {
+        // Only pads can lie over such a piece and not be in it: a via or a pin with a hole would feed it.
+        const pads = waiting.has(z.id) ? (itemsOf.get(z.net) ?? []).filter((it) => it.kind === 'pad') : [];
+        const dry = (waiting.get(z.id) ?? []).map((region) => {
+          const b = polyBBox(region[0]);
+          return { region, over: pads.filter((it) => it.x >= b.x1 && it.x <= b.x2 && it.y >= b.y1 && it.y <= b.y2 && pointInFill([region], it.x, it.y) >= 0) };
+        });
+        return { z, zi, l: layers.indexOf(z.layer), fill: fills.get(z.id) ?? [], dry: dry.filter((q) => q.over.length) };
+      })
+      .filter((q) => q.l >= 0 && q.fill.length + q.dry.length > 0);
     const xs: number[] = [];
-    for (const { z, zi, l, fill } of zones) {
+    for (const { z, zi, l, fill, dry } of zones) {
       const zid = idOf(z.net);
-      fill.forEach((region, ri) => {
+      [...fill, ...dry.map((q) => q.region)].forEach((region, ri) => {
         let by0 = Infinity, by1 = -Infinity;
         for (let k = 1; k < region[0].length; k += 2) {
           by0 = Math.min(by0, region[0][k]);
@@ -826,13 +845,14 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
               zoneNet[at] = zid;
               toll[at] = tollOf[zi];
               zoneIsland[at] = zi * 4096 + ri + 1;
+              if (ri >= fill.length) unfed[at] = 1;
             }
           }
         }
       });
     }
   };
-  samplePours(zoneFills(work));
+  samplePours(work);
   let poursStale = false;
 
   const poured = new Set(board.zones.map((z) => z.net));
@@ -1105,7 +1125,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       // while there is still room beside their pads.
       const nets = heavyOrder.filter((n) => poured.has(n) && trunks.has(n) && wanted(n));
       if (nets.length) {
-        if (poursStale) samplePours(zoneFills(work));
+        if (poursStale) samplePours(work);
         poursStale = false;
         const into = queue(nets.flatMap((n) => dropOf(n).ratsnest));
         if (into.length) {
@@ -1125,7 +1145,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     if (!todo.length && poured.size) {
       todo = queue(netOrder.filter((n) => poured.has(n) && wanted(n)).flatMap((n) => filledOf(n).ratsnest));
       view = filledOf;
-      if (poursStale) samplePours(zoneFills(work));
+      if (poursStale) samplePours(work);
       poursStale = false;
     }
     if (!todo.length) {
@@ -1348,8 +1368,18 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       }
     }
     if (poured.has(r.net)) {
+      // A piece of the pour that nothing feeds yet is somewhere to arrive only where copper of the net that is
+      // not joined to this side lies over it: that copper can come down into it too, and the two have met.
+      const meets = new Set<number>();
+      for (const { z, zi, fill, dry } of zones) {
+        if (z.net !== r.net) continue;
+        dry.forEach((q, k) => {
+          if (q.over.some((it) => conn.cluster.get(it.key) !== srcCluster)) meets.add(zi * 4096 + fill.length + k + 1);
+        });
+      }
       for (let at = 0; at < plane * L; at++) {
         if (zoneNet[at] !== id || self[at] || (owner[at] !== 0 && owner[at] !== id)) continue;
+        if (unfed[at] && !meets.has(zoneIsland[at])) continue;
         own(at, sourceIslands.has(zoneIsland[at]) ? 1 : 2);
       }
     }

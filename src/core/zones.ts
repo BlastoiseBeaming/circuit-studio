@@ -187,6 +187,8 @@ interface Memo {
   cells: Map<string, Paths>;
   tiles: Map<string, Tile>;
   fill: ZoneFill;
+  /** The pieces that were left out because nothing of the zone's net touches them: copper the day something does. */
+  dead: ZoneFill;
   /** A number of its own for every fill that came out differently. */
   serial: number;
   copper?: Paths;
@@ -194,8 +196,8 @@ interface Memo {
 
 const memos = new Map<string, Memo>();
 let serials = 0;
-/** How many squares the last fills were made of, and how many of those had to be worked out: for tests and for measuring. */
-export const fillWork = { squares: 0, made: 0 };
+/** How many squares the last fills were made of, how many of those had to be worked out, and how often the fills of a board were gone through at all: for tests and for measuring. */
+export const fillWork = { squares: 0, made: 0, boards: 0 };
 
 /** Cut a shape into the squares it reaches, each with a rim of `rim` Clipper units: halves, and halves of those. */
 function squaresOf(shape: Paths, rim: number, tile: number): Map<string, Paths> {
@@ -314,7 +316,7 @@ function fillOne(project: Project, zone: Zone, given: Given, before: Memo | unde
   const base = JSON.stringify([zone.pts, zone.net, zone.layer, clearance, zone.relief ?? '', w, holeGap, tileMm, given.boardKey, others.map((o) => o.serial)]);
   const sig = `${base}\n${items.map((it) => it.key).join(';')}\n${holes.map((h) => h.key).join(';')}`;
   if (before && before.sig === sig) return before;
-  const done = (fill: ZoneFill, cells: Map<string, Paths>, tiles: Map<string, Tile>, fed = ''): Memo => ({ base, sig, fed, cells, tiles, fill, serial: ++serials });
+  const done = (fill: ZoneFill, cells: Map<string, Paths>, tiles: Map<string, Tile>, fed = '', dead: ZoneFill = []): Memo => ({ base, sig, fed, cells, tiles, fill, dead, serial: ++serials });
   if (zone.pts.length < 6 || !given.boardArea.length) return done([], new Map(), new Map());
 
   const tile = Math.round(tileMm * S);
@@ -399,7 +401,7 @@ function fillOne(project: Project, zone: Zone, given: Given, before: Memo | unde
     for (const path of spokesFor(relieved, gap, w, solid, main, area)) copper.push(path);
   }
 
-  const out: ZoneFill = [];
+  const out: ZoneFill = [], dead: ZoneFill = [];
   for (const ex of toExPolygons(copper)) {
     const outer = fromPath(ex.outer);
     if (outer.length < 6) continue;
@@ -411,24 +413,36 @@ function fillOne(project: Project, zone: Zone, given: Given, before: Memo | unde
       y1 = Math.min(y1, outer[i + 1]);
       y2 = Math.max(y2, outer[i + 1]);
     }
-    // An island touching nothing on its own net is dead copper: drop it.
+    // An island touching nothing on its own net is dead copper: it is left out, and kept apart for whoever
+    // wants to know where copper would be once something of the net reaches it (the router, to get there).
     const inside = (x: number, y: number) => x >= x1 && x <= x2 && y >= y1 && y <= y2 && pointInPoly(x, y, outer) && !holesOut.some((h) => pointInPoly(x, y, h));
     // A track feeds the pour if its middle or either end is in it.
     const live = mine.some((it) => inside(it.x, it.y) || (!it.pad && it.prim.pts.length === 4 && (inside(it.prim.pts[0], it.prim.pts[1]) || inside(it.prim.pts[2], it.prim.pts[3]))));
-    if (live) out.push([outer, ...holesOut]);
+    (live ? out : dead).push([outer, ...holesOut]);
   }
-  return done(out, cells, tiles, fed);
+  return done(out, cells, tiles, fed, dead);
 }
 
-let cache: { board: Board; footprints: Project['footprints']; fills: Map<string, ZoneFill> } | null = null;
+let cache: { board: Board; footprints: Project['footprints']; fills: Map<string, ZoneFill>; dead?: Map<string, ZoneFill> } | null = null;
 
 /** Fill of every zone on the board, keyed by zone id. Remembered until the board changes, and then made from what is still true of it. */
 export function zoneFills(project: Project): Map<string, ZoneFill> {
   const board = project.board;
   if (cache && cache.board === board && cache.footprints === project.footprints) return cache.fills;
-  const fills = fillsOf(project, TILE);
-  cache = { board, footprints: project.footprints, fills };
+  const { fills, dead } = fillsOf(project, TILE);
+  cache = { board, footprints: project.footprints, fills, dead };
   return fills;
+}
+
+/**
+ * Per zone, the pieces of its fill that are left out because nothing of its net touches them yet: a pour
+ * on a layer where its net has no pad has no copper at all, and this is where it would have it. A via
+ * or a track of the net that ends in such a piece makes it copper.
+ */
+export function unfedFills(project: Project): Map<string, ZoneFill> {
+  zoneFills(project);
+  // Fills handed over from the background come without them: worked out here then, from what is remembered.
+  return (cache!.dead ??= fillsOf(project, TILE).dead);
 }
 
 /** Fills worked out elsewhere (in the background, by the same code) for this very board: asked for here again, they are known. */
@@ -437,12 +451,13 @@ export function rememberFills(project: Project, fills: Map<string, ZoneFill>): v
 }
 
 /** The same worked out for the whole board at once, with nothing remembered: what the squares have to add up to. Slow; for tests. */
-export const fillWhole = (project: Project): Map<string, ZoneFill> => fillsOf(project, 1e6, false);
+export const fillWhole = (project: Project): Map<string, ZoneFill> => fillsOf(project, 1e6, false).fills;
 
-function fillsOf(project: Project, tile: number, remember = true): Map<string, ZoneFill> {
+function fillsOf(project: Project, tile: number, remember = true): { fills: Map<string, ZoneFill>; dead: Map<string, ZoneFill> } {
   const board = project.board;
-  const fills = new Map<string, ZoneFill>();
-  if (!board.zones.length) return fills;
+  const fills = new Map<string, ZoneFill>(), dead = new Map<string, ZoneFill>();
+  if (!board.zones.length) return { fills, dead };
+  fillWork.boards++;
   const outline = outlineToPoly(board.outline, 0.01);
   let boardArea: Paths = outline.length >= 6 ? offset([toPath(outline)], -board.rules.edgeClearance) : [];
   const cutouts = board.cutouts.filter((c) => c.pts.length >= 2).map((c) => outlineToPoly(c, 0.01));
@@ -512,9 +527,10 @@ function fillsOf(project: Project, tile: number, remember = true): Map<string, Z
       if (memos.size > 24) memos.delete(memos.keys().next().value!);
     }
     fills.set(zone.id, memo.fill);
+    if (memo.dead.length) dead.set(zone.id, memo.dead);
     done.push({ zone, memo });
   }
-  return fills;
+  return { fills, dead };
 }
 
 /** True when the point is in the copper of a fill (inside an outer boundary and in none of its holes). */
@@ -524,6 +540,57 @@ export function pointInFill(fill: ZoneFill, x: number, y: number): number {
     if (pointInPoly(x, y, outer) && !holes.some((h) => pointInPoly(x, y, h))) return i;
   }
   return -1;
+}
+
+/** How far beyond itself a shape still counts as touching copper: across the gap that thermal relief opens round a pad. */
+const TOUCH = 0.3;
+
+/**
+ * How wide one piece of a fill is at its narrowest on the way between shapes that lie in it (pads, vias):
+ * the largest width, up to `most`, at which they all still hang together once everything narrower has
+ * been taken away, and which of them come off first beyond that (none when `most` is reached). Copper
+ * that carries a current is as good as its narrowest place; a track says its width, a pour has to be asked.
+ */
+export function narrowestBetween(region: number[][], shapes: readonly Prim[], most: number): { width: number; apart: number[] } {
+  if (shapes.length < 2) return { width: most, apart: [] };
+  const piece = region.map(toPath);
+  /**
+   * The shapes sorted by what still hangs together at this width, the largest lot first. Two of them hang
+   * together when a disc that wide can be pushed from the one to the other through the copper: when they
+   * touch one and the same piece of what is left once the copper is taken back by half the width all
+   * round. (Growing what is left back out and looking at that would not do: the two sides of a short
+   * neck meet again in the middle of it, though nothing that wide gets through.)
+   */
+  const lots = (w: number): number[][] => {
+    const left = toExPolygons(w > 0 ? offset(piece, -w / 2) : piece);
+    const reach = shapes.map((q) => toPath(primOutline({ pts: q.pts, r: q.r + TOUCH + w / 2 }, 6)));
+    // Each a lot by itself, until two are found on one piece: one that touches nothing any more stays alone.
+    const lot = shapes.map((_, i) => i);
+    const find = (i: number): number => (lot[i] === i ? i : (lot[i] = find(lot[i])));
+    for (const ex of left) {
+      const sub = [ex.outer, ...ex.holes];
+      let first = -1;
+      reach.forEach((path, i) => {
+        if (!clip(ClipperLib.ClipType.ctIntersection, sub, [path]).length) return;
+        if (first < 0) first = i;
+        else lot[find(i)] = find(first);
+      });
+    }
+    const out = new Map<number, number[]>();
+    shapes.forEach((_, i) => out.set(find(i), [...(out.get(find(i)) ?? []), i]));
+    return [...out.values()].sort((x, y) => y.length - x.length);
+  };
+  if (lots(most).length === 1) return { width: most, apart: [] };
+  let lo = 0, hi = most, apart: number[] = [];
+  for (let n = 0; n < 7; n++) {
+    const mid = (lo + hi) / 2, at = lots(mid);
+    if (at.length === 1) lo = mid;
+    else {
+      hi = mid;
+      apart = at.slice(1).flat();
+    }
+  }
+  return { width: lo, apart };
 }
 
 let filledCache: { project: Project; out: Project } | null = null;

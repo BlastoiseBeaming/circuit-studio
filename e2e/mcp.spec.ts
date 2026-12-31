@@ -51,7 +51,7 @@ async function named(app: Page, name: string): Promise<void> {
   await expect(app.locator('.project-name')).toHaveText(name);
 }
 
-test('lets an assistant outside the app build a circuit in the open project', async ({ app }) => {
+test('lets an assistant outside the app build a circuit in the open project', async ({ app }, info) => {
   const mcp = new Mcp();
   try {
     const name = `outside ${Date.now()}`;
@@ -137,6 +137,17 @@ test('lets an assistant outside the app build a circuit in the open project', as
     expect((await project(app) as unknown as Board).board.tracks).toHaveLength(3);
     expect(JSON.parse((await mcp.tool('undo')).text)).toMatchObject({ taken_back: ['route_track'] });
     expect((await project(app) as unknown as Board).board.tracks).toHaveLength(0);
+    // The same connection closed by a piece of copper round the two pads: said in the answer, shown on the board, and taken away again.
+    const area = JSON.parse((await mcp.tool('add_copper_area', { net: from.net, around: [from.pad, to.pad], margin: 1 })).text) as { id: string; layer: string; joins: string[]; unrouted_connections: number; flows_round?: string[] };
+    expect(area.layer).toBe('F.Cu');
+    expect([...area.joins].sort()).toEqual([from.pad, to.pad].sort());
+    expect(area.unrouted_connections).toBe(0);
+    // Pads of other nets lie in it: the copper goes round them.
+    expect(area.flows_round!.length).toBeGreaterThan(0);
+    await expect(app.locator('.pcb-zone-fill')).toHaveAttribute('d', /^M/);
+    await app.screenshot({ path: info.outputPath('area.png') });
+    expect(JSON.parse((await mcp.tool('remove_copper_pour', { id: area.id })).text)).toMatchObject({ unrouted_connections: 1 });
+    await expect(app.locator('.pcb-zone-fill')).toHaveCount(0);
     // The router works in its own thread of the page, and keeps what it finds because that is better than nothing.
     expect(JSON.parse((await mcp.tool('autoroute', { again: true, seed: 2 })).text)).toMatchObject({ kept: 'the new routing', open_connections_before: 1, open_connections: 0 });
     expect((await project(app) as unknown as Board).board.tracks.every((t) => t.net === from.net)).toBe(true);

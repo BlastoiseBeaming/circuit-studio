@@ -55,7 +55,7 @@ describe('a look at one region of the board', () => {
     const r = await call<{
       centred_on: string; window: number[]; pads: { pad: string; net: string; at: number[]; size: number[]; on: string; still_open?: boolean; hole?: number }[];
       tracks: { id: string; net: string; layer: string; width: number; from: number[]; to: number[] }[]; open_connections: string[]; rules: { clearance: number };
-      pours: { net: string; layer: string; copper_at_centre: boolean }[];
+      pours: { id: string; net: string; layer: string; covers: unknown; has_copper: boolean; copper_at_centre: boolean }[];
     }>('look_at_board', { at: 'R1.2', radius: 6 });
     expect(r.centred_on).toBe('pad R1.2');
     const at = pad('R1.2');
@@ -67,7 +67,7 @@ describe('a look at one region of the board', () => {
     expect(r.tracks).toEqual([{ id: 'wall', net: 'C', layer: 'F.Cu', width: 0.25, from: [15, 8], to: [15, 12] }]);
     expect(r.open_connections.join('\n')).toMatch(/^A: R1\.2 at \(10\.\d+, 10\) to R2\.1 at \(19\.\d+, 10\)/m);
     expect(r.rules.clearance).toBe(doc.get().board.rules.clearance);
-    expect(r.pours).toEqual([{ net: 'GND', layer: 'B.Cu', copper_at_centre: true }]);
+    expect(r.pours).toEqual([{ id: doc.get().board.zones[0].id, net: 'GND', layer: 'B.Cu', covers: 'the whole board', has_copper: true, copper_at_centre: true }]);
   });
 
   it('centres on a part, or on a point, and says so when it knows neither', async () => {

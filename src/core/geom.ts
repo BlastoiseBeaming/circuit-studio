@@ -173,6 +173,21 @@ export function polyArea(pts: number[]): number {
   return a / 2;
 }
 
+/** True when two edges of a closed outline (x, y pairs) cross, which would make it no shape at all. */
+export function selfCrossing(pts: number[]): boolean {
+  const n = pts.length / 2;
+  const at = (i: number): [number, number] => [pts[(i % n) * 2], pts[(i % n) * 2 + 1]];
+  const side = (a: [number, number], b: [number, number], c: [number, number]) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const a = at(i), b = at(i + 1), c = at(j), d = at(j + 1);
+      if (side(a, b, c) !== side(a, b, d) && side(c, d, a) !== side(c, d, b)) return true;
+    }
+  }
+  return false;
+}
+
 export function pointInPoly(px: number, py: number, pts: number[]): boolean {
   let inside = false;
   const n = pts.length;

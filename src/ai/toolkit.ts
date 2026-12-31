@@ -1,7 +1,9 @@
 // What the assistant's schematic tools (tools.ts) and board tools
 // (boardTools.ts) share.
 import type Anthropic from '@anthropic-ai/sdk';
-import type { Project } from '../core/types';
+import type { Project, Zone } from '../core/types';
+import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyBBox } from '../core/geom';
+import { unfedFills, zoneFills, type ZoneFill } from '../core/zones';
 import { doc, ui } from '../core/store';
 
 export type Schema = Anthropic.Beta.BetaTool['input_schema'];
@@ -30,6 +32,25 @@ export interface ToolContext {
 
 export function newToolContext(): ToolContext {
   return { project: doc.generation, sheetId: ui.get().sheetId, changed: false, made: new Map(), loose: new Set(), cursor: null, tool: '', call: 0 };
+}
+
+/**
+ * Whether a pour's outline takes in the whole board: a plane, as `add_copper_pour` makes one or as it was
+ * drawn along the board's edge, and not an area of a shape of its own. Every corner of the board is in it or on it.
+ */
+export function coversBoard(p: Project, z: Zone): boolean {
+  const edge = outlineToPoly(p.board.outline, 0.05);
+  for (let i = 0; i < edge.length; i += 2) if (!pointInPoly(edge[i], edge[i + 1], z.pts) && pointPolyEdgeDist(edge[i], edge[i + 1], z.pts) > 0.01) return false;
+  return true;
+}
+
+/** A pour in one line of a list: which it is, what it covers, and whether it has copper or still waits for some. */
+export function pourLine(p: Project, z: Zone, fills: Map<string, ZoneFill> = zoneFills(p)): Record<string, unknown> {
+  const b = polyBBox(z.pts), copper = (fills.get(z.id) ?? []).length > 0, r = (v: number): number => Math.round(v * 100) / 100;
+  return {
+    id: z.id, net: z.net, layer: z.layer, covers: coversBoard(p, z) ? 'the whole board' : [r(b.x1), r(b.y1), r(b.x2), r(b.y2)], has_copper: copper,
+    ...(!copper && (unfedFills(p).get(z.id) ?? []).length ? { waits_for: `a via or track of ${z.net} to land in it` } : {}),
+  };
 }
 
 /** A problem the model can act on. Its message is passed on as it is. */

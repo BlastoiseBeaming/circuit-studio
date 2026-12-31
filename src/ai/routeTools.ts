@@ -13,12 +13,12 @@ import { type BBox, bboxOverlap, pointInPoly, pointPolyEdgeDist, polyBBox } from
 import { trackWidthOf } from '../core/heat';
 import { keepoutAreas } from '../core/keepout';
 import { copperLayers, primGap, primPointGap, trackPrim, viaPrim } from '../core/shapes';
-import { pointInFill, zoneFills, type ZoneFill } from '../core/zones';
+import { pointInFill, unfedFills, zoneFills, type ZoneFill } from '../core/zones';
 import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { inTheWay, tooNear } from '../pcb/handRoute';
 import { isOnBoard } from '../pcb/autoplace';
-import { edit, type Handler, type Input, num, obj, str, takeable, takeBack, ToolError } from './toolkit';
+import { edit, type Handler, type Input, num, obj, pourLine, str, takeable, takeBack, ToolError } from './toolkit';
 
 const LAYER = { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'] };
 
@@ -105,18 +105,18 @@ const figures = (p: Project): { parts_on_board: number; tracks: number; vias: nu
   parts_on_board: p.board.components.filter((c) => isOnBoard(p, c)).length, tracks: p.board.tracks.length, vias: p.board.vias.length, open_connections: openOf(p),
 });
 
-function layerOf(p: Project, v: unknown): CopperLayer | undefined {
+export function layerOf(p: Project, v: unknown): CopperLayer | undefined {
   if (v === undefined) return undefined;
   if (!copperLayers(p.board.copperLayers).includes(v as CopperLayer)) throw new ToolError(`The board has ${p.board.copperLayers} copper layers, so there is no ${String(v)}.`);
   return v as CopperLayer;
 }
 
-function knownNet(p: Project, net: string): void {
+export function knownNet(p: Project, net: string): void {
   if (!p.board.components.some((c) => Object.values(c.padNets).includes(net))) throw new ToolError(`No pad on the board is on net "${net}". Check the net names with get_design, or run update_board.`);
 }
 
 /** The pads that go by a name like "U3.14"; a part can have several under one number. */
-function padsNamed(p: Project, items: CopperItem[], name: string): CopperItem[] {
+export function padsNamed(p: Project, items: CopperItem[], name: string): CopperItem[] {
   const hit = items.filter((it) => it.kind === 'pad' && it.label === name);
   if (hit.length) return hit;
   const ref = name.split('.')[0];
@@ -174,6 +174,8 @@ function picture(p: Project, items: CopperItem[], fills: Map<string, ZoneFill>, 
   const edge = p.board.rules.edgeClearance;
   const here = items.filter((it) => it.layers.includes(layer));
   const pours = p.board.zones.filter((z) => !z.keepout && z.layer === layer).map((z) => ({ net: z.net, fill: fills.get(z.id) ?? [] })).filter((z) => z.fill.length);
+  // Where a pour would have copper if something of its net touched it.
+  const waiting = p.board.zones.filter((z) => !z.keepout && z.layer === layer).flatMap((z) => unfedFills(p).get(z.id) ?? []);
   const letter = new Map<string, string>();
   const letterOf = (net: string): string => {
     if (!net) return '*';
@@ -201,14 +203,14 @@ function picture(p: Project, items: CopperItem[], fills: Map<string, ZoneFill>, 
         continue;
       }
       const pour = pours.find((z) => pointInFill(z.fill, x, y) >= 0);
-      row += pour ? letterOf(pour.net).toLowerCase() : '.';
+      row += pour ? letterOf(pour.net).toLowerCase() : pointInFill(waiting, x, y) >= 0 ? '~' : '.';
     }
     rows.push(row);
   }
   return {
     layer, mm_per_character: um(step), top_left: [um(win.x1), um(win.y1)], rows,
     nets: Object.fromEntries([...letter].map(([net, l]) => [l, net])),
-    key: 'Capital letter or digit: pad, track or via of that net. Small letter: its pour, which gives way to a track. * copper without a net. . free. # no copper allowed (off the board, too near its edge, or a copper-free area). Each character is mm_per_character wide and high; the first one of the first row has its top left corner at top_left.',
+    key: 'Capital letter or digit: pad, track or via of that net. Small letter: its pour, which gives way to a track. ~ a pour or area that has no copper there yet: it gets it when a via or track of its own net lands in it. * copper without a net. . free. # no copper allowed (off the board, too near its edge, or a copper-free area). Each character is mm_per_character wide and high; the first one of the first row has its top left corner at top_left.',
   };
 }
 
@@ -266,7 +268,7 @@ export const routeHandlers: Record<string, Handler> = {
         const v = viaOf.get(it.id)!;
         return { id: v.id, net: v.net || '(none)', at: [um(v.x), um(v.y)], size: `${v.dia}/${v.drill}` };
       }),
-      pours: b.zones.filter((z) => !z.keepout).map((z) => ({ net: z.net, layer: z.layer, copper_at_centre: pointInFill(fills.get(z.id) ?? [], cx, cy) >= 0 })),
+      pours: b.zones.filter((z) => !z.keepout).map((z) => ({ ...pourLine(p, z, fills), copper_at_centre: pointInFill(fills.get(z.id) ?? [], cx, cy) >= 0 })),
       copper_free_areas: keepoutAreas(p).map((a) => polyBBox(a.pts)).filter((k) => bboxOverlap(k, win, 0)).map((k) => [um(k.x1), um(k.y1), um(k.x2), um(k.y2)]),
       open_connections: open.filter((r) => inWin(r.x1, r.y1) || inWin(r.x2, r.y2)).map((r) => `${r.net}: ${r.from} at (${um(r.x1)}, ${um(r.y1)}) to ${r.to} at (${um(r.x2)}, ${um(r.y2)})`),
       ...(cut ? { note: `Only the ${MOST} nearest of each kind are listed: look at a smaller region for the rest.` } : {}),
