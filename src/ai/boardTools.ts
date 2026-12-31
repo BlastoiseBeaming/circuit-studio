@@ -21,7 +21,7 @@ import { copperOf } from '../core/ampacity';
 import { keepoutAreas } from '../core/keepout';
 import { moveOfPart, moveWithTracks } from '../pcb/follow';
 import { applyPlacement, type Edge, edgeSpots, isOnBoard, opensOntoBoard, suggestBoardSize } from '../pcb/autoplace';
-import { FINE_PITCH_RULES, routeBudget, tooFineForRules } from '../pcb/autoroute';
+import { FINE_PITCH_RULES, routeBudget, tooFineForRules, type AutorouteResult } from '../pcb/autoroute';
 import { applyLayout } from '../pcb/autolayout';
 import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
 import { edit, type Handler, num, obj, str, ToolError } from './toolkit';
@@ -143,7 +143,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'autoroute',
-    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
+    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so, and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
     input_schema: obj({
       nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' },
       again: { type: 'boolean', description: 'Take the existing tracks and vias off and route afresh; kept only if fewer connections stay open than now' },
@@ -273,6 +273,15 @@ function selfCrossing(pts: number[]): boolean {
 }
 
 // -------------------------------------------------------------- handlers
+
+/** One open connection, with the reason where the router left it open on purpose. */
+const openLine = (f: AutorouteResult['failed'][number]): string => `${f.net}: ${f.from} to ${f.to}${f.why ? ` (left open: ${f.why})` : ''}`;
+/** What the router has to say about currents: connections it would not make too thin, and power parts without a ground via of their own. */
+const forCurrent = (r: AutorouteResult): Record<string, string | number> => ({
+  ...(r.groundVias ? { ground_vias_added: r.groundVias, ground_vias_are: 'Vias from the ground pads of parts that carry a current into the ground pour, beside each pad: what comes in through such a part goes back that way. They are counted in the vias, and are no connection that was open.' } : {}),
+  ...(r.failed.some((f) => f.why) ? { left_open_for_current: 'Where a current is stated, the router joins the parts it goes through by copper that carries it, or not at all: a thin track there would look finished and overheat. Make room (move the parts closer together or other parts out of the way), give the net a copper pour on the layer its parts are on (add_copper_pour), or route it by hand; check_board judges what you lay.' } : {}),
+  ...(r.ungrounded?.length ? { no_ground_via: `${r.ungrounded.slice(0, 12).join(', ')}: ${r.ungrounded.length === 1 ? 'this ground pad of a part that carries a current has' : 'these ground pads of parts that carry a current have'} no via of ${r.ungrounded.length === 1 ? 'its' : 'their'} own into the ground pour, there was no room beside ${r.ungrounded.length === 1 ? 'it' : 'them'}. look_at_board there and place_via by hand where it fits.` } : {}),
+});
 
 export const boardHandlers: Record<string, Handler> = {
   async update_board(_input, ctx) {
@@ -482,7 +491,8 @@ export const boardHandlers: Record<string, Handler> = {
       placed: r.place.placed.map((m) => ({ ref: m.ref, x: mm(m.x), y: mm(m.y), rotation: m.rot })),
       ...(r.place.unplaced.length ? { did_not_fit: r.place.unplaced, hint: `About ${size.width} x ${size.height} mm would hold everything; set_board_outline changes the size.` } : {}),
       routed_connections: r.route.routed, vias: r.route.vias.length,
-      still_unrouted: r.route.failed.slice(0, 40).map((f) => `${f.net}: ${f.from} to ${f.to}`),
+      still_unrouted: r.route.failed.slice(0, 40).map(openLine),
+      ...forCurrent(r.route),
       ...(fine.length ? { rules_too_coarse: `${fine.join(', ')} has pads at 0.4 mm pitch or finer. set_design_rules { clearance: ${FINE_PITCH_RULES.clearance}, track_width: ${FINE_PITCH_RULES.trackWidth} } and run this again.` } : {}),
       ...(facing.length ? { problems: facing } : {}),
       ...(missing.length ? { missing_from_board: missing } : {}),
@@ -665,7 +675,8 @@ export const boardHandlers: Record<string, Handler> = {
       routed_connections: r.routed, vias_added: r.vias.length,
       ...(again ? { kept: 'the new routing', open_connections_before: was } : {}),
       open_connections: open,
-      still_unrouted: r.failed.slice(0, 40).map((f) => `${f.net}: ${f.from} to ${f.to}`),
+      still_unrouted: r.failed.slice(0, 40).map(openLine),
+      ...forCurrent(r),
       ...clock,
       ...(parked.length ? { parked_parts_cannot_be_routed: parked } : {}),
       ...(fine.length ? { rules_too_coarse: `${fine.join(', ')} has pads at 0.4 mm pitch or finer. clear_routing, then set_design_rules { clearance: ${FINE_PITCH_RULES.clearance}, track_width: ${FINE_PITCH_RULES.trackWidth} } and autoroute again.` } : {}),

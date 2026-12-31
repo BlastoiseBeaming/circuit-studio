@@ -32,6 +32,8 @@ const FINE = 0.45;
 const BULK = 0.9e-6;
 /** Smallest piece of pour that is worth a ground via, mm2. */
 const PLANE = 20;
+/** A pad this large both ways is there for heat and current, not for a lead: its vias go into it. The rule check minds a via on smaller ones. */
+export const HEAT_PAD = 1.8;
 
 /**
  * Tells whether a pad handles the load current of one of these regulators: it
@@ -142,7 +144,8 @@ export function finishPower(project: Project, result: AutorouteResult, nets?: st
   const vias = [...rest.vias];
   for (const s of switchers) {
     if (nets && !nets.includes(s.ground)) continue;
-    const added = groundVias(withCopper(project, tracks, vias), s, fits);
+    const { made } = groundVias(withCopper(project, tracks, vias), regulatorGrounds(project, s), fits);
+    const added = { tracks: made.flatMap((m) => m.tracks), vias: made.flatMap((m) => m.vias) };
     if (!added.vias.length || openIn(withCopper(project, [...tracks, ...added.tracks], [...vias, ...added.vias])) > open) continue;
     tracks = [...tracks, ...added.tracks];
     vias.push(...added.vias);
@@ -150,37 +153,84 @@ export function finishPower(project: Project, result: AutorouteResult, nets?: st
   return { ...rest, tracks, vias };
 }
 
-/** Vias from the ground pads of a regulator's power parts to the ground pour on another layer. */
-function groundVias(p: Project, s: Switcher, fits: ReturnType<typeof roomOn>): { tracks: Track[]; vias: Via[] } {
+/** A pad that is to have vias of its own into the pour of its net on another layer. */
+export interface GroundWant {
+  label: string;
+  net: string;
+  count: number;
+  /** Only where the pad lies no further than `reach` from here: the same part elsewhere on the board is somebody else's. */
+  near?: { x: number; y: number; reach: number };
+}
+
+/** The ground pads of a regulator's power parts, with the vias each is to have. */
+export function regulatorGrounds(p: Project, s: Switcher): GroundWant[] {
+  const out: GroundWant[] = [];
+  const chip = p.board.components.find((c) => c.ref === s.chip);
+  // Capacitors of the same net elsewhere on the board are not this regulator's business.
+  const near = chip ? { x: chip.x, y: chip.y, reach: 15 } : undefined;
+  const want = (ref: string, pads: string[], count: number): void => {
+    for (const n of pads) if (!out.some((w) => w.label === `${ref}.${n}`)) out.push({ label: `${ref}.${n}`, net: s.ground, count, near });
+  };
+  for (const h of s.hot) want(h.ground.ref, h.ground.pads, 2);
+  for (const h of s.hot) for (const c of h.caps) want(c.ref, [c.groundPad], c.farads > BULK ? 2 : 1);
+  for (const c of s.smooth?.caps ?? []) if (c.farads > BULK) want(c.ref, [c.groundPad], 1);
+  return out;
+}
+
+/** The solder pads that are to have vias, where their net has a pour on another layer, with what each has already. */
+function wanting(p: Project, wants: readonly GroundWant[], items: readonly CopperItem[], more: readonly Via[] = []): { want: GroundWant; pad: CopperItem; below: Zone[]; have: number }[] {
+  const { board } = p, all = copperLayers(board.copperLayers), out: ReturnType<typeof wanting> = [];
+  for (const want of wants) {
+    const planes = board.zones.filter((z) => !z.keepout && z.net === want.net);
+    for (const pad of items) {
+      if (pad.kind !== 'pad' || pad.layers.length !== 1 || pad.label !== want.label || pad.net !== want.net) continue;
+      if (want.near && Math.hypot(pad.x - want.near.x, pad.y - want.near.y) > want.near.reach) continue;
+      const below = planes.filter((z) => !pad.layers.includes(z.layer) && all.includes(z.layer));
+      if (!below.length) continue;
+      out.push({ want, pad, below, have: [...board.vias, ...more].filter((v) => v.net === want.net && primPointGap(pad.prim, v.x, v.y) <= v.dia / 2 + VIA_REACH).length });
+    }
+  }
+  return out;
+}
+
+/** The pads among these that are short of their vias as the board stands. */
+export const groundShort = (p: Project, wants: readonly GroundWant[]): string[] => [...new Set(wanting(p, wants, copperItems(p)).filter((q) => q.have < q.want.count).map((q) => q.want.label))];
+
+/**
+ * Vias from solder pads to the pour of their net on another layer, each beside its pad with a short
+ * track to it: the nearest place that keeps every rule and leaves the solder on the pad. The large
+ * pad under a chip gets its vias inside it, which is where they belong. A pad that has its vias
+ * already gets none. What was made is said pad by pad; `groundShort` says which pads are still
+ * short of theirs afterwards: there was no room.
+ */
+export function groundVias(p: Project, wants: readonly GroundWant[], fits: ReturnType<typeof roomOn>): { made: { label: string; tracks: Track[]; vias: Via[] }[] } {
   const { board } = p;
   const rules = board.rules;
-  const out: { tracks: Track[]; vias: Via[] } = { tracks: [], vias: [] };
-  const planes = board.zones.filter((z) => z.net === s.ground);
   const all = copperLayers(board.copperLayers);
   const items = copperItems(p);
   const holes = boardHoles(p).map((h) => h.prim);
   const smd = items.filter((i) => i.kind === 'pad' && i.layers.length === 1);
   const r = rules.viaDia / 2;
 
-  const wanted: { label: string; count: number }[] = [];
-  const want = (ref: string, pads: string[], count: number): void => {
-    for (const n of pads) if (!wanted.some((w) => w.label === `${ref}.${n}`)) wanted.push({ label: `${ref}.${n}`, count });
-  };
-  for (const h of s.hot) want(h.ground.ref, h.ground.pads, 2);
-  for (const h of s.hot) for (const c of h.caps) want(c.ref, [c.groundPad], c.farads > BULK ? 2 : 1);
-  for (const c of s.smooth?.caps ?? []) if (c.farads > BULK) want(c.ref, [c.groundPad], 1);
-  const chip = board.components.find((c) => c.ref === s.chip)!;
-
-  const made: { via: Via; track: Track }[] = [];
-  for (const { label, count } of wanted) {
-    for (const pad of smd.filter((i) => i.label === label && i.net === s.ground)) {
-      // Capacitors of the same net elsewhere on the board are not this regulator's business.
-      if (Math.hypot(pad.x - chip.x, pad.y - chip.y) > 15) continue;
-      const below = planes.filter((z) => !pad.layers.includes(z.layer) && all.includes(z.layer));
-      if (!below.length) continue;
-      let have = [...board.vias, ...made.map((m) => m.via)].filter((v) => v.net === s.ground && primPointGap(pad.prim, v.x, v.y) <= v.dia / 2 + VIA_REACH).length;
+  const made: { label: string; net: string; pad: CopperItem; via: Via; track: Track | null }[] = [];
+  for (const want of wants) {
+    const { label, net, count } = want;
+    for (const { pad, below } of wanting(p, [want], items)) {
+      let have = wanting(p, [want], [pad], made.map((m) => m.via))[0].have;
       const spots: { x: number; y: number; far: number }[] = [];
-      for (let a = 0; a < 16; a++) {
+      const inside = Math.min(pad.bbox.x2 - pad.bbox.x1, pad.bbox.y2 - pad.bbox.y1) >= HEAT_PAD;
+      if (inside) {
+        // In the pad, from its middle outwards, with a little more than the least between them.
+        const pitch = Math.max(rules.viaDia, rules.viaDrill + rules.minHoleGap) + 0.2;
+        for (let i = -4; i <= 4; i++) {
+          for (let j = -4; j <= 4; j++) {
+            const x = Math.round((pad.x + i * pitch) * 1000) / 1000, y = Math.round((pad.y + j * pitch) * 1000) / 1000;
+            // Wholly on the pad: its rim all round.
+            if (Array.from({ length: 8 }, (_, a) => (a * Math.PI) / 4).every((a) => primPointGap(pad.prim, x + r * Math.cos(a), y + r * Math.sin(a)) <= 0)) spots.push({ x, y, far: Math.hypot(i, j) });
+          }
+        }
+      }
+      for (let a = 0; a < 16 && !inside; a++) {
         const dx = Math.cos((a * Math.PI) / 8), dy = Math.sin((a * Math.PI) / 8);
         for (let d = 0.2; d < 6; d += 0.05) {
           const x = Math.round((pad.x + dx * d) * 1000) / 1000, y = Math.round((pad.y + dy * d) * 1000) / 1000;
@@ -193,34 +243,35 @@ function groundVias(p: Project, s: Switcher, fits: ReturnType<typeof roomOn>): {
       spots.sort((a, b) => a.far - b.far);
       for (const q of spots) {
         if (have >= count) break;
-        const via: Via = { id: `vpw${label}-${have}`, net: s.ground, x: q.x, y: q.y, dia: rules.viaDia, drill: rules.viaDrill };
+        const via: Via = { id: `vpw${label}-${have}`, net, x: q.x, y: q.y, dia: rules.viaDia, drill: rules.viaDrill };
         const hole: Prim = { pts: [q.x, q.y], r: via.drill / 2 };
         if (holes.some((h) => primGap(h, hole) < rules.minHoleGap)) continue;
         if (smd.some((i) => i !== pad && primPointGap(i.prim, q.x, q.y) < r + VIA_GAP)) continue;
-        if (!below.some((z) => pointInPoly(q.x, q.y, z.pts)) || !fits(viaPrim(via), s.ground, all, items)) continue;
+        if (!below.some((z) => pointInPoly(q.x, q.y, z.pts)) || !fits(viaPrim(via), net, all, items)) continue;
         const ends = { x1: pad.x, y1: pad.y, x2: q.x, y2: q.y };
-        const width = [0.6, 0.5, 0.4, 0.3, 0.25].find((w) => w >= rules.minTrackWidth && fits(trackPrim({ ...ends, width: w }), s.ground, pad.layers, items));
-        if (!width) continue;
+        const width = inside ? 0 : [0.6, 0.5, 0.4, 0.3, 0.25].find((w) => w >= rules.minTrackWidth && fits(trackPrim({ ...ends, width: w }), net, pad.layers, items));
+        if (width === undefined) continue;
         holes.push(hole);
-        made.push({ via, track: { id: `tpw${label}-${have}`, net: s.ground, layer: pad.layers[0], width, ...ends } });
+        made.push({ label, net, pad, via, track: inside ? null : { id: `tpw${label}-${have}`, net, layer: pad.layers[0], width, ...ends } });
         have++;
       }
     }
   }
-  if (!made.length) return out;
+  if (!made.length) return { made: [] };
   // Keep those that really arrive in a pour: part of it may be cut off there, or taken by another net's.
-  const fills = zoneFills(withCopper(p, made.map((m) => m.track), made.map((m) => m.via)));
+  const fills = zoneFills(withCopper(p, made.flatMap((m) => m.track ?? []), made.map((m) => m.via)));
   const stamp = Date.now().toString(36);
+  const out = new Map<string, { label: string; tracks: Track[]; vias: Via[] }>();
   made.forEach((m, i) => {
-    const pad = smd.find((k) => k.label === m.track.id.slice(3, m.track.id.lastIndexOf('-')));
     // Where another net's pour has the place, the via gets an island no larger than itself.
     const plane = (z: Zone): boolean => {
       const fill = fills.get(z.id) ?? [], k = pointInFill(fill, m.via.x, m.via.y);
       return k >= 0 && Math.abs(polyArea(fill[k][0])) > PLANE;
     };
-    if (!planes.some((z) => !pad?.layers.includes(z.layer) && plane(z))) return;
-    out.vias.push({ ...m.via, id: `vpw${stamp}${s.chip}${i}` });
-    out.tracks.push({ ...m.track, id: `tpw${stamp}${s.chip}${i}` });
+    if (!board.zones.some((z) => !z.keepout && z.net === m.net && !m.pad.layers.includes(z.layer) && plane(z))) return;
+    const got = out.get(m.label) ?? out.set(m.label, { label: m.label, tracks: [], vias: [] }).get(m.label)!;
+    got.vias.push({ ...m.via, id: `vpw${stamp}${i}` });
+    if (m.track) got.tracks.push({ ...m.track, id: `tpw${stamp}${i}` });
   });
-  return out;
+  return { made: [...out.values()] };
 }

@@ -21,6 +21,11 @@ export interface NetCopper {
   at: Map<CopperItem, number>;
 }
 
+/** Two pieces of track follow one another where their ends are no further apart than this, mm. */
+const MEET = 0.02;
+/** A neck counts as at least this long, mm, and no longer as one from this many mm of length per mm of width on. */
+const NECK_LEAST = 0.05, NECK_MOST = 100;
+
 /** Where a pour is asked whether it holds an item: a track at both ends and in the middle. */
 const spots = (n: CopperItem): [number, number][] => (n.kind === 'track' ? [[n.x, n.y], [n.prim.pts[0], n.prim.pts[1]], [n.prim.pts[2], n.prim.pts[3]]] : [[n.x, n.y]]);
 
@@ -39,23 +44,54 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
   });
 
   const cu = copperOf(rules);
+  const ozOf = (n: CopperItem): number => (isInner(n.layers[0]) ? cu.inner : cu.outer);
+  // Where it ends on a pad, a short piece carries more than its width says: the pad takes its heat. A neck is
+  // often several pieces in a row (a stub out of the pad, a bend, a wider piece), and the heat of all of them goes
+  // the same way: what counts is the sum of length over width from the pad on, `lead`, in mm per mm.
+  const lead = new Float64Array(2 * own.length).fill(Infinity);
+  const runs: { i: number; way: 0 | 1; lead: number }[] = [];
   own.forEach((n, i) => {
     if (n.kind === 'via') places[i].amps = viaAmps(n.drill ?? rules.viaDrill);
     if (n.kind !== 'track') return;
-    const [x1, y1, x2, y2] = n.prim.pts, width = 2 * n.prim.r, layer = n.layers[0];
-    let amps = trackAmps(rules, layer, width);
-    // Where it ends on a pad, a short piece carries more than its width says: the pad takes its heat.
+    const [x1, y1, x2, y2] = n.prim.pts, width = 2 * n.prim.r;
+    let amps = trackAmps(rules, n.layers[0], width);
     const pads = places[i].next.map((k) => places[k].item!).filter((p) => p.kind === 'pad');
     const onPad = (x: number, y: number): boolean => pads.some((p) => primPointGap(p.prim, x, y) <= 0);
-    const ends = Number(onPad(x1, y1)) + Number(onPad(x2, y2));
+    const at = [onPad(x1, y1), onPad(x2, y2)], ends = Number(at[0]) + Number(at[1]);
     if (ends) {
       const STEPS = 16;
       let free = 0;
       for (let s = 0; s <= STEPS; s++) if (!onPad(x1 + ((x2 - x1) * s) / STEPS, y1 + ((y2 - y1) * s) / STEPS)) free++;
-      amps = Math.max(amps, neckAmps(width, (Math.hypot(x2 - x1, y2 - y1) * free) / (STEPS + 1), RISE, isInner(layer) ? cu.inner : cu.outer, ends));
+      const clear = (Math.hypot(x2 - x1, y2 - y1) * free) / (STEPS + 1);
+      // Between two pads it cools at both ends, and nothing goes on from it.
+      if (ends === 2) amps = Math.max(amps, neckAmps(width, clear, RISE, ozOf(n), 2));
+      else runs.push({ i, way: at[0] ? 0 : 1, lead: Math.max(clear, NECK_LEAST) / width });
     }
     places[i].amps = amps;
   });
+  // From each pad along the pieces that follow one another end to end on its layer, the shortest lead first.
+  const endOf = (n: CopperItem, far: 0 | 1): [number, number] => [n.prim.pts[far * 2], n.prim.pts[far * 2 + 1]];
+  while (runs.length) {
+    let least = 0;
+    for (let k = 1; k < runs.length; k++) if (runs[k].lead < runs[least].lead) least = k;
+    const run = runs.splice(least, 1)[0];
+    if (run.lead >= lead[2 * run.i + run.way]) continue;
+    lead[2 * run.i + run.way] = run.lead;
+    const n = own[run.i], [fx, fy] = endOf(n, run.way === 0 ? 1 : 0);
+    places[run.i].amps = Math.max(places[run.i].amps, neckAmps(1, run.lead, RISE, ozOf(n)));
+    for (const k of places[run.i].next) {
+      const m = own[k];
+      // Whatever touches a track is on its layer: a track has one.
+      if (!m || m.kind !== 'track') continue;
+      for (const way of [0, 1] as const) {
+        const [x, y] = endOf(m, way);
+        if (Math.hypot(x - fx, y - fy) > MEET) continue;
+        const [bx, by] = endOf(m, way === 0 ? 1 : 0);
+        const more = run.lead + Math.hypot(bx - x, by - y) / (2 * m.prim.r);
+        if (more < NECK_MOST && more < lead[2 * k + way]) runs.push({ i: k, way, lead: more });
+      }
+    }
+  }
 
   const pours = board.zones.filter((z) => !z.keepout && z.net === net);
   if (pours.length) {

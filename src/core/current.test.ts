@@ -553,6 +553,54 @@ describe('where the copper lies', () => {
     expect(texts(neck(6, 88, 90))).toEqual([]);
   });
 
+  it('a neck of several pieces is one neck: each adds its length over its width, counted from the pad', () => {
+    // Out of the pad 2 mm of 0.2 mm, of which 1.18 mm are clear of it (5.9 per mm of width), then 2 mm of 0.5 mm
+    // (4 more), then the wide track. A neck a millimetre wide and long carries 33.1 A, so the first piece is
+    // good for 33.1 / 5.9 = 5.6 A and the second for 33.1 / 9.9 = 3.35 A, where by its width alone it carries 2 A.
+    const stepped = (amps: number, more: (y: number) => { tracks?: Track[]; vias?: Via[] } = () => ({}), second: (y: number) => Spot[] = (y) => [[88, y], [86, y]]) =>
+      board([conn('J1', 'RAIL', [10, 30]), conn('J2', 'RAIL', [90, 30])], { currents: { RAIL: amps } }, (at) => {
+        const y = at('J1.1')[1], extra = more(y), bend = second(y);
+        return { tracks: [line('a', 'RAIL', [88, y], at('J2.1'), 0.2), line('b', 'RAIL', bend[0], bend[1], 0.5), line('c', 'RAIL', bend[1], at('J1.1'), 2), ...(extra.tracks ?? [])], vias: extra.vias ?? [] };
+      });
+    const good = (p: Project, id: string): number => {
+      const g = netCopper(p, 'RAIL', copperItems(p));
+      return g.places[[...g.at].find(([it]) => it.id === id)![1]].amps;
+    };
+    const one = neckAmps(1, 1);
+    expect(one).toBeCloseTo(33.1, 1);
+    const p = stepped(4.5);
+    expect(good(p, 'a')).toBeCloseTo(one / (2 * (10 / 17) / 0.2), 6);
+    expect(good(p, 'b')).toBeCloseTo(one / (2 * (10 / 17) / 0.2 + 2 / 0.5), 6);
+    expect(good(p, 'b')).toBeCloseTo(3.35, 2);
+    // The wide track stands by its own width: 2 mm carry more than the neck would give it.
+    expect(good(p, 'c')).toBeCloseTo(ampsForWidth(2), 9);
+    // 3.35 A is within what the check lets pass for 4.5 A, and too little for 5 A: the second piece is named.
+    expect(texts(p)).toEqual([]);
+    expect(thin(stepped(5)).map((v) => v.ids)).toEqual([['b']]);
+    // Round a corner it is the same neck.
+    expect(good(stepped(4.5, () => ({}), (y) => [[88, y], [88, y - 2]]), 'b')).toBeCloseTo(3.35, 2);
+    // A piece that only touches the first somewhere along it, and does not start where that one ends, is on its own.
+    expect(good(stepped(4.5, () => ({}), (y) => [[88.5, y], [86, y]]), 'b')).toBeCloseTo(ampsForWidth(0.5), 9);
+    // On another layer, behind a via, there is no pad to take the heat.
+    const under = stepped(4.5, (y) => ({ tracks: [line('d', 'RAIL', [88, y], [84, y], 0.5, 'B.Cu')], vias: [hole('v', 'RAIL', [88, y])] }));
+    expect(good(under, 'd')).toBeCloseTo(ampsForWidth(0.5), 9);
+    // Inside the board it is the copper there that counts: half an ounce, half the current.
+    const inside = board([conn('J1', 'RAIL', [10, 30]), conn('J2', 'RAIL', [90, 30])], { currents: { RAIL: 1 }, layers: 4 }, (at) => {
+      const y = at('J1.1')[1];
+      return { tracks: [line('a', 'RAIL', [88, y], at('J2.1'), 0.2, 'In1.Cu'), line('b', 'RAIL', [88, y], [86, y], 0.5, 'In1.Cu'), line('c', 'RAIL', [86, y], at('J1.1'), 2, 'In1.Cu')] };
+    });
+    expect(good(inside, 'b')).toBeCloseTo(3.35 / 2, 2);
+    // A piece between two pads loses its heat at both ends: twice what the same piece at one pad carries.
+    const between = board([conn('J1', 'RAIL', [10, 30]), conn('J2', 'RAIL', [16, 30])], { currents: { RAIL: 1 } }, (at) => ({ tracks: [line('t', 'RAIL', at('J1.1'), at('J2.1'), 0.2)] }));
+    const clear = 6 * (11 / 17);
+    expect(good(between, 't')).toBeCloseTo(neckAmps(0.2, clear, 20, 1, 2), 6);
+    expect(good(between, 't')).toBeCloseTo(2 * neckAmps(0.2, clear), 6);
+    // Two pieces that both end on the pad are two necks: neither is the other's second piece.
+    const fork = stepped(4.5, (y) => ({ tracks: [line('e', 'RAIL', [90, y - 2], [90, y], 0.2)] }));
+    expect(good(fork, 'e')).toBeCloseTo(one / (2 * (10 / 17) / 0.2), 6);
+    expect(good(fork, 'a')).toBeCloseTo(one / (2 * (10 / 17) / 0.2), 6);
+  });
+
   it('a pour carries whatever comes, and what leads into it is counted', () => {
     const all: Zone = { id: 'z', net: 'RAIL', layer: 'B.Cu', pts: [5, 5, 95, 5, 95, 55, 5, 55] };
     // Pins with holes sit in the pour on the back: the thin track on the front is beside the point.

@@ -110,17 +110,28 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   `TRY_MS`, `ITEM_MS`, `CELL_MS`, `SETUP_MS` in `autoroute.ts`, fitted to one computer), so the same board comes out the
   same however busy the machine is. The clock only steps in at three times that and marks the result `byClock`; whoever
   shows a result says so then. After changing what a round costs, measure and set those figures again: they decide
-  how many rounds a board gets. `routeBudget(project)` is the allowance the tool and the editor's button give.
+  how many rounds a board gets (`FLOW_MS`, `DROP_MS`, `AUDIT_MS` are the same for what a known current adds, `FINER`
+  what a round on the finer grid is expected to cost). `routeBudget(project)` is the allowance the tool and the
+  editor's button give.
 - Planes: `planeLayers(board)` in `zones.ts` (an inner layer that one pour covers). The router lays no track of
   another net there unless told to (`usePlanes`), and the rule check warns of tracks that are there (`plane-cut`).
 - Current through copper: `src/core/ampacity.ts` says what a piece carries (a track by width, layer and the copper
   the board is ordered with, a via by the wall of its hole, a short piece that ends on a pad by the heat the pad
-  takes), in amperes, so that pieces side by side add up; `flow.ts` is the copper of one net and how much gets across
+  takes; a neck of several pieces counts as one, each piece adding its length over its width from the pad on), in
+  amperes, so that pieces side by side add up; `flow.ts` is the copper of one net and how much gets across
   it by all ways at once (`netCopper`, `carried`, which also names the narrow place); `terminalsOf` in `heat.ts` says
   which parts a net's current goes through and how much through each. A new kind of part that carries current is
   taught there, in one place. The copper is `copperOf(rules)` (1 oz outside, 0.5 oz inside unless set): never take
   one ounce for granted. What a person says about a pin (`SchComponent.pinUse`: `sense`, `power`) overrules what is
   worked out.
+- A known current in the router (`autoroute.ts`): the connections between the parts a net's current goes through
+  (`currentParts`, the very parts the rule check judges by), and from such a part into the pour of its net, are
+  trunks. They are laid first, at `trunkWidth`, on layers whose copper carries the current, through groups of vias
+  (`groupShapes`), narrower only where a pad keeps a neck cool, from and to copper the current can reach (`gradeOf`).
+  Each is judged as laid by `flow.ts`, as the check judges it, and when a round's queue is empty the check itself
+  (`thinTracks`) looks at what stands (`audit`). What cannot be had so stays open with `failed[].why`: the router
+  lays no copper for a known current that the check would call too thin. Router and check go by the same functions
+  (`ampacity.ts`, `flow.ts`, `heat.ts`): change what the check says about copper and you change what the router lays.
 - Accepted warnings (`src/core/accept.ts`): a warning of the board check that was looked into is kept in
   `board.accepted` by what it is about (its kind and the ids it names), and `runDrc` marks it (`Violation.accepted`)
   instead of leaving it out. Whoever counts or lists warnings has to set the marked ones apart; errors are never
@@ -168,7 +179,7 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-27. `npm test`: 1221 passing,
+Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1264 passing,
 `npm run test:ui`: 41 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
@@ -208,6 +219,7 @@ Working and verified (unit tests + checked in the browser), as of 2026-12-27. `n
   end that is boxed in is found without searching (`shutIn`), a wide track narrows at a pad too small for it
   (`tight`), what the rounds leave open is tried once more on a 0.05 mm grid round each connection (`closeUp`),
   and a wide track gets several vias where it changes layer (`viaCount.ts`). `seed` gives another order.
+  Since 2026-12-30 it knows where a known current goes: see "The router, taught where the current goes" below.
 - Auto-layout (`src/pcb/autolayout.ts`): the RP2040 board (USB-C, regulator, flash, crystal, buttons,
   SWD header; 32 parts, 51 x 34 mm, two layers, clearance 0.15) comes out placed and fully routed in
   about 7 s in the browser. Two arrangements in three are complete (11 of 16; it was 4 before
@@ -656,13 +668,94 @@ missed while finishing that board by hand, router, checker and tools, and said: 
   ground pins that hang on thin strips of fill are not seen, and ground nets are not judged at all; thermal spokes
   are not counted; IPC-2221 is harsh inside the board (IPC-2152 allows more); with nothing but chips on a net the
   kindest guess is taken; `partHeat` still cannot read "10m", so a measuring resistor's own heat is not judged; the
-  router's rule for vias side by side (`viaCount.ts`) has a figure of its own, which asks for at least as many
-  vias of 0.3 mm as the check does; KiCad files carry neither the marks on pins, nor accepted warnings, nor the
-  copper thickness; warnings of the schematic check cannot be accepted.
-- The rest of what the assistant listed, not started: the router (no narrowing in the way of a current, extra vias
-  off pads, a via for each power ground pin, power before signals), tools (copper areas of any shape, a path between
-  two pins listed, a track changed in place, several vias at once, export, saved states that outlive the page), and
-  converters with separate transistors with parts placed along the way of the current.
+  rule for vias set beside another afterwards (`viaCount.ts`) goes by the width of the track, not by a current (where
+  a current is known the router counts them by it, see below); KiCad files carry neither the marks on pins, nor
+  accepted warnings, nor the copper thickness; warnings of the schematic check cannot be accepted.
+- Of what the assistant listed, the router followed on 2026-12-30 (next section). Not started: tools (copper areas of
+  any shape, a path between two pins listed, a track changed in place, several vias at once, export, saved states
+  that outlive the page), and converters with separate transistors with parts placed along the way of the current.
+
+The router, taught where the current goes (2026-12-30; the second part of what the in-app assistant listed after
+finishing that board by hand; the user: "Start the router"):
+- What was wrong, measured on a copy of that board routed from nothing with the router as it was, and judged by the
+  check as it is now: with the inner layers in use 7 connections open and 14 warnings about copper too thin for its
+  current, with them kept whole 12 open and 11 warnings. The warnings: a wide track through one via; pieces of
+  0.15 mm up to 3 mm long beside a small pin, which is how far a track was allowed to be thin whatever it carried;
+  tracks inside the board at the width that is right outside. 45 and 43 vias stood on solder pads, most of them
+  ones set beside another afterwards, which had looked at other nets only.
+- Now a net whose current is known and goes through two parts or more for certain has trunks (one such part and a
+  single chip count as two; with several chips nothing says how they share, and the net is routed as before). Trunks
+  are laid first, those into a pour right after the others, where nets with a pour otherwise come last: but only
+  where a trunk needs more room than a signal (`early`: more than one via, or more than twice the ordinary width).
+  A lighter one is laid by the same rules in its turn, by its length; and so is the connection to a second pad of
+  a part that is on the trunk by one pad already (`sibling`: the two supply pins of a USB-C connector have the
+  data pins between them). A trunk is
+  as wide as its current asks, keeps off layers whose copper does not carry that at its width (the inside of a
+  board, unless thicker copper is set), changes layer through a group of vias that carries it (up to six, the
+  others off solder pads and each joined to the first on both layers), and is narrower only where a pad takes the
+  heat: the further from the pad the wider. Where it is narrow it is as wide as there is room for, step by step
+  (`tiers`; a width is put in where the board has none between a wide one and the thin ones). It starts and ends on
+  copper the current can reach: not on a thin track that hangs on one of the parts, and a track from such a part
+  to a small part does not end on another such part (`aside`).
+- The pads of one part share what goes through it (`brings`): the three pins of a transistor bring a third each,
+  and each needs a way of its own unless the copper of the first carries the next too.
+- A trunk that falls short when judged as laid is tried again without what held it back (the narrow place, a via
+  site, a neck let too far out), three times; then it stays open and says "no room for copper good for the 5 A of
+  X". The tools pass that on with what to do about it, the editor says it after routing. The look at the end of a
+  round is there because a route taken out for another net and laid again elsewhere can leave a trunk hanging on
+  what was a track to a small part, and because a part's pads are joined one by one: what the check then finds too
+  thin is taken out and comes round again, three times, and stays out after that.
+- The check counts a neck of several pieces as one: each adds its length over its width, counted from the pad,
+  which is what the heat of all of them going the same way comes to. A stub out of a pad, a bend and a wider piece
+  used to be three tracks of which only the first had the pad, so nothing the grid lays could pass.
+- Ground: the ground pads of every part that an ampere or more goes through for certain, and of a regulator's power
+  parts as before, get vias of their own into the ground pour on another layer, as many as carry it back (`ground`
+  in the router, `groundVias` in `powerCopper.ts`); inside the pad where it is the large one under a chip. Those
+  of parts whose trunks go first are set when the trunks stand and before the signals; the rest at the end of the
+  round. Like any route they can be ripped up, and get another try at the end. One that cuts a pour of another net
+  apart is not kept (they are then tried pad by pad). `ungrounded` names the pads there was no room beside,
+  `groundVias` counts the vias (they are not among `routed`). So routing a finished board again adds them: on the
+  board as the user finished it, 12 and a regulator's 6, with nothing else changed and no new complaint.
+- Vias set beside another afterwards (`viaCount.ts`) keep off solder pads of every net, count the ones that stand
+  there already, leave those of a trunk alone, and are taken back where one cuts a pour of another net apart.
+- On the way: the first piece on a pad is as wide as fits at the pad's own middle (a pad narrower than its track
+  with a neighbour close by had the whole route dropped); a short piece that comes out a hair too close is narrowed
+  one step before the route is dropped; the power tracks of a regulator go by a stated current where that asks for
+  more than their usual half millimetre.
+- Measured on the same copy, from nothing (before / now): inner layers in use 7 / 7 open, 14 / 0 current warnings,
+  45 / 5 vias on solder pads, 135 / 237 s; kept whole 12 / 11 open, 11 / 0 warnings, 43 / 4 vias on pads, 209 / 317 s.
+  32 ground pads got vias of their own, two had no room. It takes longer: a round costs 29 000 to 32 000 of work
+  there and the third, on the finer grid, 91 000 to 97 000, so `routeBudget` now gives 50 s and 0.26 s per
+  connection (166 s there) and `FINER` is 2.5, which lets the third round start both ways (it is what brings 14
+  open down to 11). Of the 304 s with the layers kept whole, the third round takes 156; working out what is joined
+  with the pours 53, the searches 68, taking routes out again 22; everything that is new together 12. The look
+  at the end takes out one to three trunks a round, which are laid again.
+- The RP2040 board (two layers, 0.4 mm pitch): 15 of 16 arrangements complete with no current stated, as before,
+  and 14 of 16 with 1 A stated for its two supplies. With every trunk and ground via first it was 1 of 16: the
+  supply's track from one of the USB-C connector's supply pins to the other ran across the front of the pin row
+  and fenced the data pins in, and came back there first after every rip-up. Hence `early` and `sibling`.
+- Checked: boards made up for each rule (`routeCurrent.test.ts`: trunks first and at full width, a neck at a pad
+  and one too far from it, the long way round taken at once, vias side by side, layers, thin copper that was there
+  before, pads of one part, pours, ground vias and when they are set, the look at the end, vias set afterwards),
+  the neck of several pieces by hand (`current.test.ts`), what the tools say (`keepBetter.test.ts`). Deliberate
+  mistakes: of the first 80, 24 were not noticed, nearly all because the look at the end quietly mends what an
+  earlier rule should have got right; the tests now also say that nothing was laid twice. Four pieces of code
+  turned out to change nothing and went (a check of the layer where copper that touches is on one layer anyway,
+  a second test of what a trunk may end on, counting a part's other pads in before the look at the end does it,
+  cool zones at the net's parts only). In the end 89 mistakes, all noticed but two: a route taken out by the look
+  at the end being struck off the list of tried ones (it is not on it unless it was laid four times before), and
+  `aside` (no board was found on which the order of connections lets a track to a small part run into the other
+  part; where it did, the look at the end would take the track out).
+- Not checked: the tools with the live assistant, and the user's open project: only backup copies of it were read,
+  routed from nothing and, once, finished as it stood.
+- Limits: a pour on another layer that nothing of its net touches yet has no copper (`zones.ts` drops such
+  islands), so the router does not see it and nothing drops into it: pour where the parts are, or have a part with
+  a hole feed it. A trunk does not go inside the board at all unless the copper there carries the current at the
+  width for outside: a wider track there is not tried. Where a part's pads share a current, the way of the first
+  is sized for one pad; the look at the end catches what that leaves, at the price of routes laid twice. The
+  ground vias take the nearest free place and know nothing of their neighbours' way out. And the router knows what
+  the check knows: a pour carries anything, currents are not followed through transistors and measuring
+  resistors, any pad is taken to cool a neck however small it is.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
@@ -696,7 +789,8 @@ or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
 - Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" above
-- The current check: its limits, and what is left of the assistant's second list, under "The current check" above
+- The current check and the router's trunks: their limits under "The current check" and "The router, taught where
+  the current goes" above; what is left of the assistant's second list is named at the end of the former
 - Auto-layout does not place parts by heat, and knows nothing about noise and current paths outside switching regulators;
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`

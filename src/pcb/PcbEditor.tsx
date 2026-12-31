@@ -323,10 +323,14 @@ export function PcbEditor() {
       }
       const left = r.failed.length;
       const done = `Autorouted ${r.routed} connection${r.routed === 1 ? '' : 's'}`;
+      if (r.ungrounded?.length) toast(`No room for a ground via beside ${r.ungrounded.slice(0, 6).join(', ')}: ${r.ungrounded.length === 1 ? 'this pad of a part that carries a current has' : 'these pads of parts that carry a current have'} only the fill on ${r.ungrounded.length === 1 ? 'its' : 'their'} own layer to return it through.`, 'info');
+      if (r.groundVias) toast(`Set ${r.groundVias} via${r.groundVias === 1 ? '' : 's'} from the ground pads of parts that carry a current into the ground pour.`, 'info');
       if (!r.routed && !left) toast(stop.signal.aborted ? 'Stopped before anything was routed.' : 'Nothing to route: every connection is already made.', 'info');
       else if (!left) toast(`${done}. Check the result, then Ctrl+Z undoes it in one step.`, 'ok');
       else {
         toast(`${done}; ${left} could not be routed cleanly and ${left === 1 ? 'is' : 'are'} left for you.`, 'info');
+        const thin = [...new Set(r.failed.filter((f) => f.why).map((f) => f.net))];
+        if (thin.length) toast(`${thin.slice(0, 4).join(', ')}: left open on purpose. There was no room for copper that carries the current stated for ${thin.length === 1 ? 'it' : 'them'}, and a thin track there would overheat. Make room, or give the net a copper pour.`, 'info');
         const fine = tooFineForRules(doc.get());
         if (fine.length) toast(`${fine.slice(0, 4).join(', ')} has pads only 0.4 mm apart. In the board properties set Clearance to ${FINE_PITCH_RULES.clearance} and Track width to ${FINE_PITCH_RULES.trackWidth}, undo this and route again: that leaves more room between them.`, 'info');
       }
@@ -405,6 +409,8 @@ export function PcbEditor() {
       const facing = now.board.components.filter((c) => opensOntoBoard(now, c)).map((c) => c.ref);
       if (facing.length) toast(`No free board edge for ${facing.join(', ')}: move ${facing.length === 1 ? 'it' : 'them'} so that a plug can reach, or an antenna is clear of the board.`, 'error');
       if (r.place.unplaced.length) toast(`No room for ${r.place.unplaced.slice(0, 6).join(', ')}. Make the board larger and try again.`, 'error');
+      const thin = [...new Set(r.route.failed.filter((f) => f.why).map((f) => f.net))];
+      if (thin.length) toast(`${thin.slice(0, 4).join(', ')}: left open on purpose. There was no room for copper that carries the current stated for ${thin.length === 1 ? 'it' : 'them'}, and a thin track there would overheat. Make room, or give the net a copper pour.`, 'info');
       if (open) {
         const fine = tooFineForRules(now);
         toast(`Laid out with ${open} connection${open === 1 ? '' : 's'} left open. ${fine.length ? `${fine.slice(0, 3).join(', ')} has pads only 0.4 mm apart: set Clearance to ${FINE_PITCH_RULES.clearance} and Track width to ${FINE_PITCH_RULES.trackWidth} in the board properties and try again.` : 'Route what is left by hand, or try again on a slightly larger board.'}`, 'info');

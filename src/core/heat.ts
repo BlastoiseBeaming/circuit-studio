@@ -433,9 +433,12 @@ export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
     }
   }
   if (!board.tracks.length) return out;
-  out.push(...thinCopper(project, items, read(project)));
+  out.push(...thinTracks(project, items));
   return out;
 }
+
+/** Where the copper is too thin for a current that goes through it: the warnings of the board check about that, by themselves. */
+export const thinTracks = (project: Project, items: CopperItem[]): Violation[] => thinCopper(project, items, read(project));
 
 // ------------------------------------------------- copper for the current
 //
@@ -447,7 +450,7 @@ export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
 /** Below this a current needs no thought: the thinnest track allowed carries a third of an ampere without getting warm. */
 const LEAST = 0.3;
 /** The check speaks up where copper gets twice as warm as it should, and then asks for the width that keeps it cool. */
-const LEEWAY = 2 ** 0.44;
+export const LEEWAY = 2 ** 0.44;
 /** With nothing to say where a net's current comes in, this many chips at most are tried as the place. */
 const TRIED = 12;
 /** A resistor of no more than this, in ohms, in the way of a supply is there to measure its current. */
