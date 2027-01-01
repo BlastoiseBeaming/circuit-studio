@@ -40,8 +40,9 @@ import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type 
 import { boardHoles } from '../core/drc';
 import { planeLayers, pointInFill, unfedFills, zoneFills } from '../core/zones';
 import { currentParts, LEEWAY, thinTracks, trackWidthOf } from '../core/heat';
-import { copperOf, neckAmps, RISE, trackAmps, viaAmps, widthForCurrent } from '../core/ampacity';
-import { carried, netCopper } from '../core/flow';
+import { copperOf, neckAmps, RISE, trackAmps, viaAmps, widthForCurrent, widthOn } from '../core/ampacity';
+import { pourGraph } from '../core/section';
+import { carried, netCopper, type Place, withPourWidths } from '../core/flow';
 import { keepoutAreas } from '../core/keepout';
 import { findSwitchers, powerNets } from '../core/switcher';
 import { findFootprint } from '../library';
@@ -867,7 +868,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   // its widths. The widest everywhere but near pads that are too small for it.
   const least = new Uint8Array(plane * L);
   /** What is tried differently when a trunk comes round again, per connection. */
-  interface Fuss { tries: number; safe: number; noVia: Set<number>; avoid: Set<string> }
+  interface Fuss { tries: number; safe: number; noVia: Set<number>; avoid: Set<string>; /** The pour of its net is too thin to arrive in: tracks all the way. */ noPour?: boolean }
   const fussy = new Map<string, Fuss>();
   /** Why a trunk was left open, per net, and the pads of the parts that were cut off by it. */
   const whyOpen = new Map<string, string>(), cutOff = new Set<string>();
@@ -893,6 +894,30 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       // falls short (one a person set, or the widest a track is given): there the check speaks whatever is laid.
       const mends = (net: string): boolean => trunks.has(net) && trackAmps(rules, layers[0], trunkWidth(net)) * LEEWAY >= trunks.get(net)!.amps;
       const out = routes.filter((rt) => mends(rt.net) && (rt.tracks.some((t) => ids.has(t.id)) || rt.vias.some((q) => ids.has(q.id))));
+      // The pour of the net is what is too thin: the routes that end in a narrow part of it took a strip for copper
+      // that carries the current. They are taken out, and come round again with the pour as nowhere to arrive:
+      // tracks all the way. What came down into wide copper of it stays: a plane that is pinched somewhere between
+      // two of its wide parts is not mended by laying its connections anew, and is left to the check to say.
+      const thin = board.zones.filter((z) => !z.keepout && ids.has(z.id) && mends(z.net));
+      if (thin.length) {
+        const fills = zoneFills(work);
+        for (const z of thin) {
+          const fill = fills.get(z.id) ?? [], wide = widthOn(rules, z.layer, trunks.get(z.net)!.amps);
+          const inIt = (x: number, y: number): boolean => {
+            const k = pointInFill(fill, x, y);
+            if (k < 0) return false;
+            const inside = pourGraph(fill[k], wide), at = inside.at(x, y);
+            return at < 0 || !inside.places[at].wide;
+          };
+          for (const rt of routes) {
+            if (rt.net !== z.net || out.includes(rt)) continue;
+            if (!rt.vias.some((q) => inIt(q.x, q.y)) && !rt.tracks.some((t) => t.layer === z.layer && (inIt(t.x1, t.y1) || inIt(t.x2, t.y2)))) continue;
+            const fuss = fussy.get(rt.key) ?? fussy.set(rt.key, { tries: 0, safe: 1, noVia: new Set(), avoid: new Set() }).get(rt.key)!;
+            fuss.noPour = true;
+            out.push(rt);
+          }
+        }
+      }
       if (!out.length) continue;
       any = true;
       routes = routes.filter((rt) => !out.includes(rt));
@@ -1367,7 +1392,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         if (ri >= 0) sourceIslands.add(zi * 4096 + ri + 1);
       }
     }
-    if (poured.has(r.net)) {
+    if (poured.has(r.net) && !fuss?.noPour) {
       // A piece of the pour that nothing feeds yet is somewhere to arrive only where copper of the net that is
       // not joined to this side lies over it: that copper can come down into it too, and the two have met.
       const meets = new Set<number>();
@@ -1825,21 +1850,40 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         if (!pl.item) side.wet = true;
         if (part) side.pads.set(part, (side.pads.get(part) ?? 0) + 1);
       });
-      // What the smaller side brings has to get from the parts and the pour of the one to those of the other.
-      const from2: number[] = [], to2: number[] = [];
-      now2.places.forEach((pl, i) => {
-        if (where[i] && (!pl.item || (pl.item.kind === 'pad' && trunk!.pads.has(pl.item.label)))) (where[i] === 1 ? from2 : to2).push(i);
-      });
       const want = Math.min(brings(sideA), brings(sideB), trackAmps(rules, layers[0], w));
-      const got = from2.length && to2.length ? carried(now2, from2, to2, want / LEEWAY) : null;
+      // With the pours looked into, as the check does: a trunk that comes down into a strip of pour is no better than the strip.
+      const fine2 = poured.has(r.net) ? withPourWidths(nextWork, now2, trunk!.amps) : now2;
+      // What the smaller side brings has to get from the parts and the pour of the one to those of the other.
+      // In a pour is in its wide copper, or anywhere in it where it has none (a strip): whether a strip between two
+      // parts carries the current is for the look at the end, which sees the parts.
+      const endsOf = (which: 1 | 2): number[] => {
+        const list: number[] = [], pours = new Set<NonNullable<Place['pour']>>();
+        now2.places.forEach((pl, i) => {
+          if (where[i] !== which) return;
+          if (!pl.item || (pl.item.kind === 'pad' && trunk!.pads.has(pl.item.label))) list.push(i);
+          if (!pl.item && pl.pour) pours.add(pl.pour);
+        });
+        for (const of of pours) {
+          const own: number[] = [];
+          for (let i = now2.places.length; i < fine2.places.length; i++) if (fine2.places[i].pour === of) own.push(i);
+          const wide = own.filter((i) => fine2.places[i].wide);
+          list.push(...(wide.length ? wide : own));
+        }
+        return list;
+      };
+      const from2 = endsOf(1), to2 = endsOf(2);
+      const got = from2.length && to2.length ? carried(fine2, from2, to2, want / LEEWAY) : null;
       if (got && got.amps * LEEWAY < want * (1 - 1e-9)) {
-        const narrow = got.narrow.map((i) => now2.places[i].item).filter((it): it is CopperItem => !!it);
+        const narrow = got.narrow.map((i) => fine2.places[i].item).filter((it): it is CopperItem => !!it);
         for (const it of narrow) {
           if (!fresh.has(it.id)) fuss!.avoid.add(it.key);
           else if (it.kind === 'via') fuss!.noVia.add(Math.round((it.y - y0) / g) * W + Math.round((it.x - x0) / g));
         }
+        // The pour of its own net is the narrow place, a strip too thin for this current: it is nowhere to arrive
+        // then, and the next try lays a track all the way (beside the strip or over it: the two add up).
+        if (got.narrow.some((i) => fine2.places[i].neck)) fuss!.noPour = true;
         // Its own track is the narrow place: it was let too far from a pad at less than its width.
-        if (!narrow.length || narrow.some((it) => fresh.has(it.id) && it.kind === 'track')) fuss!.safe /= 2;
+        else if (!narrow.length || narrow.some((it) => fresh.has(it.id) && it.kind === 'track')) fuss!.safe /= 2;
         again(`as laid it would carry ${got.amps.toFixed(2)} A of ${want.toFixed(2)} A`);
         continue;
       }

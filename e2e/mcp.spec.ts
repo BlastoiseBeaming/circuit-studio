@@ -3,7 +3,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
-import { expect, menu, project, saved, test } from './app';
+import { expect, menu, panel, project, saved, tab, test } from './app';
 
 /** The MCP server, talked to the way Claude Code does: a line of JSON in, a line of JSON out. */
 class Mcp {
@@ -223,6 +223,62 @@ test('keeps a board state through a reload, follows the copper between two pads,
     const [fab, made] = await Promise.all([app.waitForEvent('download'), ask<{ saved: string; ready_to_order: boolean; board_check: { errors: number; open_connections: number } }>('export_files', { what: 'fabrication' })]);
     expect(fab.suggestedFilename()).toBe(made.saved);
     expect(made).toMatchObject({ ready_to_order: true, board_check: { errors: 0, open_connections: 0 } });
+  } finally {
+    mcp.close();
+  }
+});
+
+test('says when a strip of copper is too thin for its current, in the board check and in the panel, and no longer once it is wider', async ({ app }, info) => {
+  const mcp = new Mcp();
+  try {
+    const name = `strip ${Date.now()}`;
+    await named(app, name);
+    await mcp.ask('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+    await expect.poll(async () => (await mcp.tool('use_project', { name })).text).toBe(JSON.stringify({ working_on: name }));
+    const ask = async <T>(tool: string, args: unknown = {}): Promise<T> => {
+      const r = await mcp.tool(tool, args);
+      expect(r.isError, r.text).toBe(false);
+      return JSON.parse(r.text) as T;
+    };
+    // Two connectors with 5 A between them, at either end of the board, and no track: a strip of copper joins them.
+    for (const ref of ['J1', 'J2']) await ask('add_component', { device: 'Conn_01x02', ref });
+    await ask('connect', { net: '+5V', pins: ['J1.1', 'J2.1'] });
+    await ask('connect', { net: 'GND', pins: ['J1.2', 'J2.2'] });
+    await ask('update_board');
+    await ask('set_board_outline', { shape: 'rectangle', width: 46, height: 20 });
+    await ask('place_part', { ref: 'J1', x: 7, y: 10 });
+    await ask('place_part', { ref: 'J2', x: 39, y: 10 });
+    await ask('set_net_current', { nets: ['+5V'], amps: 5 });
+    type Seen = { pads: { pad: string; at: [number, number] }[] };
+    const pads = [...(await ask<Seen>('look_at_board', { at: 'J1', radius: 6, picture: false })).pads, ...(await ask<Seen>('look_at_board', { at: 'J2', radius: 6, picture: false })).pads];
+    const at = (pad: string): [number, number] => pads.find((q) => q.pad === pad)!.at;
+    // Out of each connector away from its ground pin, and straight across from the one to the other.
+    const out = (ref: string): number[] => {
+      const [x, y] = at(`${ref}.1`), [gx, gy] = at(`${ref}.2`), far = 3 / Math.hypot(x - gx, y - gy);
+      return [x + (x - gx) * far, y + (y - gy) * far];
+    };
+    const along = [...at('J1.1'), ...out('J1'), ...out('J2'), ...at('J2.1')];
+    const thin = await ask<{ id: string; joins: string[]; for_its_current: string }>('add_copper_area', { net: '+5V', layer: 'F.Cu', along, width: 0.8 });
+    expect([...thin.joins].sort()).toEqual(['J1.1', 'J2.1']);
+    expect(thin.for_its_current).toMatch(/good for about 2\.\d A: too little, and check_board warns of it/);
+    const warned = (await ask<{ warnings: string[] }>('check_board')).warnings.filter((w) => w.includes('the +5V pour on F.Cu'));
+    expect(warned).toHaveLength(1);
+    expect(warned[0]).toMatch(/^\+5V: up to 5 A go through J\d\.1, and the copper between it and J\d\.1 is good for about 2\.\d A: the \+5V pour on F\.Cu, which has only 0\.80 mm of copper across there for about \d\d mm\. It takes about 1\.\d\d mm across in all: /);
+
+    // The panel says the same, and a click on the warning selects the pour it is about.
+    await tab(app, 'PCB');
+    await panel(app, 'Checks');
+    const row = app.locator('.check-row.warning', { hasText: 'the +5V pour on F.Cu' });
+    await expect(row).toHaveCount(1);
+    await row.click();
+    expect(await app.evaluate(() => (window as unknown as { __circuit: { ui: { get(): { selection: string[] } } } }).__circuit.ui.get().selection)).toEqual([thin.id]);
+    await app.screenshot({ path: info.outputPath('strip.png') });
+
+    // As wide as the current asks for, in the place of the thin one: nothing is said any more.
+    const wide = await ask<{ id: string; for_its_current: string }>('add_copper_area', { net: '+5V', layer: 'F.Cu', along, width: 2, instead_of: thin.id });
+    expect(wide.for_its_current).toBe('5 A asks for 1.85 mm of copper on F.Cu: it is that wide everywhere between what it joins.');
+    expect((await ask<{ warnings: string[] }>('check_board')).warnings.filter((w) => w.includes('pour on'))).toEqual([]);
+    await expect(row).toHaveCount(0);
   } finally {
     mcp.close();
   }

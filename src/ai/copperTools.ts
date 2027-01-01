@@ -6,7 +6,7 @@ import type Anthropic from '@anthropic-ai/sdk';
 import type { CopperLayer, Project, Track, Via } from '../core/types';
 import { analyzeConnectivity, copperItems, type CopperItem } from '../core/board';
 import { boardHoles, runDrc } from '../core/drc';
-import { bestWay, carried, netCopper, type NetCopper } from '../core/flow';
+import { bestWay, carried, netCopper, type NetCopper, throughPour, withPourWidths } from '../core/flow';
 import { LEEWAY, narrowPlace, trackWidthOf } from '../core/heat';
 import { trackAmps, viaAmps, widthOn } from '../core/ampacity';
 import { copperLayers, type Prim, primGap, trackPrim, viaPrim } from '../core/shapes';
@@ -30,7 +30,7 @@ const MEASURED = 20000;
 export const COPPER_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: 'copper_between',
-    description: 'Follow the copper from one pad to another pad of the same net and say what it is made of and what it carries: the way that carries most, piece by piece (tracks with layer, width, length and ids, vias, pads, and pours with how wide they are at their narrowest on the way), what that way carries by itself, what all ways together carry (ways side by side add up), and the place that holds the current back, with what would clear it. Use it when check_board says copper is too thin for its current, to see where; before and after widening something; and to ask about a copper area again. Where the two are not joined it says what each is joined to. It changes nothing.',
+    description: 'Follow the copper from one pad to another pad of the same net and say what it is made of and what it carries: the way that carries most, piece by piece (tracks with layer, width, length and ids, vias, pads, and pours with how wide they are at their narrowest on the way and how much copper they have across by all the ways round their holes together), what that way carries by itself, what all ways together carry (ways side by side add up), and the place that holds the current back, with what would clear it: a track, vias, or a pour where it has too little copper across, as check_board judges it. Use it when check_board says copper is too thin for its current, to see where; before and after widening something; and to ask about a copper area again. Where the two are not joined it says what each is joined to. It changes nothing.',
     input_schema: obj({
       from: str('Pad to start at, e.g. "J1.1"'),
       to: str('Pad to end at, e.g. "U3.8"'),
@@ -145,7 +145,8 @@ export const copperHandlers: Record<string, Handler> = {
 
     // The way piece by piece: tracks that follow each other on a layer at one width are one run.
     const fills = zoneFills(p);
-    const need = asked ? Math.ceil(widthOn(rules, 'F.Cu', asked) * 20 - 1e-9) / 20 : 0;
+    // With the pours looked into, as the board check does.
+    const fine = withPourWidths(p, g, asked ?? 0);
     const steps: Record<string, unknown>[] = [];
     let run: { layer: CopperLayer; width: number; length: number; ids: string[]; amps: number } | null = null;
     const flush = (): void => {
@@ -181,9 +182,14 @@ export const copperHandlers: Record<string, Handler> = {
           const got = narrowestBetween(region, ends, most);
           if (got.apart.length) {
             const width = Math.floor(got.width * 20 + 1e-9) / 20;
-            step.narrowest_mm = width;
-            step.a_track_that_wide_carries_a = amps(trackAmps(rules, zone.layer, width));
+            step.narrowest_mm = Math.floor(got.width * 20 + 1e-9) / 20;
           } else step.narrowest_mm = `${mm(most)} or more`;
+        }
+        // What this piece carries from the one to the other, as the board check reckons it: all the ways round
+        // its holes together, and a short pinch for more than a long strip of its width.
+        if (asked) {
+          const through = throughPour(fine, pl.pour!, [way.places[k - 1]], [way.places[k + 1]]);
+          step.carries_a = Number.isFinite(through) ? amps(through) : 'any current';
         }
         steps.push(step);
       }
@@ -191,14 +197,13 @@ export const copperHandlers: Record<string, Handler> = {
     flush();
 
     // What gets across by every way at once, and where it is held back.
-    const all = carried(g, a, b);
+    const all = carried(fine, a, b);
     const free = !Number.isFinite(all.amps);
-    const thin = free ? null : narrowPlace(p, g, all.narrow, asked ?? all.amps);
-    const narrowPour = steps.map((s) => s.narrowest_mm).filter((w): w is number => typeof w === 'number');
+    const thin = free ? null : narrowPlace(p, fine, all.narrow, asked ?? all.amps);
     const says = ((): string | undefined => {
       if (!asked) return undefined;
       const what = `${asked} A ${input.amps === undefined ? `are stated for ${net}` : 'were asked about'}`;
-      if (free) return `${what}. Nothing but pads and pours lies between the two, and the board check takes a pour to carry any current: ${narrowPour.length ? `judge it by the narrowest place of the pour, ${Math.min(...narrowPour)} mm where a track for that current would be ${mm(need)} mm wide on an outside layer` : 'it is wide enough everywhere on this way for that current'}.`;
+      if (free) return `${what}. Nothing but pads and pours lies between the two, and the pour has the copper across for that current everywhere between them.`;
       if (all.amps >= asked) return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: enough.`;
       if (all.amps * LEEWAY >= asked) return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: a little short, within what the board check lets pass (it speaks up at twice the warming that is aimed at).`;
       return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: too thin, and check_board says so.`;
@@ -210,8 +215,8 @@ export const copperHandlers: Record<string, Handler> = {
       this_way_carries_a: Number.isFinite(way.amps) ? amps(way.amps) : 'any current',
       all_ways_together_carry_a: free ? 'any current' : amps(all.amps),
       ...(!free && all.amps > way.amps * (1 + 1e-9) ? { other_ways: 'There is more copper between the two than this one way: ways side by side add up.' } : {}),
-      ...(thin ? { held_back_by: { what: thin.what, ids: few(thin.ids), at: at(thin.at), layer: thin.at.layers.length > 1 ? 'all layers' : thin.at.layers[0], ...(asked && all.amps < asked ? { to_carry_it: thin.fix } : {}) } } : {}),
-      ...(asked ? { asked_about_a: asked, enough: free ? !narrowPour.some((w) => w < need) : all.amps * LEEWAY >= asked } : {}),
+      ...(thin ? { held_back_by: { what: thin.what, ids: few(thin.ids), at: at(thin), layer: all.narrow.every((i) => fine.places[i].item?.kind === 'via') ? 'all layers' : thin.layer, ...(asked && all.amps < asked ? { to_carry_it: thin.fix } : {}) } } : {}),
+      ...(asked ? { asked_about_a: asked, enough: free || all.amps * LEEWAY >= asked } : {}),
       ...(says ? { says } : {}),
     };
   },

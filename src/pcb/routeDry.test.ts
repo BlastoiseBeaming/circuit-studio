@@ -247,6 +247,88 @@ describe('a copper area that waits, and a current that is known', () => {
     expect(lines.filter((l) => l.includes('trying another way') || l.includes('taken out again'))).toEqual([]);
   });
 
+  it('is not taken for more than it carries: a strip too thin for the current gets a track laid along it', () => {
+    // The area is a strip of 1 mm for 26 mm, with no pad in it to take its heat: by its width it carries 5 A x 1 /
+    // 1.85, which is not enough. Coming down into it at either end and calling that joined would leave the fault
+    // for the board check to find. The look at the end of the round finds it, as the check would: what ended in
+    // the strip is taken out, and a track as wide as the current asks for is laid on the back instead.
+    const p = supply((d) => { d.board.zones[0].pts = [2, 5.5, 28, 5.5, 28, 6.5, 2, 6.5]; });
+    const lines: string[] = [];
+    const r = autoroute(p, { trace: (l) => lines.push(l) });
+    expect(r.failed).toEqual([]);
+    expect(lines.filter((l) => l.includes('taken out again'))).toEqual(['VBUS: taken out again, the rule check finds it too thin for its current; it comes round again']);
+    const back = long(r, 'VBUS', 5).filter((t) => t.layer === 'B.Cu');
+    expect(back.length).toBeGreaterThan(0);
+    expect(back.every((t) => t.width === 1.85)).toBe(true);
+    const done = apply(p, r);
+    expect(joined(done, 'J1.1', 'F1.1')).toBe(true);
+    expect(errors(done)).toEqual([]);
+    expect(runDrc(done).filter((v) => v.code === 'track-current').map((v) => v.message)).toEqual([]);
+    // The strip alone, with the vias that came down into it and no track along it, is what the check would have found.
+    const bare = produce(done, (d) => { d.board.tracks = d.board.tracks.filter((t) => !(t.layer === 'B.Cu' && Math.hypot(t.x2 - t.x1, t.y2 - t.y1) >= 5)); });
+    expect(joined(bare, 'J1.1', 'F1.1')).toBe(true);
+    expect(runDrc(bare).filter((v) => v.code === 'track-current').map((v) => v.message).join(' ')).toMatch(/the VBUS pour on B\.Cu, which has only 1\.00 mm of copper across there/);
+    // With the area as wide as it was, no track is laid along it: the area carries the current.
+    const wide = autoroute(supply());
+    expect(long(wide, 'VBUS', 5).filter((t) => t.layer === 'B.Cu')).toEqual([]);
+  });
+
+  it('costs only the connections that ended in it: what else of the net stands is left standing', () => {
+    // A coil beside the connector, joined to it by a track on the front, and the same strip to the fuse.
+    const p = supply((d) => {
+      d.board.zones[0].pts = [2, 5.5, 28, 5.5, 28, 6.5, 2, 6.5];
+      d.footprints[row(1.5, 1.5).id] = row(1.5, 1.5);
+      d.board.components.push({ id: 'c-L2', ref: 'L2', value: '', footprintId: row(1.5, 1.5).id, x: 5, y: 2, rot: 0, side: 'top', padNets: { 1: 'VBUS' } });
+    });
+    const lines: string[] = [];
+    const r = autoroute(p, { trace: (l) => lines.push(l) });
+    expect(r.failed).toEqual([]);
+    expect(lines.filter((l) => l.includes('taken out again'))).toHaveLength(1);
+    // The track from the connector to the coil was laid once.
+    expect(lines.filter((l) => /^VBUS (J1\.1 > L2\.1|L2\.1 > J1\.1): routed/.test(l))).toHaveLength(1);
+    const done = apply(p, r);
+    expect(joined(done, 'J1.1', 'F1.1')).toBe(true);
+    expect(joined(done, 'J1.1', 'L2.1')).toBe(true);
+    expect(errors(done)).toEqual([]);
+    expect(runDrc(done).filter((v) => v.code === 'track-current').map((v) => v.message)).toEqual([]);
+  });
+
+  it('is left to the check where it is wide at both ends and pinched between: what came down into wide copper stays', () => {
+    // A plate under the connector, a plate under the fuse, and 0.8 mm of copper for 14 mm between the two: 33.1 A /
+    // (1 + 14 / 1.6) is 3.4 A, too little for 5 A. Either part comes down into wide copper; the neck is the pour's
+    // own fault, and laying the vias anew would not mend it. The check says so, and names the pour.
+    const p = supply((d) => { d.board.zones[0].pts = [2, 3, 8, 3, 8, 5.6, 22, 5.6, 22, 3, 28, 3, 28, 9, 22, 9, 22, 6.4, 8, 6.4, 8, 9, 2, 9]; });
+    const lines: string[] = [];
+    const r = autoroute(p, { trace: (l) => lines.push(l) });
+    expect(r.failed).toEqual([]);
+    expect(lines.filter((l) => l.includes('taken out again') || l.includes('trying another way'))).toEqual([]);
+    expect(viasAt(p, r, 'J1.1', 'VBUS', 2.5)).toHaveLength(3);
+    expect(viasAt(p, r, 'F1.1', 'VBUS', 2.5)).toHaveLength(3);
+    const done = apply(p, r);
+    expect(joined(done, 'J1.1', 'F1.1')).toBe(true);
+    const said = runDrc(done).filter((v) => v.code === 'track-current').map((v) => v.message);
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(/^VBUS: up to 5 A go through .* is good for about 3\.\d A: the VBUS pour on B\.Cu, which has only 0\.80 mm of copper across there for about 14 mm\./);
+  });
+
+  it('is judged as it is laid where the strip leads to wide copper: the vias that came down into the strip are tried another way at once', () => {
+    // A plate under the connector and a strip of 1 mm from it to under the fuse. The connector comes down into
+    // the plate. The fuse would come down into the far end of the strip, 17 mm from the plate: that is not in the pour.
+    const p = supply((d) => { d.board.zones[0].pts = [2, 3, 10, 3, 10, 5.5, 28, 5.5, 28, 6.5, 10, 6.5, 10, 9, 2, 9]; });
+    const lines: string[] = [];
+    const r = autoroute(p, { trace: (l) => lines.push(l) });
+    expect(r.failed).toEqual([]);
+    expect(lines.filter((l) => /as laid it would carry \d\.\d+ A of 5\.00 A, trying another way/.test(l))).toHaveLength(1);
+    expect(lines.filter((l) => l.includes('taken out again'))).toEqual([]);
+    const done = apply(p, r);
+    expect(joined(done, 'J1.1', 'F1.1')).toBe(true);
+    expect(errors(done)).toEqual([]);
+    expect(runDrc(done).filter((v) => v.code === 'track-current').map((v) => v.message)).toEqual([]);
+    const back = long(r, 'VBUS', 5).filter((t) => t.layer === 'B.Cu');
+    expect(back.length).toBeGreaterThan(0);
+    expect(back.every((t) => t.width === 1.85)).toBe(true);
+  });
+
   it('is no place to stop for a current whose other end does not lie over it', () => {
     // The area ends short of the fuse. Going down into it and calling that arrived would leave the fuse where it was:
     // the way is laid in one piece, down under the signals and up again beyond them, at the width the current asks for.

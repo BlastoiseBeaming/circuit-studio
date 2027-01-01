@@ -6,7 +6,7 @@ import { newProject } from '../core/project';
 import type { FootprintDef, Track, Via } from '../core/types';
 import { analyzeConnectivity, copperItems } from '../core/board';
 import { runDrc } from '../core/drc';
-import { trackAmps, viaAmps } from '../core/ampacity';
+import { neckAmps, trackAmps, viaAmps, widthOn } from '../core/ampacity';
 import { primPointGap } from '../core/shapes';
 import { pointInFill, zoneFills } from '../core/zones';
 import { describeCall, executeTool, newToolContext, TOOLS, type ToolContext } from './tools';
@@ -212,13 +212,16 @@ describe('the copper between two pads', () => {
     const r = await between('J1.1', 'F1.1');
     expect(r.way.map((s) => Object.keys(s)[0])).toEqual(['pad', 'track', 'via', 'pour', 'via', 'track', 'pad']);
     // 4 mm wide: more than one and a half times what 5 A asks for, which is as far as it looks.
-    expect(r.way[3]).toEqual({ pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '2.78 or more' });
+    expect(r.way[3]).toEqual({ pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '2.78 or more', carries_a: 'any current' });
     expect(r.length_of_tracks_mm).toBe(20);
     // The vias hold it back as before.
     expect(r.held_back_by!.what).toBe('a single via of 0.30 mm');
     // With no current to go by it looks as far as 3 mm.
     doc.update((d) => { d.board.rules.netCurrents = {}; });
-    expect((await between('J1.1', 'F1.1')).way[3]).toMatchObject({ narrowest_mm: '3 or more' });
+    const bare = (await between('J1.1', 'F1.1')).way[3];
+    expect(bare).toMatchObject({ narrowest_mm: '3 or more' });
+    // And says nothing of what the pour carries: that is reckoned for a current.
+    expect(bare.carries_a).toBeUndefined();
     doc.update((d) => { d.board.rules.netCurrents = { VBUS: 5 }; });
     // A signal up the back that ends 1.2 mm short of the upper edge of the area: less half its width and the
     // clearance round its end, 0.875 mm of copper are left to get past it, said as 0.85.
@@ -226,7 +229,13 @@ describe('the copper between two pads', () => {
     const cut = await between('J1.1', 'F1.1');
     const neck = cut.way.find((s) => 'pour' in s)!;
     expect(neck.narrowest_mm).toBe(0.85);
-    expect(neck.a_track_that_wide_carries_a).toBe(two(trackAmps(doc.get().board.rules, 'B.Cu', 0.85)));
+    // A pinch as short as the end of a track is round: it carries many times what a long strip of 0.85 mm would,
+    // and the vias go on holding the current back.
+    expect(neck.carries_a as number).toBeGreaterThan(10);
+    expect(neck.carries_a as number).toBeLessThanOrEqual(33);
+    expect(cut.held_back_by!.what).toBe('a single via of 0.30 mm');
+    // Asked about a current, the pour is reckoned for that one.
+    expect((await between('J1.1', 'F1.1', { amps: 1 })).way.find((s) => 'pour' in s)!.carries_a).toBe('any current');
   });
 
   it('measures the piece of the pour the way goes through, where the pour is in several', async () => {
@@ -242,7 +251,7 @@ describe('the copper between two pads', () => {
     expect(a.in_pieces).toHaveLength(2);
     for (const [from, to] of [['K1.1', 'K2.1'], ['K3.1', 'K4.1']]) {
       const r = await between(from, to);
-      expect(r.way, from).toEqual([{ pad: from, on: 'B.Cu' }, { pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '2.78 or more' }, { pad: to, on: 'B.Cu' }]);
+      expect(r.way, from).toEqual([{ pad: from, on: 'B.Cu' }, { pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '2.78 or more', carries_a: 'any current' }, { pad: to, on: 'B.Cu' }]);
     }
     // From one half to the other there is no copper.
     expect((await between('K1.1', 'K3.1')).joined).toBe(false);
@@ -255,14 +264,53 @@ describe('the copper between two pads', () => {
     expect(r.way.map((s) => Object.keys(s)[0])).toEqual(['pad', 'pour', 'pad']);
     expect(r).toMatchObject({ this_way_carries_a: 'any current', all_ways_together_carry_a: 'any current', length_of_tracks_mm: 0, enough: true });
     expect(r.held_back_by).toBeUndefined();
-    expect(r.says).toBe('5 A are stated for VBUS. Nothing but pads and pours lies between the two, and the board check takes a pour to carry any current: it is wide enough everywhere on this way for that current.');
-    // A neck in it of less than the current asks for: not enough, though the board check would say nothing.
+    expect(r.says).toBe('5 A are stated for VBUS. Nothing but pads and pours lies between the two, and the pour has the copper across for that current everywhere between them.');
+    // A pinch in it, 0.95 mm of copper between the ends of two tracks: short, so it carries far more than 5 A, and
+    // it is named as what holds a current back all the same.
     lay({ id: 's1', net: 'SIG', x1: 20, y1: 1, x2: 20, y2: 9.2 });
     lay({ id: 's2', net: 'SIG', x1: 20, y1: 10.8, x2: 20, y2: 29 });
     const cut = await between('J1.1', 'F1.1');
     expect(cut.way[1]).toMatchObject({ pour: 'VBUS', layer: 'F.Cu', narrowest_mm: 0.9 });
-    expect(cut.enough).toBe(false);
-    expect(cut.says).toBe('5 A are stated for VBUS. Nothing but pads and pours lies between the two, and the board check takes a pour to carry any current: judge it by the narrowest place of the pour, 0.9 mm where a track for that current would be 1.85 mm wide on an outside layer.');
+    expect(cut.way[1].carries_a).toBe(cut.all_ways_together_carry_a);
+    expect(cut.all_ways_together_carry_a as number).toBeGreaterThan(20);
+    expect(cut).toMatchObject({ this_way_carries_a: 'any current', enough: true });
+    expect(cut.held_back_by).toMatchObject({ what: 'the VBUS pour on F.Cu, which has only 0.95 mm of copper across there', ids: [doc.get().board.zones[0].id], layer: 'F.Cu' });
+    expect(cut.held_back_by!.to_carry_it).toBeUndefined();
+    expect(Math.hypot(cut.held_back_by!.at[0] - 20, cut.held_back_by!.at[1] - 10)).toBeLessThan(0.6);
+    expect(cut.says).toBe(`5 A are stated for VBUS, and the copper between the two is good for about ${cut.all_ways_together_carry_a} A: enough.`);
+    expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toEqual([]);
+    // With no current to go by the pour is taken as it was: one place that carries whatever comes.
+    doc.update((d) => { d.board.rules.netCurrents = {}; });
+    const bare = await between('J1.1', 'F1.1');
+    expect(bare).toMatchObject({ this_way_carries_a: 'any current', all_ways_together_carry_a: 'any current' });
+    expect(bare.held_back_by).toBeUndefined();
+    doc.update((d) => { d.board.rules.netCurrents = { VBUS: 5 }; });
+    // A strip of 1 mm from the one pad to the other, 28 mm between them, is too long for its shortness to help (its
+    // middle is 14 widths from either pad: 33.1 A / 15): it carries its share by its width, 5 A x 1 / 1.85. The
+    // pour is what holds the current back, and it is said as a thin track is.
+    doc.update((d) => { d.board.tracks = []; d.board.zones = []; });
+    const strip = await call<{ id: string }>('add_copper_area', { net: 'VBUS', along: [5, 10, 35, 10], width: 1, layer: 'F.Cu' });
+    const thin = await between('J1.1', 'F1.1');
+    const good = two(5 / widthOn(doc.get().board.rules, 'F.Cu', 5));
+    expect(good).toBe(2.8);
+    expect(neckAmps(1, 15)).toBeLessThan(2.3);
+    expect(thin.way[1]).toEqual({ pour: 'VBUS', id: strip.id, layer: 'F.Cu', narrowest_mm: 0.95, carries_a: good });
+    expect(thin).toMatchObject({ this_way_carries_a: 'any current', all_ways_together_carry_a: good, enough: false });
+    expect(thin.held_back_by).toMatchObject({ what: 'the VBUS pour on F.Cu, which has only 1.00 mm of copper across there for about 28 mm', ids: [strip.id], layer: 'F.Cu', to_carry_it: 'It takes about 1.85 mm across in all: widen the copper there, move what cuts into it, or lay a track or vias beside it' });
+    expect(thin.says).toBe('5 A are stated for VBUS, and the copper between the two is good for about 2.8 A: too thin, and check_board says so.');
+    expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toHaveLength(1);
+    // Asked about a current it is good for, it is enough. (The pour is then reckoned for that current: a strip of
+    // 1 mm is wider than a track for 2 A, and no narrow place at all.)
+    expect(await between('J1.1', 'F1.1', { amps: 2 })).toMatchObject({ enough: true, all_ways_together_carry_a: 'any current' });
+    // Half as long, and its shortness does help: 33.1 A / (7 + 1).
+    doc.update((d) => { d.board.components.find((c) => c.ref === 'F1')!.x = 21; });
+    const half = await call<{ id: string }>('add_copper_area', { net: 'VBUS', along: [5, 10, 21, 10], width: 1, layer: 'F.Cu', instead_of: strip.id });
+    const nearer = await between('J1.1', 'F1.1');
+    expect(nearer.way[1]).toEqual({ pour: 'VBUS', id: half.id, layer: 'F.Cu', narrowest_mm: 0.95, carries_a: two(neckAmps(1, 8)) });
+    expect(nearer).toMatchObject({ all_ways_together_carry_a: 4.1, enough: true });
+    expect(nearer.says).toBe('5 A are stated for VBUS, and the copper between the two is good for about 4.1 A: a little short, within what the board check lets pass (it speaks up at twice the warming that is aimed at).');
+    expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toEqual([]);
+    doc.update((d) => { d.board.zones = []; });
     expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toEqual([]);
   });
 

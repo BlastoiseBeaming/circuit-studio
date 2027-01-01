@@ -3,7 +3,8 @@
 // vias carry twice what one does), which the widest single way through the copper cannot tell.
 import type { Project } from './types';
 import { type CopperItem, candidatePairs, sharesLayer } from './board';
-import { copperOf, isInner, neckAmps, RISE, trackAmps, viaAmps } from './ampacity';
+import { copperOf, isInner, neckAmps, RISE, trackAmps, viaAmps, widthOn } from './ampacity';
+import { type PourGraph, pourGraph } from './section';
 import { primGap, primPointGap } from './shapes';
 import { pointInFill, zoneFills } from './zones';
 
@@ -15,6 +16,13 @@ export interface Place {
   next: number[];
   /** For a piece of a pour: which pour, and which piece of its fill. */
   pour?: { zone: string; piece: number };
+  /**
+   * For a narrow place in a pour (`withPourWidths`): where it is, how many mm of copper it has across, and about
+   * how many mm the narrow stretch it lies in is long (Infinity where no wide copper or pad is at either end).
+   */
+  neck?: { x: number; y: number; width: number; length: number };
+  /** For a part of a pour (`withPourWidths`): that it is wide copper, with room to take heat and to arrive in. */
+  wide?: boolean;
 }
 
 export interface NetCopper {
@@ -30,6 +38,69 @@ const NECK_LEAST = 0.05, NECK_MOST = 100;
 
 /** Where a pour is asked whether it holds an item: a track at both ends and in the middle. */
 const spots = (n: CopperItem): [number, number][] => (n.kind === 'track' ? [[n.x, n.y], [n.prim.pts[0], n.prim.pts[1]], [n.prim.pts[2], n.prim.pts[3]]] : [[n.x, n.y]]);
+/**
+ * Where a pad lies, for the copper of a pour under it: its middle, and points towards its rim all round. A pad
+ * is metal all over: current that comes in through it is in every bit of pour it covers.
+ */
+function padSpots(n: CopperItem): [number, number][] {
+  const out: [number, number][] = [[n.x, n.y]], { pts, r } = n.prim;
+  if (pts.length <= 2) for (const [dx, dy] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) out.push([n.x + dx * r * 0.7, n.y + dy * r * 0.7]);
+  else {
+    for (let i = 0; i < pts.length; i += 2) {
+      const j = (i + 2) % pts.length;
+      out.push([n.x + (pts[i] - n.x) * 0.9, n.y + (pts[i + 1] - n.y) * 0.9], [n.x + ((pts[i] + pts[j]) / 2 - n.x) * 0.9, n.y + ((pts[i + 1] + pts[j + 1]) / 2 - n.y) * 0.9]);
+    }
+  }
+  return out;
+}
+
+/**
+ * A narrow place opens into wide copper like a neck this many widths longer: the current has to draw together
+ * there and the heat to spread out, which copper does no better than it carries along a neck.
+ */
+const MOUTH = 1;
+
+/**
+ * How far each place of a piece is from copper that takes its heat, along the copper, in widths (mm of length
+ * per mm of width, as a neck of track is counted): from the wide parts and from the places where pads stand.
+ */
+function leads(inside: PourGraph, cool: number[]): Float64Array {
+  const { places, beside } = inside, far = new Float64Array(places.length).fill(Infinity);
+  // The nearest first: a heap of [how far, place].
+  const heap: [number, number][] = [];
+  const put = (d: number, p: number): void => {
+    if (d >= far[p]) return;
+    far[p] = d;
+    let i = heap.push([d, p]) - 1;
+    while (i > 0) {
+      const up = (i - 1) >> 1;
+      if (heap[up][0] <= heap[i][0]) break;
+      [heap[up], heap[i]] = [heap[i], heap[up]];
+      i = up;
+    }
+  };
+  places.forEach((q, p) => { if (q.wide) put(0, p); });
+  for (const p of cool) put(0, p);
+  while (heap.length) {
+    const [d, p] = heap[0], last = heap.pop()!;
+    if (heap.length) {
+      heap[0] = last;
+      for (let i = 0; ;) {
+        const l = 2 * i + 1, r = l + 1;
+        let least = i;
+        if (l < heap.length && heap[l][0] < heap[least][0]) least = l;
+        if (r < heap.length && heap[r][0] < heap[least][0]) least = r;
+        if (least === i) break;
+        [heap[least], heap[i]] = [heap[i], heap[least]];
+        i = least;
+      }
+    }
+    if (d > far[p]) continue;
+    // To the far end of the next place.
+    for (const q of beside[p]) put(d + places[q].long, q);
+  }
+  return far;
+}
 
 /** The copper of a net, joined as it lies: items that touch on a layer, and whatever one piece of a pour holds. */
 export function netCopper(project: Project, net: string, items: CopperItem[]): NetCopper {
@@ -119,6 +190,100 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
     }
   }
   return { net, places, at };
+}
+
+/**
+ * The same copper with its pours looked into. A piece of a pour is one place that carries whatever comes,
+ * which is true of a plane and not of a strip of fill between two rows of pads. Here a piece that has
+ * narrow places is taken apart into its wide parts and the narrow places between them (`pourGraph`), so
+ * that the flow through it is held back like the flow through a thin track: all ways round its holes
+ * count together, as they do for tracks and vias side by side.
+ *
+ * What a narrow place carries is what a track there would, by the same two rules. By its width: so much
+ * per mm as a track for `amps` on that layer comes to, so that a section which has, in all, the width such
+ * a track would have carries `amps` (a thinner track carries more per mm, and a pour is not given the
+ * benefit of that: the places side by side warm each other). Or, where that is more, by how far it is
+ * from copper that takes its heat (`neckAmps`): a short pinch between two wide parts, the spokes of a pad
+ * and the copper between two pads close together carry far more than a long strip of their width, as a
+ * short piece of track that ends on a pad does.
+ *
+ * The place that stood for the piece stays, joined to the body of the pour, its largest part; the parts and
+ * narrow places come after the places there were, and say which pour they are of as it does.
+ */
+export function withPourWidths(project: Project, g: NetCopper, amps: number): NetCopper {
+  if (!(amps > 0) || !g.places.some((pl) => pl.pour)) return g;
+  const { board } = project, fills = zoneFills(project), cu = copperOf(board.rules);
+  let places: Place[] | null = null;
+  g.places.forEach((pl, i) => {
+    if (!pl.pour) return;
+    const zone = board.zones.find((z) => z.id === pl.pour!.zone), fill = zone ? fills.get(zone.id) ?? [] : [];
+    const region = fill[pl.pour.piece];
+    if (!zone || !region) return;
+    const wide = widthOn(board.rules, zone.layer, amps);
+    const inside = pourGraph(region, wide);
+    // One part and nothing narrow in it: it is what it was taken for.
+    if (inside.places.length < 2) return;
+    places ??= g.places.map((q) => ({ ...q, next: [...q.next] }));
+    const all = places;
+    const join = (a: number, b: number): void => {
+      if (a === b || all[a].next.includes(b)) return;
+      all[a].next.push(b);
+      all[b].next.push(a);
+    };
+    // What sat in the piece sits in the part of it that it lies in (a track can lie in several, a pad in all it covers).
+    const held = all[i].next;
+    const stands = held.map((j): number[] => {
+      const item = all[j].item;
+      if (!item) return [];
+      return (item.kind === 'pad' ? padSpots(item) : spots(item)).filter(([x, y]) => pointInFill(fill, x, y) === pl.pour!.piece).flatMap(([x, y]) => inside.reach(x, y));
+    });
+    const far = leads(inside, held.flatMap((j, k) => (all[j].item?.kind === 'pad' ? stands[k] : [])));
+    const oz = isInner(zone.layer) ? cu.inner : cu.outer;
+    // How long the narrow stretch is that a place lies in: twice as far as its middle is from copper that takes its
+    // heat. The places of one stretch are those that hang together without wide copper between them.
+    const most = new Float64Array(inside.places.length).fill(-1);
+    inside.places.forEach((q, start) => {
+      if (q.wide || most[start] >= 0) return;
+      const run = [start];
+      most[start] = 0;
+      let top = 0;
+      for (let n = 0; n < run.length; n++) {
+        top = Math.max(top, far[run[n]]);
+        for (const k of inside.beside[run[n]]) if (!inside.places[k].wide && most[k] < 0) (most[k] = 0, run.push(k));
+      }
+      for (const k of run) most[k] = top;
+    });
+    // The parts and narrow places of the piece.
+    const own = inside.places.map((q, k) => {
+      const narrow = q.width !== Infinity;
+      all.push({ item: null, amps: narrow ? Math.max((amps / wide) * q.width, neckAmps(1, MOUTH + far[k], RISE, oz)) : Infinity, next: [], pour: pl.pour, ...(narrow ? { neck: { x: q.x, y: q.y, width: q.width, length: 2 * most[k] * q.width } } : {}), ...(q.wide ? { wide: true } : {}) });
+      return all.length - 1;
+    });
+    // The place that stood for the piece stays, joined to the body of it: what could not be found in the copper hangs there.
+    all[i].next = [];
+    join(i, own[inside.body]);
+    for (const [a, b] of inside.links) join(own[a], own[b]);
+    held.forEach((j, k) => {
+      all[j].next = all[j].next.filter((q) => q !== i);
+      if (stands[k].length) for (const q of stands[k]) join(j, own[q]);
+      else join(j, i);
+    });
+  });
+  return places ? { net: g.net, places, at: g.at } : g;
+}
+
+/**
+ * What one piece of a pour carries from some things in it to others, by itself: the flow through the parts and
+ * narrow places it was taken apart into (`withPourWidths`), with nothing else of the net to go round by and
+ * whatever the things themselves carry left out. Infinity where nothing in the piece holds a current back.
+ */
+export function throughPour(g: NetCopper, pour: { zone: string; piece: number }, from: number[], to: number[]): number {
+  const ends = new Set([...from, ...to]);
+  const keep = g.places.map((q, i) => ends.has(i) || (q.pour?.zone === pour.zone && q.pour.piece === pour.piece));
+  const index = new Map<number, number>();
+  keep.forEach((k, i) => { if (k) index.set(i, index.size); });
+  const places = [...index.keys()].map((i): Place => ({ ...g.places[i], amps: g.places[i].pour ? g.places[i].amps : Infinity, next: g.places[i].next.filter((n) => keep[n]).map((n) => index.get(n)!) }));
+  return carried({ net: g.net, places, at: new Map() }, from.map((i) => index.get(i)!), to.map((i) => index.get(i)!)).amps;
 }
 
 export interface Carried {

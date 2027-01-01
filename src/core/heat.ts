@@ -14,7 +14,7 @@ import type { CopperLayer, DesignRules, FootprintDef, PinUse, Project, Violation
 import { copperOf, isInner, RISE, viaAmps, widthForCurrent, widthOn } from './ampacity';
 import { type CopperItem, copperItems } from './board';
 import { isGroundNetName, isPowerNetName } from './build';
-import { type Carried, carried, netCopper, type NetCopper } from './flow';
+import { type Carried, carried, netCopper, type NetCopper, withPourWidths } from './flow';
 import { buildNetlist } from './netlist';
 import { padPrim } from './shapes';
 import { findSwitchers, type CircuitPart } from './switcher';
@@ -263,7 +263,7 @@ export interface PartHeat {
 }
 
 const num = (v: number, digits = 2): string => String(Number(v.toPrecision(digits)));
-const amount = (a: number): string => (a < 0.1 ? `${num(a * 1000)} mA` : `${num(a)} A`);
+export const amount = (a: number): string => (a < 0.1 ? `${num(a * 1000)} mA` : `${num(a)} A`);
 const power = (w: number): string => (w < 0.1 ? `${num(w * 1000)} mW` : `${num(w)} W`);
 
 /**
@@ -432,7 +432,8 @@ export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
       if (c && text) out.push({ severity: 'warning', code: 'heat', message: text, x: c.x, y: c.y, ids: [c.id] });
     }
   }
-  if (!board.tracks.length) return out;
+  // Copper to judge is tracks, or a pour: pads joined by an area alone are joined by copper too.
+  if (!board.tracks.length && !board.zones.some((z) => !z.keepout)) return out;
   out.push(...thinTracks(project, items));
   return out;
 }
@@ -583,23 +584,39 @@ const said = (t: Terminal): string => (t.pads.length === 1 ? t.pads[0].label : t
 const listed = (names: string[]): string => (names.length < 2 ? names.join('') : names.length <= 3 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`);
 
 /** The narrow place in words, where to point, and what would help. */
-export function narrowPlace(project: Project, g: NetCopper, narrow: number[], amps: number): { at: CopperItem; ids: string[]; what: string; fix: string } | null {
+export function narrowPlace(project: Project, g: NetCopper, narrow: number[], amps: number): { x: number; y: number; layer: CopperLayer; ids: string[]; what: string; fix: string } | null {
   const { rules } = project.board;
+  const mm = (v: number): string => v.toFixed(2);
   const items = narrow.map((i) => g.places[i]).filter((p) => p.item).sort((a, b) => a.amps - b.amps).map((p) => p.item!);
+  const ids = [...new Set(items.map((i) => i.id))];
+  // A pour that is too narrow there, by itself or with tracks and vias beside it: what counts is the copper it has across in all.
+  const necks = narrow.map((i) => g.places[i]).filter((p) => p.neck).sort((a, b) => a.neck!.width - b.neck!.width);
+  const zone = necks.length ? project.board.zones.find((z) => z.id === necks[0].pour?.zone) : undefined;
+  if (zone) {
+    const across = necks.reduce((sum, p) => sum + p.neck!.width, 0);
+    // What it takes: as much more copper across as the current is more than what gets through now.
+    const has = narrow.reduce((sum, i) => sum + g.places[i].amps, 0), need = Math.ceil(((across * amps) / has) * 20 - 1e-9) / 20;
+    // A short pinch carries far more than a long strip of its width: say how long the narrow stretch is.
+    const long = Math.max(...necks.map((p) => p.neck!.length));
+    return {
+      x: necks[0].neck!.x, y: necks[0].neck!.y, layer: zone.layer, ids: [zone.id, ...ids],
+      what: `the ${zone.net} pour on ${zone.layer}, which has only ${mm(across)} mm of copper across there${Number.isFinite(long) && long >= 1 ? ` for about ${Math.round(long)} mm` : ''}${necks.length > 1 ? `, in ${necks.length} narrow places side by side` : ''}${items.length ? `, beside ${items.length === 1 ? 'a track or via' : `${items.length} tracks and vias`}` : ''}${isInner(zone.layer) ? ` inside the board (${copperOf(rules).inner} oz copper)` : ''}`,
+      fix: `It takes about ${mm(need)} mm across in all: widen the copper there, move what cuts into it, or lay a track or vias beside it`,
+    };
+  }
   if (!items.length) return null;
-  const at = items[0], mm = (v: number): string => v.toFixed(2);
+  const at = items[0], where = { x: at.x, y: at.y, layer: at.layers[0] };
   // Inside the board the copper is thinner than outside unless more was ordered: say what was taken, so that it can be set right.
   const track = (i: CopperItem): string => `${mm(2 * i.prim.r)} mm wide${isInner(i.layers[0]) ? ` inside the board (${copperOf(rules).inner} oz copper)` : ''}`, drillOf = (i: CopperItem): number => i.drill ?? rules.viaDrill;
-  const ids = [...new Set(items.map((i) => i.id))];
   if (items.every((i) => i.kind === 'via')) {
     const drill = Math.min(...items.map(drillOf));
-    return { at, ids, what: items.length === 1 ? `a single via of ${mm(drill)} mm` : `${items.length} vias of ${mm(drill)} mm`, fix: `Put ${Math.ceil(amps / viaAmps(drill) - 1e-9)} vias side by side` };
+    return { ...where, ids, what: items.length === 1 ? `a single via of ${mm(drill)} mm` : `${items.length} vias of ${mm(drill)} mm`, fix: `Put ${Math.ceil(amps / viaAmps(drill) - 1e-9)} vias side by side` };
   }
   if (items.length === 1) {
     const need = mm(Math.ceil(widthOn(rules, at.layers[0], amps) * 20) / 20);
-    return { at, ids, what: `a track only ${track(at)}`, fix: isInner(at.layers[0]) ? `Make it about ${need} mm wide, move it to an outside layer, or use a copper pour` : `Make it about ${need} mm wide, or use a copper pour` };
+    return { ...where, ids, what: `a track only ${track(at)}`, fix: isInner(at.layers[0]) ? `Make it about ${need} mm wide, move it to an outside layer, or use a copper pour` : `Make it about ${need} mm wide, or use a copper pour` };
   }
-  return { at, ids, what: `${items.length} pieces side by side, the thinnest ${at.kind === 'via' ? `a via of ${mm(drillOf(at))} mm` : `a track ${track(at)}`}`, fix: 'Widen them, add vias, or use a copper pour' };
+  return { ...where, ids, what: `${items.length} pieces side by side, the thinnest ${at.kind === 'via' ? `a via of ${mm(drillOf(at))} mm` : `a track ${track(at)}`}`, fix: 'Widen them, add vias, or use a copper pour' };
 }
 
 /** For every net with a current worth judging: the parts it goes through (`sure`) or may go to, with the pins it does so by. */
@@ -625,13 +642,14 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit): Violatio
     const all = terminalsOf(project, c, net, amps, items);
     const sure = all.filter((t) => t.sure).sort((a, b) => b.amps - a.amps || natural(a.ref, b.ref)), loose = all.filter((t) => !t.sure).sort((a, b) => natural(a.ref, b.ref));
     if (sure.length + loose.length < 2) continue;
-    const g = netCopper(project, net, items);
+    // With the pours of the net looked into: a piece that has narrow places holds the current back like a thin track.
+    const g = withPourWidths(project, netCopper(project, net, items), amps);
     const places = (list: Terminal[]): number[] => list.flatMap((t) => t.pads.map((p) => g.at.get(p)!));
     /** Says so when less than `need` got from one lot of parts to the other. Nothing getting there is an open connection, which is said elsewhere. */
     const say = (got: Carried, need: number, text: (good: string) => string): void => {
       if (got.amps <= 0 || got.amps * LEEWAY >= need) return;
       const thin = narrowPlace(project, g, got.narrow, need);
-      if (thin) out.push({ severity: 'warning', code: 'track-current', x: thin.at.x, y: thin.at.y, layer: thin.at.layers[0], ids: thin.ids, message: `${text(amount(got.amps))}: ${thin.what}. ${thin.fix}` });
+      if (thin) out.push({ severity: 'warning', code: 'track-current', x: thin.x, y: thin.y, layer: thin.layer, ids: thin.ids, message: `${text(amount(got.amps))}: ${thin.what}. ${thin.fix}` });
     };
     const across = (from: Terminal[], to: Terminal[], need: number): Carried => carried(g, places(from), places(to), need / LEEWAY);
     const sum = (list: Terminal[]): number => list.reduce((a, t) => a + t.amps, 0);

@@ -140,13 +140,26 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   taught there, in one place. The copper is `copperOf(rules)` (1 oz outside, 0.5 oz inside unless set): never take
   one ounce for granted. What a person says about a pin (`SchComponent.pinUse`: `sense`, `power`) overrules what is
   worked out.
+- Current through a pour: in `netCopper` a piece of a pour is one place that carries anything. Whoever judges a
+  current asks `withPourWidths(project, copper, amps)` (`flow.ts`) first, which takes each piece apart into its wide
+  parts and the narrow places between them (`pourGraph` in `section.ts`: the piece cut into triangles with every
+  corner on its rim, so that each edge across is a place where the copper could be cut; `wide` is the width of a
+  track for `amps` on that layer). A narrow place carries what a track there would, by the same two rules: its share
+  of `amps` by its width (as much as it has of the wide width), or, where that is more, what its shortness lets
+  through (`neckAmps`, counted in widths from the nearest wide copper or pad, `MOUTH` more for opening out). So a
+  long strip is judged as a thin track is, and a pinch, the spokes of a pad or the gaps in a row of vias are not
+  mistaken for one. All ways round add up, as for tracks. `throughPour` is what one piece carries by itself. The
+  check, the router's judgement of a trunk and the tools (`copper_between`, `add_copper_area`) all go through it:
+  none works a pour's width out for itself.
 - A known current in the router (`autoroute.ts`): the connections between the parts a net's current goes through
   (`currentParts`, the very parts the rule check judges by), and from such a part into the pour of its net, are
   trunks. They are laid first, at `trunkWidth`, on layers whose copper carries the current, through groups of vias
   (`groupShapes`), narrower only where a pad keeps a neck cool, from and to copper the current can reach (`gradeOf`).
-  Each is judged as laid by `flow.ts`, as the check judges it, and when a round's queue is empty the check itself
-  (`thinTracks`) looks at what stands (`audit`). What cannot be had so stays open with `failed[].why`: the router
-  lays no copper for a known current that the check would call too thin. Router and check go by the same functions
+  Each is judged as laid by `flow.ts`, as the check judges it (with the pours looked into: arriving in a pour
+  means in its wide copper, or anywhere in it where it has none), and when a round's queue is empty the check
+  itself (`thinTracks`) looks at what stands (`audit`); where that names a pour, the connections that ended in it
+  come round again with the pour as nowhere to arrive (`Fuss.noPour`: tracks all the way). What cannot be had so
+  stays open with `failed[].why`: the router lays no copper for a known current that the check would call too thin. Router and check go by the same functions
   (`ampacity.ts`, `flow.ts`, `heat.ts`): change what the check says about copper and you change what the router lays.
 - Accepted warnings (`src/core/accept.ts`): a warning of the board check that was looked into is kept in
   `board.accepted` by what it is about (its kind and the ids it names), and `runDrc` marks it (`Violation.accepted`)
@@ -195,8 +208,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1385 passing,
-`npm run test:ui`: 42 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1419 passing,
+`npm run test:ui`: 43 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -680,9 +693,10 @@ missed while finishing that board by hand, router, checker and tools, and said: 
   Looking at what the old check said on the board as it stands turned up one more: a converter's own switch pin
   was no part of the net between it and its coil, so a current stated there was not judged.
 - Limits, known: currents are not followed through transistors and measuring resistors, so state them on both sides
-  (a part whose far side is not known is passed over, or counts as a chip does); a pour carries whatever comes, so
-  ground pins that hang on thin strips of fill are not seen, and ground nets are not judged at all; thermal spokes
-  are not counted; IPC-2221 is harsh inside the board (IPC-2152 allows more); with nothing but chips on a net the
+  (a part whose far side is not known is passed over, or counts as a chip does); a pour carried whatever came
+  until 2026-12-31 (see "The current check, taught what a pour carries" below); ground nets are not judged at all,
+  so ground pins that hang on thin strips of fill are still not seen; IPC-2221 is harsh inside the board (IPC-2152
+  allows more); with nothing but chips on a net the
   kindest guess is taken; `partHeat` still cannot read "10m", so a measuring resistor's own heat is not judged; the
   rule for vias set beside another afterwards (`viaCount.ts`) goes by the width of the track, not by a current (where
   a current is known the router counts them by it, see below); KiCad files carry neither the marks on pins, nor
@@ -770,8 +784,8 @@ finishing that board by hand; the user: "Start the router"):
   not tried. Where a part's pads share a current, the way of the first
   is sized for one pad; the look at the end catches what that leaves, at the price of routes laid twice. The
   ground vias take the nearest free place and know nothing of their neighbours' way out. And the router knows what
-  the check knows: a pour carries anything, currents are not followed through transistors and measuring
-  resistors, any pad is taken to cool a neck however small it is.
+  the check knows: currents are not followed through transistors and measuring resistors, any pad is taken to
+  cool a neck however small it is (a pour carried anything until 2026-12-31, see below).
 
 Copper areas of any shape (2026-12-31; the first of the tools the in-app assistant had asked for after finishing that
 board by hand; the user: "Start with copper areas"):
@@ -831,10 +845,9 @@ board by hand; the user: "Start with copper areas"):
   were given a board on which it is.
 - Not checked: the tool with the live assistant; and the user's open project, of which only a backup copy was read
   and routed.
-- Limits. The board check still takes a pour to carry any current: the narrow place is said by the tool when the
-  area is made or asked about again, not by `check_board`, and nothing judges it when a track is laid across the
-  area later. A short neck between wide copper is held against the width a long track would need, which is harsh,
-  and the answer says so. `around` is an outline without a dent, so an L round a corner needs `points`; an outline
+- Limits. (The board check took a pour to carry any current, and the tool held a short neck against the width a
+  long track would need: both mended on 2026-12-31, see "The current check, taught what a pour carries" below.)
+  `around` is an outline without a dent, so an L round a corner needs `points`; an outline
   has no hole, so a strip along a line that comes round takes in what it encloses. A pad is in the copper when its
   middle is. The router's rule for arriving in a piece that waits goes by pads: a track of the net that passes
   over one is not counted. The editor has no tool of its own for these shapes: a person draws a pour corner by
@@ -882,7 +895,8 @@ The other tools the assistant had asked for (2026-12-31; the user: "Start the to
   before anything was saved, and the number 12 itself). Writing the list took out four conditions that could not
   change anything.
 - Limits. `copper_between` goes from pad to pad, not from a via or a point; it walks one way and gives the figure
-  for all ways together, without listing the others; a pour of more than 20 000 corners is not measured. `move_copper`
+  for all ways together, without listing the others; the narrowest passage of a pour of more than 20 000 corners is
+  not measured (what it carries is said all the same). `move_copper`
   does not route: what comes along is stretched to the new point in a straight line. `place_vias` with `beside`
   looks no further than 1.2 mm from the pad, and only at solder pads. The states are the browser's: another browser
   or computer does not have them, and a saved file does not carry them. `export_files` saves through the browser,
@@ -890,6 +904,80 @@ The other tools the assistant had asked for (2026-12-31; the user: "Start the to
 - Not checked: with the live assistant; a project with saved states being deleted in the browser (the rule is
   tested, the hand-over from the project store is not); the states across a real restart of the program (the page
   loaded anew in the click-through test reads the same storage).
+
+The current check, taught what a pour carries (2026-12-31; the user: "Start the check"):
+- What was wrong: to the check a pour carried any current, so a supply joined by a thin strip of copper, by an area
+  pinched between other nets, or by a plane that a row of tracks cuts nearly through, passed. The area tool said how
+  narrow an area was when it was made, and nothing said it afterwards. And a board whose pads were joined by pours
+  alone was not looked at for currents at all (the check waited for the first track).
+- Now a piece of pour is taken apart, for the current in question, into its wide parts and the narrow places
+  between them (see Conventions: `section.ts`, `withPourWidths`), and the flow that the check already works out for
+  tracks and vias goes through those. A narrow place carries its share of the current by its width, or what its
+  shortness lets through where that is more: 1 mm for 18 mm between two pads carries 3.3 A on an outside layer
+  (33.1 A over the 9 widths to its middle and one for opening out), and for 30 mm 2.8 A (5 A x 1 / 1.85). Which of
+  the two counts changes at about 25 mm for 5 A outside and at about 60 mm inside a four-layer board with half-ounce
+  copper. Ways round a hole add up; the spokes of a pad are four short necks (a 1.7 mm pin on spokes: 95 A);
+  wide copper and pads take heat, vias and the corners of a strip do not. A part of a pour counts as wide copper
+  when it has room for a square of the wide width and to spare.
+- The warning names the pour ("the +5V pour on F.Cu, which has only 1.00 mm of copper across there for about 18 mm
+  ... It takes about 1.55 mm across in all: widen the copper there, move what cuts into it, or lay a track or vias
+  beside it"), with the pour's id first among its ids, so that a click in the panel selects it and it can be
+  accepted like any other. Several narrow places side by side and a track beside the pour are counted and said.
+- The tools say the same: `add_copper_area` holds its narrowest place against the current by what the area carries
+  past it ("good for about 3.3 A: too little, and check_board warns of it", or "the narrow place is short or has
+  ways round it: ... good for about 26 A"), `copper_between` gives a pour on the way a `carries_a` and names a pour
+  as what holds the current back. Both ask `throughPour` and `withPourWidths`, never a width of their own.
+- The router: a supply connection that ends in a pour is judged with the pour looked into. Where the pour leads
+  to wide copper through a strip, that shows as it is laid and the next try lays a track all the way; where the
+  whole pour is a strip between two parts, the look at the end of the round finds it as the check would, takes out
+  what ended in the strip and lays a track along it (`Fuss.noPour`). Nothing else of the net is taken out, and
+  neither is what came down into wide copper: a pour that is wide at both ends and pinched between is its own
+  fault, which laying its connections anew would not mend, and is left for the check to say.
+- Three faults of the work itself, found before it was finished. The first version judged every narrow place by
+  its width alone and called a pinch of 0.95 mm between two track ends good for 2.6 A, where the rule the check
+  has for a short piece of track gives 26 A: hence the second rule, so that copper is judged alike as a track
+  and as a pour. The cutting-up turned edges round only so many times, which left a strip longer than 60 mm as
+  slivers from end to end, "9 mm across" where it was 4: points are now put along the rim one at a time with the
+  triangles evened out after each (as many turns as there are triangles, not their square). And the check for a
+  board without tracks, above.
+- Measured on three backup copies of the board of 267 parts (read only): the same warnings as before on each (12,
+  14 and 6 about currents, none about a pour: its pours are wide where the currents go). The check takes 0.86 s
+  where it took 0.50 s on the copy whose supply plane has a current stated (0.74 s against 0.39 s after a change),
+  and what it took before on the two that have none. Cutting up a plane of 16 000 to 22 000 corners takes 0.2 to
+  0.35 s (20 000 to 39 000 places, 80 000 to 120 000 edges turned). That copy routed from nothing: the same board
+  as before (10 open, 4273 tracks, 568 vias, the same work counted), in 489 s against 462 s with both running at
+  once, 315 s by itself. The small RP2040 board was not measured again: its supplies have no pour, and the new code runs only for a
+  net that has both a pour and a stated current.
+- Checked: the cutting-up on made-up shapes (`src/core/section.test.ts`: strips, necks, holes with ways round,
+  spokes, tips that face each other, a strip of 200 mm), what a pour carries and what the check says, with
+  figures worked out by hand from the two rules (`src/core/pourCurrent.test.ts`), the tools
+  (`areaTools.test.ts`, `copperTools.test.ts`), the router (`src/pcb/routeDry.test.ts`: a strip between two parts,
+  a strip that leads to a plate, a pour pinched between two plates, and what else of the net stands), and through the real MCP
+  server and page (`e2e/mcp.spec.ts`: a strip between two connectors, the warning in `check_board` and in the
+  panel, a click that selects the pour, and no warning once it is wider; the picture was looked at). Deliberate
+  mistakes: of the first 103, 15 were not noticed. Nine got tests (nothing had held a ring given with its first
+  corner again, a ring of two corners, something standing in a corner of the copper, a corner piece of a bent
+  strip, a part of several triangles that is not wide copper, a sliver whose triangles outgrow the square of the
+  wide width, a narrow triangle beside a wide edge, a current of nothing, and two things that lie in two pieces of
+  one pour). Four were code that changed nothing and went or got simpler (two conditions on where along a side a
+  corner lies, which its distance already says; half of each place between two middles, where the length of the
+  next does as well; asking twice whether a neck has its pour, and whether a current is stated). In the end 109,
+  all noticed but three that are left in as they are: a turn of an edge into a dent is refused, which the circle
+  test already rules out but for rounding; triangles count as one part only across an edge of the wide width,
+  which what a triangle lets through already says once the rim has a point every half millimetre; and what cannot
+  be found in any triangle hangs on the body of its pour, which nothing in the tests fails to be.
+- Not checked: with the live assistant; the user's open project (backup copies only, read and never changed).
+- Limits. Ground nets are still not judged, so the strips of fill that ground pins hang on are not seen. The two
+  rules are those the check has for tracks: the share by width is harsh for a single narrow place (a track of that
+  width carries more per millimetre), and the shortness rule takes wide copper and any pad for cool, however small
+  the pad. A narrow place never carries more than 33 A on one-ounce copper (16.5 A inside) whatever its width,
+  which is what `MOUTH` comes to: right for a slit, harsh for a wide gap between two large areas that carry tens of
+  amperes. "Wide copper" is reckoned per current: for 20 A nearly everything on a small board is narrow, and a
+  plane is then judged by its share of 12 mm. Lengths are good to the half millimetre the rim is cut up by. The
+  router lays a track beside a strip that is too thin; it does not widen the strip, and says nothing when the
+  track then has no room either but that the connection stays open. A plane with a current costs every check a
+  third of a second on a big board, in the editor's worker and in every tool that runs the check. The editor shows
+  the warning and selects the pour; it does not draw where in the pour the narrow place is beyond the marker.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
@@ -923,8 +1011,9 @@ or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
 - Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" above
-- The current check and the router's trunks: their limits under "The current check" and "The router, taught where
-  the current goes" above; what is left of the assistant's second list is named at the end of the former
+- The current check and the router's trunks: their limits under "The current check", "The router, taught where
+  the current goes" and "The current check, taught what a pour carries" above; what is left of the assistant's
+  second list is named at the end of the first
 - Auto-layout does not place parts by heat, and knows nothing about noise and current paths outside switching regulators;
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`
