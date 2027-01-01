@@ -30,8 +30,9 @@ async function fails(name: string, input: unknown = {}): Promise<string> {
 interface Answer {
   id: string; net: string; layer: string; corners: number; extent: number[]; took_away?: string;
   copper_mm2: number; joins?: string[]; vias_in_it?: number;
-  in_pieces?: { copper_mm2: number; joins: string[]; vias_in_it?: number }[]; pieces_note?: string;
+  in_pieces?: { copper_mm2: number; joins: string[]; vias_in_it?: number; tracks_in_it?: number }[]; pieces_note?: string;
   not_reached?: string[]; pads_over_it_on_another_layer?: string[]; flows_round?: string[]; gives_way_to?: string[]; keeps_its_place_in?: string[];
+  tracks_in_it?: number; check_board_on_this_net?: string | string[];
   narrowest_between_what_it_joins_mm?: number | string; narrow_on_the_way_to?: string[]; for_its_current?: string;
   waits_for?: string; no_copper?: string; unrouted_connections: number; open_on_this_net?: number;
 }
@@ -343,9 +344,11 @@ describe('what came of an area', () => {
     const strip = await area({ net: 'VBUS', along: [5, 10, 25, 10], width: 1, layer: 'F.Cu', instead_of: round.id });
     expect(strip.joins).toEqual(['J1.1', 'F1.1']);
     expect(strip.narrowest_between_what_it_joins_mm).toBe(0.95);
-    expect(strip.for_its_current).toBe('5 A asks for 1.85 mm of copper on F.Cu. This narrows to about 0.95 mm on the way to F1.1, and the copper there is good for about 3.3 A: too little, and check_board warns of it where the current of the net has to get through there. Widen the area there, or move what cuts into it (look_at_board shows it).');
+    expect(strip.for_its_current).toBe('5 A asks for 1.85 mm of copper on F.Cu. This narrows to about 0.95 mm on the way to F1.1, and the copper there is good for about 3.3 A: too little, and check_board warns of it. Widen the area there, or move what cuts into it (look_at_board shows it).');
     // And the board check does warn, though there is no track on the board: the connector and the fuse are joined by the strip.
     const warned = runDrc(doc.get()).filter((v) => v.code === 'track-current');
+    // The answer passes on what the check says about the net, in the check's own words.
+    expect(strip.check_board_on_this_net).toEqual(warned.map((v) => v.message));
     expect(warned.map((v) => v.message)).toEqual(['VBUS: up to 5 A go through J1.1, and the copper between it and F1.1 is good for about 3.3 A: the VBUS pour on F.Cu, which has only 1.00 mm of copper across there for about 18 mm. It takes about 1.55 mm across in all: widen the copper there, move what cuts into it, or lay a track or vias beside it']);
     expect(warned[0]).toMatchObject({ severity: 'warning', layer: 'F.Cu', ids: [strip.id] });
     expect(Math.hypot(warned[0].x! - 15, warned[0].y! - 10)).toBeLessThan(1);
@@ -396,7 +399,11 @@ describe('what came of an area', () => {
     expect(r.joins).toEqual([]);
     // A strip of 4 mm where 9.45 mm are asked for, with no pad in it and nothing wider at either end to take its
     // heat: it carries its share by its width, 5 A x 3.95 / 9.45.
-    expect(r.for_its_current).toBe(`5 A asks for ${inner} mm of copper on In1.Cu. This narrows to about 3.95 mm on the way to via at (25, 10), and the copper there is good for about 2.1 A: too little, and check_board warns of it where the current of the net has to get through there. Widen the area there, or move what cuts into it (look_at_board shows it).`);
+    // The check warns about the net, but of the single via at either end, which carries less still: the answer
+    // says which it is, and does not claim a warning about the area that the check does not give.
+    expect(r.for_its_current).toBe(`5 A asks for ${inner} mm of copper on In1.Cu. This narrows to about 3.95 mm on the way to via at (25, 10), and the copper there is good for about 2.1 A: too little where the net's current has to get through there. check_board warns about VBUS as it is, of a place that holds the current back more (check_board_on_this_net): once that is mended, this may be next.`);
+    expect(r.check_board_on_this_net).toEqual(['VBUS: up to 5 A go through J1.1, and the copper between it and F1.1 is good for about 1.9 A: a single via of 0.30 mm. Put 3 vias side by side']);
+    expect(r.check_board_on_this_net).toEqual(runDrc(doc.get()).filter((v) => v.code === 'track-current').map((v) => v.message));
     // On the back 1.85 mm would do, but the signal pad there leaves 1.3 mm either side of it.
     const outer = await area({ net: 'VBUS', layer: 'B.Cu', box: [3, 8, 27, 12] });
     expect(outer.joins).toEqual([]);
@@ -404,6 +411,59 @@ describe('what came of an area', () => {
     expect(outer.narrow_on_the_way_to).toEqual(['via at (25, 10)']);
     // Either side of the pad, and short: more than enough.
     expect(outer.for_its_current).toMatch(/^5 A asks for 1\.85 mm of copper on B\.Cu\. This narrows to about 1\.25 mm on the way to via at \(25, 10\), but the narrow place is short or has ways round it: the copper there is good for about \d\d A, as the board check reckons it\.$/);
+  });
+
+  it('counts the tracks it lies over as joined, and says what the board check makes of the net with it', async () => {
+    // Wide at both ends and 0.5 mm between: too thin for the 5 A of the net, and the check says so.
+    track('w1', 'VBUS', 5, 10, 10, 10, 'F.Cu', 1.85);
+    track('w2', 'VBUS', 10, 10, 20, 10, 'F.Cu', 0.5);
+    track('w3', 'VBUS', 20, 10, 25, 10, 'F.Cu', 1.85);
+    const thin = (): string[] => runDrc(doc.get()).filter((v) => v.code === 'track-current').map((v) => v.message);
+    expect(thin()).toEqual(['VBUS: up to 5 A go through J1.1, and the copper between it and F1.1 is good for about 2 A: a track only 0.50 mm wide. Make it about 1.85 mm wide, or use a copper pour']);
+    // A narrow area over the thin piece takes in no pad and no via. It joins the tracks all the same, and
+    // with them it is enough for the check: 0.8 mm of 1.85 carry 2.2 A beside what the track carries.
+    const r = await area({ net: 'VBUS', layer: 'F.Cu', along: [9.5, 10, 20.5, 10], width: 0.8 });
+    expect(r.joins).toEqual([]);
+    expect(r.vias_in_it).toBeUndefined();
+    expect(r.tracks_in_it).toBe(3);
+    expect(thin()).toEqual([]);
+    expect(r.check_board_on_this_net).toBe('Nothing against the copper of VBUS for its 5 A as the board stands now.');
+    // A track of the net on the other side of the board, right under the area, is not in it.
+    track('under', 'VBUS', 12, 10, 18, 10, 'B.Cu', 0.5);
+    expect((await area({ net: 'VBUS', layer: 'F.Cu', along: [9.5, 10, 20.5, 10], width: 0.8, instead_of: r.id })).tracks_in_it).toBe(3);
+    doc.update((d) => { d.board.tracks = d.board.tracks.filter((t) => t.id !== 'under'); });
+    // Narrower, it is not: the answer passes on what the check says, which names the area and the track beside it.
+    const less = await area({ net: 'VBUS', layer: 'F.Cu', along: [9.5, 10, 20.5, 10], width: 0.3, instead_of: doc.get().board.zones[0].id });
+    expect(less.tracks_in_it).toBe(3);
+    expect(thin()).toHaveLength(1);
+    expect(less.check_board_on_this_net).toEqual(thin());
+    expect(thin()[0]).toMatch(/the VBUS pour on F\.Cu, which has only 0\.30 mm of copper across there.*beside a track or via/);
+    // A net with no current stated is not judged, and nothing is said of the check.
+    track('s1', 'SIG', 5, 3, 12, 3);
+    const sig = await area({ net: 'SIG', layer: 'F.Cu', along: [4, 3, 13, 3], width: 1 });
+    expect(sig.tracks_in_it).toBe(1);
+    expect(sig.check_board_on_this_net).toBeUndefined();
+  });
+
+  it('passes on what the check says of its own net, and nothing of any other', async () => {
+    // Two connectors bring the supply in, each with a ground pin: thin copper on the supply and thin copper back.
+    doc.update((d) => {
+      const fp = row(1, 1, 2, 2);
+      d.footprints[fp.id] = fp;
+      for (const [ref, x] of [['J2', 6], ['J3', 24]] as const) d.board.components.push({ id: `c-${ref}`, ref, value: '', footprintId: fp.id, x, y: 17, rot: 0, side: 'top', padNets: { 1: 'VBUS', 2: 'GND' } });
+    });
+    track('v', 'VBUS', 5, 17, 23, 17, 'B.Cu', 0.3);
+    track('g', 'GND', 7, 17, 25, 17, 'F.Cu', 0.3);
+    doc.update((d) => { d.board.vias.push({ id: 'va', net: 'VBUS', x: 5, y: 17, dia: 0.6, drill: 0.3 }, { id: 'vb', net: 'VBUS', x: 23, y: 17, dia: 0.6, drill: 0.3 }); });
+    const all = runDrc(doc.get()).filter((v) => v.code === 'track-current').map((v) => v.message);
+    const supply = all.filter((m) => m.startsWith('VBUS')), back = all.filter((m) => m.startsWith('GND'));
+    expect(supply.length).toBeGreaterThan(0);
+    expect(back).toHaveLength(1);
+    // An area of the supply is told of the supply, an area of ground of ground.
+    const power = await area({ net: 'VBUS', layer: 'F.Cu', box: [3, 8, 7, 12] });
+    expect(power.check_board_on_this_net).toEqual(supply);
+    const ground = await area({ net: 'GND', layer: 'F.Cu', box: [12, 12.2, 18, 13.8] });
+    expect(ground.check_board_on_this_net).toEqual(back);
   });
 
   it('says so where nothing is narrow, and nothing at all of one pad alone', async () => {

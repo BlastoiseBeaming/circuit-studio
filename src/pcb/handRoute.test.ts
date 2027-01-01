@@ -23,6 +23,35 @@ describe('copper put down by hand', () => {
     expect(hit.item.id).toBe('b');
     expect(hit.gap).toBeLessThan(0);
     expect(refusal('track', hit, 0.2)).toBe('Not placed: the track would touch a track on F.Cu of B. Hold Shift to put it there anyway.');
+    // Where the two meet is said, so that whoever looks there sees it.
+    expect([hit.x, hit.y]).toEqual([5, 5]);
+    // A long track is named where it is nearest, which is not its middle: a via by its far end.
+    const end = inTheWay(items, 'A', [via(9.5, 5.5)], 0.2)!;
+    expect(end.item.id).toBe('b');
+    expect([end.x, end.y]).toEqual([9.5, 5]);
+    // Beyond its end, that end.
+    const past = inTheWay(items, 'A', [via(10.5, 5)], 0.2)!;
+    expect([past.x, past.y]).toEqual([10, 5]);
+    // A track that crosses slantwise is named where the two cross, not where an end of one is nearest to the other.
+    const across = inTheWay(items, 'A', [track(2, 3, 8, 7)], 0.2)!;
+    expect(across.item.id).toBe('b');
+    expect(across.x).toBeCloseTo(5, 9);
+    expect(across.y).toBeCloseTo(5, 9);
+    // One that stops short of it, slanting towards it: where its end comes nearest.
+    const towards = inTheWay(items, 'A', [track(2, 3, 4, 4.7)], 0.2)!;
+    expect([towards.x, towards.y]).toEqual([4, 5]);
+    // One that runs past the end of it, beside it: that end of the track in the way.
+    const beside = inTheWay(items, 'A', [track(10.3, 4, 10.3, 6)], 0.2)!;
+    expect([beside.x, beside.y]).toEqual([10, 5]);
+    // One that slants past the end of it without crossing its line: that end, which lies nearer to the middle of
+    // the new piece than to either of its ends.
+    const aslant = inTheWay(items, 'A', [track(9.3, 4, 11.3, 6)], 0.2)!;
+    expect(aslant.item.id).toBe('b');
+    expect([aslant.x, aslant.y]).toEqual([10, 5]);
+    // A track that passes a via slantwise: the via's middle, which is all there is of it.
+    const slant = inTheWay(items, 'A', [track(19, 4.4, 21, 5.2)], 0.2)!;
+    expect(slant.item.id).toBe('d');
+    expect([slant.x, slant.y]).toEqual([20, 5]);
   });
 
   it('is stopped where it would pass nearer than the clearance, and says how near', () => {
@@ -66,7 +95,9 @@ describe('copper put down by hand', () => {
     expect(near.gap).toBeCloseTo(0.5 - 0.3 - 0.125, 6);
     expect(refusal('via', near, 0.2)).toBe('Not placed: the via would be 0.07 mm from a track on B.Cu of C, and the rule is 0.2 mm. Hold Shift to put it there anyway.');
     // 0.196 mm where 0.2 is asked for is not written as 0.20.
-    expect(refusal('via', { item: near.item, gap: 0.196 }, 0.2)).toContain('would be 0.19 mm from');
+    expect(refusal('via', { ...near, gap: 0.196 }, 0.2)).toContain('would be 0.19 mm from');
+    // Where the track is nearest to the via, which is not its middle at (5, 8)... here it happens to be.
+    expect([near.x, near.y]).toEqual([5, 8]);
     expect(inTheWay(items, 'A', [via(5, 6.5)], 0.2)).toBeNull();
     expect(inTheWay(items, 'B', [via(5, 5)], 0.2)).toBeNull();
   });

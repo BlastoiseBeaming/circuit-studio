@@ -168,6 +168,27 @@ describe('accepting a warning', () => {
   });
 });
 
+describe('what the check held the ground to', () => {
+  interface Judged { ground_judged_for?: string[]; ground_judged_means?: string }
+
+  it('is said with the answer: the parts whose current comes back through ground for certain', async () => {
+    // The two connectors carry the supply between them. The chip is not among them: nothing certain is known of what it takes.
+    const r = await call<Judged>('check_board');
+    expect(r.ground_judged_for).toEqual(['J1: 3 A', 'J2: 3 A']);
+    expect(r.ground_judged_means).toMatch(/The ground pins of other parts were not judged/);
+    // Once its supply pin is said to carry the current, it is.
+    await call('set_pin_use', { pins: ['U1.5'], use: 'power' });
+    expect((await call<Judged>('check_board')).ground_judged_for).toEqual(['J1: 3 A', 'J2: 3 A', 'U1: 3 A']);
+  });
+
+  it('is left out where nothing comes back through ground that is known', async () => {
+    open(design(true));
+    const r = await call<Judged>('check_board');
+    expect(r.ground_judged_for).toBeUndefined();
+    expect(r.ground_judged_means).toBeUndefined();
+  });
+});
+
 describe('saying what a pin is for', () => {
   it('takes a pin that only measures out of the check, and gives it back', async () => {
     // J1 and J2 are judged between themselves; the chip does not count beside two connectors.

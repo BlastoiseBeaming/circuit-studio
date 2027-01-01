@@ -211,8 +211,8 @@ describe('the copper between two pads', () => {
     const a = await call<{ id: string }>('add_copper_area', { net: 'VBUS', layer: 'B.Cu', box: [13, 8, 27, 12] });
     const r = await between('J1.1', 'F1.1');
     expect(r.way.map((s) => Object.keys(s)[0])).toEqual(['pad', 'track', 'via', 'pour', 'via', 'track', 'pad']);
-    // 4 mm wide: more than one and a half times what 5 A asks for, which is as far as it looks.
-    expect(r.way[3]).toEqual({ pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '2.78 or more', carries_a: 'any current' });
+    // 4 mm wide: more than the 1.85 mm that 5 A asks for on that layer, and nothing narrower is on the way.
+    expect(r.way[3]).toEqual({ pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '1.85 or more', carries_a: 'any current' });
     expect(r.length_of_tracks_mm).toBe(20);
     // The vias hold it back as before.
     expect(r.held_back_by!.what).toBe('a single via of 0.30 mm');
@@ -251,7 +251,7 @@ describe('the copper between two pads', () => {
     expect(a.in_pieces).toHaveLength(2);
     for (const [from, to] of [['K1.1', 'K2.1'], ['K3.1', 'K4.1']]) {
       const r = await between(from, to);
-      expect(r.way, from).toEqual([{ pad: from, on: 'B.Cu' }, { pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '2.78 or more', carries_a: 'any current' }, { pad: to, on: 'B.Cu' }]);
+      expect(r.way, from).toEqual([{ pad: from, on: 'B.Cu' }, { pour: 'VBUS', id: a.id, layer: 'B.Cu', narrowest_mm: '1.85 or more', carries_a: 'any current' }, { pad: to, on: 'B.Cu' }]);
     }
     // From one half to the other there is no copper.
     expect((await between('K1.1', 'K3.1')).joined).toBe(false);
@@ -270,10 +270,12 @@ describe('the copper between two pads', () => {
     lay({ id: 's1', net: 'SIG', x1: 20, y1: 1, x2: 20, y2: 9.2 });
     lay({ id: 's2', net: 'SIG', x1: 20, y1: 10.8, x2: 20, y2: 29 });
     const cut = await between('J1.1', 'F1.1');
-    expect(cut.way[1]).toMatchObject({ pour: 'VBUS', layer: 'F.Cu', narrowest_mm: 0.9 });
+    expect(cut.way[1]).toMatchObject({ pour: 'VBUS', layer: 'F.Cu', narrowest_mm: 0.95 });
     expect(cut.way[1].carries_a).toBe(cut.all_ways_together_carry_a);
     expect(cut.all_ways_together_carry_a as number).toBeGreaterThan(20);
-    expect(cut).toMatchObject({ this_way_carries_a: 'any current', enough: true });
+    // The way is the pour and nothing else: it carries what the pour does, not "any current" beside a figure for all ways.
+    expect(cut).toMatchObject({ this_way_carries_a: cut.all_ways_together_carry_a, enough: true });
+    expect(cut.other_ways).toBeUndefined();
     expect(cut.held_back_by).toMatchObject({ what: 'the VBUS pour on F.Cu, which has only 0.95 mm of copper across there', ids: [doc.get().board.zones[0].id], layer: 'F.Cu' });
     expect(cut.held_back_by!.to_carry_it).toBeUndefined();
     expect(Math.hypot(cut.held_back_by!.at[0] - 20, cut.held_back_by!.at[1] - 10)).toBeLessThan(0.6);
@@ -294,8 +296,10 @@ describe('the copper between two pads', () => {
     const good = two(5 / widthOn(doc.get().board.rules, 'F.Cu', 5));
     expect(good).toBe(2.8);
     expect(neckAmps(1, 15)).toBeLessThan(2.3);
-    expect(thin.way[1]).toEqual({ pour: 'VBUS', id: strip.id, layer: 'F.Cu', narrowest_mm: 0.95, carries_a: good });
-    expect(thin).toMatchObject({ this_way_carries_a: 'any current', all_ways_together_carry_a: good, enough: false });
+    expect(thin.way[1]).toEqual({ pour: 'VBUS', id: strip.id, layer: 'F.Cu', narrowest_mm: 1, carries_a: good });
+    // One way never carries more than all of them: the pour is the way, and the way carries what the pour does.
+    expect(thin).toMatchObject({ this_way_carries_a: good, all_ways_together_carry_a: good, enough: false });
+    expect(thin.other_ways).toBeUndefined();
     expect(thin.held_back_by).toMatchObject({ what: 'the VBUS pour on F.Cu, which has only 1.00 mm of copper across there for about 28 mm', ids: [strip.id], layer: 'F.Cu', to_carry_it: 'It takes about 1.85 mm across in all: widen the copper there, move what cuts into it, or lay a track or vias beside it' });
     expect(thin.says).toBe('5 A are stated for VBUS, and the copper between the two is good for about 2.8 A: too thin, and check_board says so.');
     expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toHaveLength(1);
@@ -306,7 +310,7 @@ describe('the copper between two pads', () => {
     doc.update((d) => { d.board.components.find((c) => c.ref === 'F1')!.x = 21; });
     const half = await call<{ id: string }>('add_copper_area', { net: 'VBUS', along: [5, 10, 21, 10], width: 1, layer: 'F.Cu', instead_of: strip.id });
     const nearer = await between('J1.1', 'F1.1');
-    expect(nearer.way[1]).toEqual({ pour: 'VBUS', id: half.id, layer: 'F.Cu', narrowest_mm: 0.95, carries_a: two(neckAmps(1, 8)) });
+    expect(nearer.way[1]).toEqual({ pour: 'VBUS', id: half.id, layer: 'F.Cu', narrowest_mm: 1, carries_a: two(neckAmps(1, 8)) });
     expect(nearer).toMatchObject({ all_ways_together_carry_a: 4.1, enough: true });
     expect(nearer.says).toBe('5 A are stated for VBUS, and the copper between the two is good for about 4.1 A: a little short, within what the board check lets pass (it speaks up at twice the warming that is aimed at).');
     expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toEqual([]);
@@ -321,6 +325,99 @@ describe('the copper between two pads', () => {
     expect(await fails('copper_between', { from: 'N1.1', to: 'J1.1' })).toMatch(/N1\.1 is not connected to anything in the schematic/);
     expect(await fails('copper_between', { from: 'J1.9', to: 'F1.1' })).toMatch(/J1 has no pad "9"/);
     expect(await fails('copper_between', { from: 'Q7.1', to: 'F1.1' })).toMatch(/There is no part Q7 on the board/);
+  });
+});
+
+describe('the figures of one answer about the copper between two pads', () => {
+  /** What the steps of a way carry, the least of them: what the way carries. */
+  const least = (r: Between): number => Math.min(...r.way.map((s) => (s.track as { carries_a?: number } | undefined)?.carries_a ?? (s.carries_a as number | undefined) ?? Infinity).filter((a) => typeof a === 'number'));
+
+  it('are figures of the same copper: no way carries more than all ways together', async () => {
+    // Wide at both ends and thin in the middle, with a narrow area laid over the thin piece, as somebody does who
+    // wants more copper there. The area begins and ends on the track, far from any pad: it carries its share by its
+    // width and no more. (With the pour taken to carry anything, the way through it used to come out at what the wide
+    // ends carry, more than all ways together.)
+    doc.update((d) => { d.board.tracks = []; d.board.vias = []; });
+    lay({ id: 'w1', width: 1.85, x1: 5, y1: 10, x2: 12, y2: 10 });
+    lay({ id: 'w2', width: 0.5, x1: 12, y1: 10, x2: 28, y2: 10 });
+    lay({ id: 'w3', width: 1.85, x1: 28, y1: 10, x2: 35, y2: 10 });
+    const rules = doc.get().board.rules, thin = trackAmps(rules, 'F.Cu', 0.5);
+    const bare = await between('J1.1', 'F1.1');
+    expect(bare).toMatchObject({ this_way_carries_a: two(thin), all_ways_together_carry_a: two(thin) });
+    const area = await call<{ id: string }>('add_copper_area', { net: 'VBUS', layer: 'F.Cu', along: [11.5, 10, 28.5, 10], width: 0.8 });
+    const r = await between('J1.1', 'F1.1');
+    // The area carries 5 A x 0.8 / 1.85 beside the track.
+    const share = (5 * 0.8) / widthOn(rules, 'F.Cu', 5);
+    expect(r.all_ways_together_carry_a).toBe(two(thin + share));
+    expect(r.this_way_carries_a as number).toBeLessThanOrEqual(r.all_ways_together_carry_a as number);
+    expect(r.this_way_carries_a).toBe(two(Math.max(thin, share)));
+    expect(r.this_way_carries_a).toBe(least(r));
+    expect(r.other_ways).toMatch(/ways side by side add up/);
+    // The way is the better of the two, the pour or the track: here the pour, said once with the width it has
+    // there, however many narrow places of it the way goes through.
+    expect(share).toBeGreaterThan(thin);
+    expect(r.way.map((q) => Object.keys(q)[0])).toEqual(['pad', 'track', 'pour', 'track', 'pad']);
+    expect(r.way[2]).toEqual({ pour: 'VBUS', id: area.id, layer: 'F.Cu', narrowest_mm: 0.8, carries_a: two(share) });
+    // With a narrower area the track is the better way, and the way is the track.
+    const less = await call<{ id: string }>('add_copper_area', { net: 'VBUS', layer: 'F.Cu', along: [11.5, 10, 28.5, 10], width: 0.6, instead_of: area.id });
+    const by = await between('J1.1', 'F1.1');
+    expect((5 * 0.6) / widthOn(rules, 'F.Cu', 5)).toBeLessThan(thin);
+    expect(by.way.map((q) => Object.keys(q)[0])).toEqual(['pad', 'track', 'track', 'track', 'pad']);
+    expect(by.this_way_carries_a).toBe(two(thin));
+    expect(by.this_way_carries_a).toBe(least(by));
+    expect(by.all_ways_together_carry_a as number).toBeGreaterThan(by.this_way_carries_a as number);
+    expect(less.id).not.toBe(area.id);
+    expect(r.held_back_by!.ids).toEqual(expect.arrayContaining([area.id, 'w2']));
+    expect(r.held_back_by!.what).toMatch(/^the VBUS pour on F\.Cu, which has only 0\.80 mm of copper across there.*beside a track or via$/);
+  });
+
+  it('say where a short piece at a pad carries more than its width would, and give no figure of hundreds of amperes', async () => {
+    doc.update((d) => { d.board.tracks = []; d.board.vias = []; });
+    // The pad of J1 ends at x = 6: 1.2 mm of a 0.25 mm track clear of it, then wide all the way (the round end of
+    // the wide track stops short of the pad).
+    lay({ id: 's1', width: 0.25, x1: 5, y1: 10, x2: 7.2, y2: 10 });
+    lay({ id: 's2', width: 1.85, x1: 7.2, y1: 10, x2: 35, y2: 10 });
+    const r = await between('J1.1', 'F1.1');
+    const rules = doc.get().board.rules;
+    expect(r.way.map((q) => Object.keys(q)[0])).toEqual(['pad', 'track', 'track', 'pad']);
+    const first = r.way[1].track as { carries_a: number; short_at_a_pad?: boolean };
+    expect(first.short_at_a_pad).toBe(true);
+    expect(first.carries_a).toBeGreaterThan(1.5 * trackAmps(rules, 'F.Cu', 0.25));
+    // The long wide one carries what its width says, or a little more for the pad at its end: nothing to remark on.
+    expect((r.way[2].track as { short_at_a_pad?: boolean }).short_at_a_pad).toBeUndefined();
+    // A piece with a tenth of a millimetre clear of the pad, before a thin track: hundreds of amperes by the rule.
+    doc.update((d) => {
+      Object.assign(d.board.tracks.find((t) => t.id === 's1')!, { x2: 6.12, width: 0.5 });
+      Object.assign(d.board.tracks.find((t) => t.id === 's2')!, { x1: 6.12, width: 0.2 });
+    });
+    const tiny = await between('J1.1', 'F1.1');
+    expect(neckAmps(0.5, 0.12)).toBeGreaterThan(100);
+    expect(tiny.way.map((q) => Object.keys(q)[0])).toEqual(['pad', 'track', 'track', 'pad']);
+    expect((tiny.way[1].track as { carries_a: unknown }).carries_a).toBe('100 or more');
+    expect(typeof tiny.this_way_carries_a).toBe('number');
+  });
+
+  it('hold ground to what comes back through the two parts, as the board check does', async () => {
+    // Two connectors that bring VBUS in, each with a ground pad, and a thin track between the two ground pads.
+    doc.update((d) => {
+      for (const [ref, x] of [['J2', 8], ['J3', 32]] as const) d.board.components.push({ id: `c-${ref}`, ref, value: '', footprintId: row(1, 1, 2, 2).id, x, y: 26, rot: 0, side: 'top', padNets: { 1: 'VBUS', 2: 'GND' } });
+      d.footprints[row(1, 1, 2, 2).id] = row(1, 1, 2, 2);
+    });
+    lay({ id: 'g1', net: 'GND', width: 0.3, x1: 9, y1: 26, x2: 33, y2: 26 });
+    const r = await between('J2.2', 'J3.2');
+    expect(r.asked_about_a).toBeGreaterThan(0);
+    expect(r.enough).toBe(false);
+    expect(r.says).toBe(`${r.asked_about_a} A come back through J2 and J3, which is what check_board holds the copper of GND to there, and the copper between the two is good for about ${r.all_ways_together_carry_a} A: too thin, and check_board says so.`);
+    expect(runDrc(doc.get()).filter((v) => v.code === 'track-current' && v.message.startsWith('GND:'))).toHaveLength(1);
+    // A current that is given counts before that.
+    expect((await between('J2.2', 'J3.2', { amps: 0.2 })).says).toMatch(/^0\.2 A were asked about, .*: enough\.$/);
+    // Between pads that no known current comes back through nothing is asked: with a pour on the way it says so.
+    doc.update((d) => { d.board.components.push({ id: 'c-C2', ref: 'C2', value: '', footprintId: row(1, 1, 2, 2).id, x: 20, y: 24, rot: 0, side: 'top', padNets: { 1: 'SIG2', 2: 'GND' } }); });
+    await call('add_copper_area', { net: 'GND', layer: 'F.Cu', box: [19.5, 19, 22.5, 25] });
+    const quiet = await between('C1.2', 'C2.2');
+    expect(quiet.asked_about_a).toBeUndefined();
+    expect(quiet.way.map((s) => Object.keys(s)[0])).toEqual(['pad', 'pour', 'pad']);
+    expect(quiet.says).toBe('No current is stated for GND, so its pours were taken to carry anything. Give amps to have them looked into.');
   });
 });
 
@@ -350,7 +447,7 @@ describe('a track or via changed where it lies', () => {
     // A signal on the back, 1 mm below the second thin piece.
     lay({ id: 's1', net: 'SIG', layer: 'B.Cu', x1: 21, y1: 11, x2: 25, y2: 11 });
     const said = await fails('change_copper', { ids: ['t2', 't3'], width: 1.85 });
-    expect(said).toMatch(/^Not changed, nothing was changed: at 1\.85 mm the piece t3 from \(20, 10\) to \(25, 10\) on B\.Cu would touch a track on B\.Cu of SIG, which is at \(23, 11\)/);
+    expect(said).toMatch(/^Not changed, nothing was changed: at 1\.85 mm the piece t3 from \(20, 10\) to \(25, 10\) on B\.Cu would touch a track on B\.Cu of SIG, which is nearest at \(25, 11\)/);
     // The other piece by itself has room; and a width that keeps the clearance is taken for both.
     expect((await call<{ tracks_changed: number }>('change_copper', { ids: ['t2'], width: 1.85 })).tracks_changed).toBe(1);
     expect((await call<{ tracks_changed: number }>('change_copper', { ids: ['t2', 't3'], width: 1.3 })).tracks_changed).toBe(2);
@@ -480,7 +577,7 @@ describe('a point of the copper moved', () => {
   it('moves nothing where the copper would then touch another net, have no length, or break a rule', async () => {
     expect(await fails('move_copper', { id: 'v1', x: 19.2, y: 6 })).toMatch(/^Not moved, nothing was changed: .* would (touch|be 0\.\d+ mm from) pad R1\.1 of SIG/);
     // A via by itself, with nothing of a track to be refused before it.
-    expect(await fails('move_copper', { id: 'v1', x: 19.2, y: 5.7, alone: true })).toMatch(/^Not moved, nothing was changed: the via at \(19\.2, 5\.7\) would touch pad R1\.1 of SIG, which is at \(19, 5\) on F\.Cu\. A via needs room on every layer\.$/);
+    expect(await fails('move_copper', { id: 'v1', x: 19.2, y: 5.7, alone: true })).toMatch(/^Not moved, nothing was changed: the via at \(19\.2, 5\.7\) would touch pad R1\.1 of SIG, which is nearest at \(19, 5\) on F\.Cu\. A via needs room on every layer\.$/);
     expect(await fails('move_copper', { id: 't2', end: 'end', x: 15, y: 10 })).toMatch(/^Not moved, nothing was changed: the piece t2 would have no length left/);
     expect(await fails('move_copper', { id: 'v1', x: 15, y: 10 })).toBe('It is there already.');
     expect(await fails('move_copper', { id: 't2', x: 20, y: 12 })).toMatch(/For a track say which end: "start" or "end"/);
@@ -503,7 +600,7 @@ describe('several vias at once', () => {
     expect(r.placed.map((q) => q.at)).toEqual([[15, 11], [15, 9], [30, 20]]);
     expect(r).toMatchObject({ net: 'VBUS', size: '0.6/0.3', together_they_carry_a: two(3 * viaAmps(0.3)), the_first_joins: { 'F.Cu': 'a track' } });
     expect(r.not_placed).toEqual([
-      { at: [19, 5], why: expect.stringMatching(/^it would touch pad R1\.1 of SIG, which is at \(19, 5\) on F\.Cu$/) },
+      { at: [19, 5], why: expect.stringMatching(/^it would touch pad R1\.1 of SIG, which is nearest at \(19, 5\) on F\.Cu$/) },
       { at: [30.5, 20], why: 'its hole would be 0.2 mm from another of these vias, and the rule is 0.25 mm' },
       // Its own net's via is no copper in its way, but the hole of that one is.
       { at: [25.4, 10], why: expect.stringMatching(/^its hole would be 0\.1 mm from .*via.*, and the rule is 0\.25 mm$/) },
@@ -678,9 +775,106 @@ describe('several vias at once', () => {
   });
 });
 
+describe('room for a via', () => {
+  interface Room {
+    net: string; around: string | number[]; radius_mm: number; via: string;
+    fits: { at: [number, number]; from_there_mm: number; to_spare_mm: number; in_pad?: string; straight_from_the_pad?: string }[];
+    in_pad_means?: string; none?: { nearest_to_fitting: number[]; from_there_mm: number; short_by_mm: number; in_the_way: string } | string; says?: string;
+  }
+  const room = (input: Record<string, unknown>): Promise<Room> => call<Room>('via_room', input);
+
+  it('is found round a pad, the nearest place first, and a via put there is taken', async () => {
+    const before = doc.get();
+    const r = await room({ at: 'C1.1' });
+    expect(doc.get()).toBe(before);
+    const rules = before.board.rules;
+    expect(r).toMatchObject({ net: 'VBUS', around: 'C1.1', radius_mm: 1.5, via: `${rules.viaDia}/${rules.viaDrill}` });
+    expect(r.none).toBeUndefined();
+    // Clear of the pad first, the nearest first; the one or two in the pad come last and are marked.
+    const off = r.fits.filter((q) => !q.in_pad), inPad = r.fits.filter((q) => q.in_pad);
+    expect(off.length).toBeGreaterThan(3);
+    expect(r.fits.slice(0, off.length)).toEqual(off);
+    for (let i = 1; i < off.length; i++) expect(off[i].from_there_mm).toBeGreaterThanOrEqual(off[i - 1].from_there_mm);
+    expect(inPad.length).toBeGreaterThan(0);
+    expect(inPad[0]).toMatchObject({ at: [19, 20], in_pad: 'C1.1', from_there_mm: 0 });
+    expect(inPad[0].straight_from_the_pad).toBeUndefined();
+    expect(r.in_pad_means).toMatch(/check_board warns of it/);
+    // From the pad a straight track reaches the first place, at the width of the net where that fits.
+    // The widest of the usual widths that fits is said: here the 1.85 mm that the net's 5 A ask for.
+    expect(off[0].straight_from_the_pad).toBe('a 1.85 mm track on F.Cu reaches it');
+    expect(off[0].to_spare_mm).toBeGreaterThanOrEqual(0);
+    // What it promises holds: the via is placed there, and the track to it.
+    const [x, y] = off[0].at;
+    await call('place_via', { x, y, net: 'VBUS' });
+    const width = Number(/^a ([\d.]+) mm/.exec(off[0].straight_from_the_pad!)![1]);
+    await call('route_track', { from: 'C1.1', points: [x, y], width });
+    expect(errors()).toEqual([]);
+    expect(runDrc(doc.get()).filter((v) => v.code === 'via-in-pad')).toEqual([]);
+    expect(describeCall('via_room', { at: 'C1.1' })).toBe('Looking for room for a via at C1.1');
+    expect(describeCall('via_room', { x: 1, y: 2, net: 'VBUS' })).toBe('Looking for room for a via of VBUS');
+  });
+
+  it('says what a via is short of where none fits, and what is in the way on which layer', async () => {
+    // A wide track of another net on the back under the point: the front shows nothing of it.
+    lay({ id: 'under', net: 'SIG', layer: 'B.Cu', width: 3, x1: 8, y1: 24, x2: 16, y2: 24 });
+    const r = await room({ x: 12, y: 24, net: 'VBUS', radius: 1 });
+    expect(r.around).toEqual([12, 24]);
+    expect(r.fits).toEqual([]);
+    const none = r.none as Exclude<Room['none'], string | undefined>;
+    expect(none.in_the_way).toMatch(/^a track of SIG on B\.Cu \(under\), nearest at \(12, 2[34]\)$/);
+    expect(none.short_by_mm).toBeGreaterThan(0);
+    expect(r.says).toBe(`No via of ${r.via} fits within 1 mm. It comes nearest to fitting at (${none.nearest_to_fitting.join(', ')}), where it is ${none.short_by_mm} mm short of room: ${none.in_the_way}. Move or narrow that (move_copper, change_copper), look further off with a larger radius, or take a smaller via if the rules allow one.`);
+    // The net of that track may go there, and so may the other net once the track is narrow.
+    expect((await room({ x: 12, y: 24, net: 'SIG', radius: 1 })).fits[0]).toMatchObject({ at: [12, 24], from_there_mm: 0 });
+    expect((await room({ x: 12, y: 24, net: 'SIG', radius: 1 })).fits[0].straight_from_the_pad).toBeUndefined();
+    await call('change_copper', { ids: ['under'], width: 0.3 });
+    const now = await room({ x: 12, y: 24, net: 'VBUS', radius: 1 });
+    expect(now.fits.length).toBeGreaterThan(0);
+    await call('place_via', { x: now.fits[0].at[0], y: now.fits[0].at[1], net: 'VBUS' });
+    // A larger via needs more room: the nearest place for it is further off.
+    const big = await room({ x: 12, y: 24, net: 'VBUS', radius: 2, diameter: 1.2, drill: 0.6 });
+    expect(big.via).toBe('1.2/0.6');
+    expect(big.fits[0].from_there_mm).toBeGreaterThan(now.fits[0].from_there_mm);
+  });
+
+  it('says of a pad that no straight track reaches a place, and why', async () => {
+    const free = await room({ at: 'C1.1', radius: 2.5 });
+    expect(free.fits.filter((q) => !q.in_pad).every((q) => /reaches it$/.test(q.straight_from_the_pad!))).toBe(true);
+    // A track of another net round the pad on its own layer, half a millimetre off: inside it a via fits only in
+    // the pad, and to the places beyond it no track gets straight.
+    for (const [i, [x1, y1, x2, y2]] of [[18, 19, 20, 19], [20, 19, 20, 21], [20, 21, 18, 21], [18, 21, 18, 19]].entries()) lay({ id: `fence${i}`, net: 'SIG', x1, y1, x2, y2 });
+    expect(errors()).toEqual([]);
+    const r = await room({ at: 'C1.1', radius: 2.5 });
+    const off = r.fits.filter((q) => !q.in_pad);
+    expect(off.length).toBeGreaterThan(0);
+    for (const q of off) {
+      expect(Math.max(Math.abs(q.at[0] - 19), Math.abs(q.at[1] - 20))).toBeGreaterThan(1.5);
+      expect(q.straight_from_the_pad).toMatch(/^no: at [\d.]+ mm it would touch a track on F\.Cu of SIG$/);
+    }
+    expect(r.fits.filter((q) => q.in_pad).length).toBeGreaterThan(0);
+  });
+
+  it('refuses what it cannot answer', async () => {
+    expect(await fails('via_room', {})).toBe('Give at (a pad such as "U3.14"), or x and y with the net.');
+    expect(await fails('via_room', { x: 5 })).toMatch(/^Give at/);
+    expect(await fails('via_room', { x: 5, y: 5 })).toBe('Give the net of the via.');
+    expect(await fails('via_room', { x: 5, y: 5, net: 'NOPE' })).toMatch(/No pad on the board is on net "NOPE"/);
+    expect(await fails('via_room', { at: 'Q7.1' })).toMatch(/There is no part Q7 on the board/);
+    expect(await fails('via_room', { at: 'N1.1' })).toBe('N1.1 is not connected to anything in the schematic, so no via belongs at it.');
+    expect(await fails('via_room', { at: 'C1.1', net: 'GND' })).toBe('C1.1 is on VBUS, not on GND.');
+    expect(await fails('via_room', { at: 'C1.1', radius: 9 })).toBe('radius must be between 0.2 and 5 mm.');
+    expect(await fails('via_room', { at: 'C1.1', radius: 0 })).toMatch(/radius must be/);
+    expect(await fails('via_room', { at: 'C1.1', drill: 0.05 })).toMatch(/drill must be between/);
+    // Off the board nothing is looked at.
+    const off = await room({ x: -5, y: -5, net: 'VBUS', radius: 1 });
+    expect(off.fits).toEqual([]);
+    expect(off.none).toMatchObject({ in_the_way: expect.stringMatching(/^the edge of the board/) });
+  });
+});
+
 describe('the tools for copper', () => {
   it('are among the assistant\'s tools', () => {
-    expect(COPPER_TOOLS.map((t) => t.name)).toEqual(['copper_between', 'change_copper', 'move_copper', 'place_vias']);
+    expect(COPPER_TOOLS.map((t) => t.name)).toEqual(['copper_between', 'change_copper', 'move_copper', 'place_vias', 'via_room']);
     for (const t of COPPER_TOOLS) expect(TOOLS.some((k) => k.name === t.name), t.name).toBe(true);
     expect(COPPER_TOOLS[0].input_schema.required).toEqual(['from', 'to']);
     expect(COPPER_TOOLS[1].input_schema.required).toEqual(['ids']);

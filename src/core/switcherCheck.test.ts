@@ -58,9 +58,61 @@ describe('checking the layout of a switching regulator', () => {
     expect(v).toHaveLength(1);
     expect(v[0].message).toMatch(/^L1 is \d+\.\d mm from U1\.3/);
     const at = pad(good, 'L1', '1');
-    const via = found(change((d) => { d.board.vias.push({ id: 'v', net: 'SW', x: at.x, y: at.y, dia: 0.6, drill: 0.3 }); }));
+    // The way from the chip to the coil goes down to the back and comes up again: the node changes layer.
+    const under = change((d) => {
+      const ux = pad(good, 'U1', '3');
+      d.board.tracks = d.board.tracks.filter((t) => t.net !== 'SW');
+      d.board.vias.push({ id: 'v', net: 'SW', x: ux.x, y: ux.y, dia: 0.6, drill: 0.3 }, { id: 'w', net: 'SW', x: at.x, y: at.y, dia: 0.6, drill: 0.3 });
+      d.board.tracks.push({ id: 'back', net: 'SW', layer: 'B.Cu', width: 0.5, x1: ux.x, y1: ux.y, x2: at.x, y2: at.y });
+    });
+    const via = found(under);
     expect(via.map((q) => q.code)).toEqual(['switch-node']);
     expect(via[0].message).toMatch(/SW changes layer/);
+    // A via that stands on the coil's pad with nothing on it on another layer takes no current anywhere: the
+    // rule check says of it that it joins nothing, and that is all there is to say.
+    const idle = change((d) => { d.board.vias.push({ id: 'v', net: 'SW', x: at.x, y: at.y, dia: 0.6, drill: 0.3 }); });
+    expect(found(idle)).toEqual([]);
+    expect(runDrc(idle).some((q) => q.code === 'loose-via')).toBe(true);
+    // Nor does a stub on the coil's own side that hangs on the pad as much as on the via: it leads to a pad.
+    const stubbed = produce(idle, (d) => { d.board.tracks.push({ id: 'stub', net: 'SW', layer: 'F.Cu', width: 0.2, x1: at.x, y1: at.y, x2: at.x, y2: at.y + 1.5 }); });
+    expect(found(stubbed).filter((q) => /changes layer/.test(q.message))).toEqual([]);
+    // The same stub on the back hangs on the via alone and ends nowhere: the node on the back.
+    const astray = produce(idle, (d) => { d.board.tracks.push({ id: 'stub', net: 'SW', layer: 'B.Cu', width: 0.2, x1: at.x, y1: at.y, x2: at.x, y2: at.y + 1.5 }); });
+    expect(found(astray).filter((q) => /changes layer/.test(q.message))).toHaveLength(1);
+    // A via on a branch that leads to some other pad and no further (a boot capacitor, a test point) takes nothing
+    // of the switched current to another layer: a thin track off the coil's pad, down by one via, along the back,
+    // up by another to a pad of its own. (A via on the coil's pad itself is the node on every layer, as above.)
+    const branch = (ref: string | null) => change((d) => {
+      d.board.vias.push({ id: 'v1', net: 'SW', x: at.x, y: at.y + 4, dia: 0.6, drill: 0.3 }, { id: 'v2', net: 'SW', x: at.x, y: at.y + 9, dia: 0.6, drill: 0.3 });
+      d.board.tracks.push({ id: 'off', net: 'SW', layer: 'F.Cu', width: 0.2, x1: at.x, y1: at.y, x2: at.x, y2: at.y + 4 }, { id: 'under', net: 'SW', layer: 'B.Cu', width: 0.2, x1: at.x, y1: at.y + 4, x2: at.x, y2: at.y + 9 });
+      const l1 = d.board.components.find((c) => c.ref === 'L1')!;
+      d.footprints.DOT = { id: 'DOT', name: 'DOT', graphics: [], smd: true, pads: [{ number: '1', type: 'smd', shape: 'rect', x: 0, y: 0, w: 1, h: 1 }] };
+      if (ref) d.board.components.push({ ...l1, id: `c-${ref}`, ref, footprintId: 'DOT', x: at.x, y: at.y + 9, rot: 0, padNets: { 1: 'SW' } });
+    });
+    const layerChange = (p: Project): number => found(p).filter((q) => /changes layer/.test(q.message)).length;
+    expect(layerChange(branch('TP9'))).toBe(0);
+    // The branch may begin with a via that stands on the coil's pad, on the node's own copper: the coil's current
+    // passes it by on the front, and what goes down through it is the branch's.
+    const onPad = (ref: string | null) => produce(branch(ref), (d) => {
+      d.board.tracks = d.board.tracks.filter((t) => t.id !== 'off');
+      Object.assign(d.board.vias.find((v) => v.id === 'v1')!, { y: at.y });
+      Object.assign(d.board.tracks.find((t) => t.id === 'under')!, { y1: at.y });
+    });
+    expect(layerChange(onPad('TP9'))).toBe(0);
+    // With nothing at its end the branch is the node's copper gone astray on the back, wherever it begins.
+    expect(layerChange(onPad(null))).toBe(1);
+    // A stub from the second via to the pad it stands beside makes a ring of pad, via and stub: still a branch.
+    const ring = produce(branch('TP9'), (d) => {
+      Object.assign(d.board.vias.find((v) => v.id === 'v2')!, { x: at.x + 0.4 });
+      Object.assign(d.board.tracks.find((t) => t.id === 'under')!, { x2: at.x + 0.4 });
+      d.board.tracks.push({ id: 'stub', net: 'SW', layer: 'F.Cu', width: 0.2, x1: at.x + 0.4, y1: at.y + 9, x2: at.x, y2: at.y + 9 });
+    });
+    expect(layerChange(ring)).toBe(0);
+    // The same copper with nothing at its end is the node itself on the back, and is said.
+    expect(layerChange(branch(null))).toBe(1);
+    // And so it is where the branch leads to a part the switched current goes through: a second coil.
+    const second = produce(branch('TP9'), (d) => { d.board.components.find((c) => c.ref === 'TP9')!.ref = 'L1'; });
+    expect(layerChange(second)).toBe(1);
     const wandering = found(change((d) => {
       for (let i = 0; i < 4; i++) d.board.tracks.push({ id: `t${i}`, net: 'SW', layer: 'F.Cu', width: 0.5, x1: at.x, y1: at.y, x2: at.x + 6, y2: at.y + i });
     }));

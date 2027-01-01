@@ -439,7 +439,7 @@ export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
 }
 
 /** Where the copper is too thin for a current that goes through it: the warnings of the board check about that, by themselves. */
-export const thinTracks = (project: Project, items: CopperItem[]): Violation[] => thinCopper(project, items, read(project));
+export const thinTracks = (project: Project, items: CopperItem[], only?: string): Violation[] => thinCopper(project, items, read(project), only);
 
 // ------------------------------------------------- copper for the current
 //
@@ -484,6 +484,8 @@ interface Terminal {
   sure: boolean;
   /** What to call it where its reference does not say it: several chips that share a current. */
   name?: string;
+  /** What has to be said of the figure where a warning names the part: that it is the most it can be, and why. */
+  note?: string;
 }
 
 /** Like parts between the same two nets share what goes through: two fuses, shunts, transistors or storage capacitors side by side. */
@@ -596,17 +598,27 @@ function terminalsOf(project: Project, c: Circuit, net: string, amps: number, it
 
 /**
  * What a converter's loop carries where it closes to ground, A: the coil's current for the part of the time
- * that it goes that way (its effective value, which is what warms copper). Nothing where the voltages or the
- * load are not known, or do not fit the kind of converter.
+ * that it goes that way (its effective value, which is what warms copper). Where a voltage is not known from
+ * the names of the nets, that part of the time is not known either, and the coil's whole current is taken: it
+ * is the most the loop can carry, and `whole` says that it was taken so (a converter whose ground pins hang on
+ * a thread went unseen on every board whose nets are called after what they do). Nothing where no current is
+ * known, or the loop does not lie on the side that is switched.
  */
-function legAmps(c: Circuit, sw: Circuit['switching'][number], h: Circuit['switching'][number]['hot'][number]): number {
+function legAmps(c: Circuit, sw: Circuit['switching'][number], h: Circuit['switching'][number]['hot'][number]): { amps: number; whole?: string[] } {
   const a = c.volts(sw.input), b = c.volts(sw.output) ?? sw.beyond.map(c.volts).find((v) => v !== null) ?? null, load = c.amps(sw.output);
-  if (!a || !b || !load) return 0;
-  // Stepping down, the coil's current goes round by ground while the switch is off; stepping up, while it is on.
-  // (The loop that is switched lies on the input of the one and on the output of the other: a converter whose
-  // voltages do not fit its kind has no loop on the side that is asked about.)
-  if (a > b) return h.net === sw.input ? load * Math.sqrt(1 - b / a) : 0;
-  return h.net === sw.output ? ((load * b) / (a * EFFICIENCY)) * Math.sqrt(1 - a / b) : 0;
+  if (a && b && load) {
+    // Stepping down, the coil's current goes round by ground while the switch is off; stepping up, while it is on.
+    // (The loop that is switched lies on the input of the one and on the output of the other: a converter whose
+    // voltages do not fit its kind has no loop on the side that is asked about.)
+    if (a > b) return { amps: h.net === sw.input ? load * Math.sqrt(1 - b / a) : 0 };
+    return { amps: h.net === sw.output ? ((load * b) / (a * EFFICIENCY)) * Math.sqrt(1 - a / b) : 0 };
+  }
+  // The coil carries what comes out of a converter that steps down and what goes into one that steps up; one
+  // that does either carries the more of the two. (Its loop lies where its kind puts it: nothing is asked of `h`.)
+  const into = c.amps(sw.input) ?? 0, out = load ?? 0;
+  const coil = sw.kind === 'step-down' ? out : sw.kind === 'step-up' ? into : Math.max(into, out);
+  // `whole`: the nets whose voltage would have been needed.
+  return coil ? { amps: coil, whole: [...(a ? [] : [sw.input]), ...(b ? [] : [sw.output])] } : { amps: 0 };
 }
 
 /**
@@ -626,8 +638,8 @@ function groundTerminals(project: Project, c: Circuit, ground: string, items: Co
   const most = new Map<string, number>();
   for (const all of supplies.values()) for (const t of all) if (t.sure) most.set(t.ref, Math.max(most.get(t.ref) ?? 0, t.amps));
   const out: Terminal[] = [];
-  const add = (ref: string, list: CopperItem[], amps: number, name?: string): void => {
-    if (list.length && amps >= LEAST) out.push({ ref, pads: list, amps, sure: true, ...(name ? { name } : {}) });
+  const add = (ref: string, list: CopperItem[], amps: number, name?: string, note?: string): void => {
+    if (list.length && amps >= LEAST) out.push({ ref, pads: list, amps, sure: true, ...(name ? { name } : {}), ...(note ? { note } : {}) });
   };
   /**
    * Whether a chip uses its supply up. One with a second supply may be handing the first one on, as a regulator,
@@ -642,7 +654,9 @@ function groundTerminals(project: Project, c: Circuit, ground: string, items: Co
     // Where a converter's loop closes: its own ground pins, or the diode that catches the coil's current.
     const legs = c.switching.flatMap((sw) => sw.hot.filter((h) => h.ground.ref === ref).map((h) => ({ sw, h })));
     if (legs.length) {
-      add(ref, live.filter((i) => legs.some(({ h }) => h.ground.pads.includes(pin(i)))), Math.max(...legs.map(({ sw, h }) => legAmps(c, sw, h))));
+      const most = legs.map(({ sw, h }) => ({ sw, ...legAmps(c, sw, h) })).sort((p, q) => q.amps - p.amps)[0], unknown = most.whole ?? [];
+      add(ref, live.filter((i) => legs.some(({ h }) => h.ground.pads.includes(pin(i)))), most.amps, undefined,
+        most.whole ? `${ref} is taken at the whole current of its coil, ${most.sw.inductor}: how much of the time that goes round by ground follows from the voltages, and the name${unknown.length > 1 ? 's' : ''} of ${listed(unknown)} ${unknown.length > 1 ? 'do' : 'does'} not say ${unknown.length > 1 ? 'theirs' : 'its own'} (a name like +5V or 12V0 does)` : undefined);
       continue;
     }
     // What goes through the part on its supplies for certain comes back through it where it is a part that sends
@@ -723,11 +737,41 @@ export function currentParts(project: Project, items: CopperItem[] = copperItems
   return out;
 }
 
+/** A resistor of this many ohms and more carries no current that copper has to be sized for. */
+const IDLE_OHMS = 100;
+
+/**
+ * The pads that carry none of their net's current for certain, on nets whose current is stated, as `net|label`:
+ * a pin that measures or switches (by its name, its kind, or because somebody said so), a resistor of a hundred
+ * ohms and more, a test point, the capacitor a converter makes its gate supply with. Copper that leads to one
+ * of these and no further has no need of the width the net's current asks for. Never a pad the current goes
+ * through or may go to (`terminalsOf`), which one that somebody said carries it is.
+ */
+export function idlePads(project: Project, items: CopperItem[] = copperItems(project)): Set<string> {
+  const c = read(project), out = new Set<string>();
+  const boot = new Set(c.switching.flatMap((s) => s.boot)), parts = new Map(project.board.components.map((k) => [k.ref, k]));
+  const carrying = new Map<string, Set<CopperItem>>();
+  for (const i of items) {
+    if (i.kind !== 'pad' || !i.net || isGroundNetName(i.net)) continue;
+    const amps = c.amps(i.net);
+    if (!amps || amps < LEAST) continue;
+    let live = carrying.get(i.net);
+    if (!live) carrying.set(i.net, (live = new Set(terminalsOf(project, c, i.net, amps, items).flatMap((t) => t.pads))));
+    const ref = i.label.slice(0, i.label.lastIndexOf('.')), pin = i.label.slice(ref.length + 1), use = c.pinUse(ref, pin);
+    if (live.has(i)) continue;
+    const ohms = /^R\d/i.test(ref) ? ohmsOf(parts.get(ref)?.value ?? '') : null;
+    const measures = /^(U|IC|Q|M|K)\d/i.test(ref) && (MEASURES.test(c.pinName(ref, pin)) || SIGNAL.has(c.pinType(ref, pin)));
+    if (use === 'sense' || /^TP\d/i.test(ref) || (ohms !== null && ohms >= IDLE_OHMS) || boot.has(ref) || measures) out.add(`${i.net}|${i.label}`);
+  }
+  return out;
+}
+
 /**
  * For every ground net: the parts whose current comes back through it for certain, with the pins it does so by
  * and how much. Several chips that share what one part brings are one entry, their references joined by "+".
+ * These are the parts the check holds the copper of ground to; of the ground pins of all others it says nothing.
  */
-export function groundParts(project: Project, items: CopperItem[] = copperItems(project)): { net: string; parts: { ref: string; pins: string[]; amps: number }[] }[] {
+export function groundParts(project: Project, items: CopperItem[] = copperItems(project)): { net: string; parts: { ref: string; pins: string[]; amps: number; atMost?: true }[] }[] {
   const c = read(project), supplies = new Map<string, Terminal[]>(), out: ReturnType<typeof groundParts> = [];
   const nets = [...new Set(items.map((i) => i.net).filter(Boolean))];
   for (const net of nets) {
@@ -737,13 +781,17 @@ export function groundParts(project: Project, items: CopperItem[] = copperItems(
   for (const net of nets) {
     if (!isGroundNetName(net)) continue;
     const all = groundTerminals(project, c, net, items, supplies).sort((a, b) => b.amps - a.amps || a.ref.localeCompare(b.ref, undefined, { numeric: true }));
-    if (all.length) out.push({ net, parts: all.map((t) => ({ ref: t.ref, pins: t.pads.map((q) => q.label), amps: t.amps })) });
+    // `atMost`: a converter whose voltages are not known, taken at the whole current of its coil.
+    if (all.length) out.push({ net, parts: all.map((t) => ({ ref: t.ref, pins: t.pads.map((q) => q.label), amps: t.amps, ...(t.note ? { atMost: true as const } : {}) })) });
   }
   return out;
 }
 
-/** Where the copper of a net is too thin for the current that has to go through it, or to come back through it. */
-function thinCopper(project: Project, items: CopperItem[], c: Circuit): Violation[] {
+/**
+ * Where the copper of a net is too thin for the current that has to go through it, or to come back through it.
+ * With `only`, that net alone is judged: for whoever has just changed its copper and asks what came of it.
+ */
+function thinCopper(project: Project, items: CopperItem[], c: Circuit, only?: string): Violation[] {
   const out: Violation[] = [];
   const natural = (a: string, b: string): number => a.localeCompare(b, undefined, { numeric: true });
   /**
@@ -760,10 +808,12 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit): Violatio
     const { copper: g, back } = drawnTogether(whole, amps / LEEWAY);
     const places = (list: Terminal[]): number[] => list.flatMap((t) => t.pads.map((p) => g.at.get(p)!));
     /** Says so when less than `need` got from one lot of parts to the other. Nothing getting there is an open connection, which is said elsewhere. */
-    const say = (got: Carried, need: number, text: (good: string) => string): void => {
+    const say = (got: Carried, need: number, named: Terminal[], text: (good: string) => string): void => {
       if (got.amps <= 0 || got.amps * LEEWAY >= need) return;
       const thin = narrowPlace(project, whole, got.narrow.map((k) => back[k]), need);
-      if (thin) out.push({ severity: 'warning', code: 'track-current', x: thin.x, y: thin.y, layer: thin.layer, ids: thin.ids, message: `${text(amount(got.amps))}: ${thin.what}. ${thin.fix}` });
+      // What is to be said of the figure of a part that is named: that it is the most it can be, and why.
+      const notes = [...new Set(named.flatMap((t) => (t.note ? [t.note] : [])))].map((n) => `. ${n}`).join('');
+      if (thin) out.push({ severity: 'warning', code: 'track-current', x: thin.x, y: thin.y, layer: thin.layer, ids: thin.ids, message: `${text(amount(got.amps))}: ${thin.what}. ${thin.fix}${notes}` });
     };
     const across = (from: Terminal[], to: Terminal[], need: number): Carried => carried(g, places(from), places(to), need / LEEWAY);
     const sum = (list: Terminal[]): number => list.reduce((a, t) => a + t.amps, 0);
@@ -796,14 +846,14 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit): Violatio
         if (x === y) continue;
         const A = lots[x], B = lots[y], need = Math.min(amps, sum(A), sum(B));
         const [rest, cut] = sum(A) < sum(B) ? [B, A] : [A, B];
-        say(across(rest, cut, need), need, (good) => `${net}: up to ${amount(need)} ${verb} ${listed(cut.map(said))}, and the copper between ${cut.length > 1 || cut[0].name ? 'them' : 'it'} and ${listed(rest.map(said))} is good for about ${good}`);
+        say(across(rest, cut, need), need, cut, (good) => `${net}: up to ${amount(need)} ${verb} ${listed(cut.map(said))}, and the copper between ${cut.length > 1 || cut[0].name ? 'them' : 'it'} and ${listed(rest.map(said))} is good for about ${good}`);
         lots[x] = [...lots[x], ...lots[y]].sort((p, q) => sure.indexOf(p) - sure.indexOf(q));
         for (let i = 0; i < home.length; i++) if (home[i] === y) home[i] = x;
       }
     } else if (sure.length && loose.length) {
       // One part brings the current, and it goes to the chips: all the copper that leads to them together has to carry it.
       const [s] = sure;
-      say(across(sure, loose, s.amps), s.amps, (good) => `${net}: up to ${amount(s.amps)} ${verb} ${said(s)}, and the copper from there to ${listed(loose.map((t) => t.ref))} is good for about ${good}`);
+      say(across(sure, loose, s.amps), s.amps, sure, (good) => `${net}: up to ${amount(s.amps)} ${verb} ${said(s)}, and the copper from there to ${listed(loose.map((t) => t.ref))} is good for about ${good}`);
     } else if (loose.length >= 2) {
       // Nothing says where the current comes in. It is one of the chips: the one with the best copper to the rest is taken.
       let best: { t: Terminal; got: Carried } | null = null;
@@ -813,7 +863,7 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit): Violatio
         if (got.amps * LEEWAY >= amps) break;
       }
       const from = best!.t;
-      say(best!.got, amps, (good) => `${net} carries up to ${amount(amps)}, and the best copper there is from one chip on it to the rest, from ${said(from)}, is good for about ${good}`);
+      say(best!.got, amps, [], (good) => `${net} carries up to ${amount(amps)}, and the best copper there is from one chip on it to the rest, from ${said(from)}, is good for about ${good}`);
     }
   };
 
@@ -828,10 +878,11 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit): Violatio
     if (!amps || amps < LEAST) continue;
     const all = terminalsOf(project, c, net, amps, items);
     supplies.set(net, all);
-    judge(net, amps, all, 'go through');
+    if (only === undefined || only === net) judge(net, amps, all, 'go through');
   }
   // And the way back: what the parts on those supplies send into ground, or take from it.
   for (const net of grounds) {
+    if (only !== undefined && only !== net) continue;
     const all = groundTerminals(project, c, net, items, supplies);
     if (all.length < 2) continue;
     judge(net, Math.max(...all.map((t) => t.amps)), all, 'come back through');

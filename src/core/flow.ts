@@ -493,12 +493,40 @@ export function bestWay(c: NetCopper, from: number[], to: number[]): Way | null 
   /** The places reached from the start through places good for at least `least`, each with the one it was reached from. */
   const walk = (least: number): { end: number; back: Int32Array } | null => {
     // Shortest first, by the length of track gone along, and by the number of pieces where that is the same.
+    // (A heap: a pour that was looked into is thousands of places.)
     const back = new Int32Array(n).fill(-1), cost = new Float64Array(n).fill(Infinity), done = new Uint8Array(n);
-    for (const i of from) if (c.places[i].amps >= least) cost[i] = 0;
-    for (;;) {
-      let i = -1;
-      for (let k = 0; k < n; k++) if (!done[k] && cost[k] < Infinity && (i < 0 || cost[k] < cost[i])) i = k;
-      if (i < 0) return null;
+    const heap: [number, number][] = [];
+    const before = (a: [number, number], b: [number, number]): boolean => a[0] < b[0];
+    const put = (k: number): void => {
+      let i = heap.push([cost[k], k]) - 1;
+      while (i > 0) {
+        const up = (i - 1) >> 1;
+        if (!before(heap[i], heap[up])) break;
+        [heap[up], heap[i]] = [heap[i], heap[up]];
+        i = up;
+      }
+    };
+    const take = (): number => {
+      const top = heap[0], last = heap.pop()!;
+      if (heap.length) {
+        heap[0] = last;
+        for (let i = 0; ;) {
+          const l = 2 * i + 1, r = l + 1;
+          let first = i;
+          if (l < heap.length && before(heap[l], heap[first])) first = l;
+          if (r < heap.length && before(heap[r], heap[first])) first = r;
+          if (first === i) break;
+          [heap[first], heap[i]] = [heap[i], heap[first]];
+          i = first;
+        }
+      }
+      return top[1];
+    };
+    for (const i of from) if (c.places[i].amps >= least && cost[i] !== 0) (cost[i] = 0, put(i));
+    while (heap.length) {
+      const i = take();
+      // A place is put in again whenever a shorter way to it turns up: only its first turn counts.
+      if (done[i]) continue;
       if (goal.has(i)) return { end: i, back };
       done[i] = 1;
       for (const k of c.places[i].next) {
@@ -507,9 +535,11 @@ export function bestWay(c: NetCopper, from: number[], to: number[]): Way | null 
         if (more < cost[k]) {
           cost[k] = more;
           back[k] = i;
+          put(k);
         }
       }
     }
+    return null;
   };
   // The most that one way carries: the largest of the figures places are good for at which the copper still leads there.
   const steps = [...new Set(c.places.map((p) => p.amps))].sort((a, b) => a - b);

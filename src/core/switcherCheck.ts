@@ -8,6 +8,7 @@ import { outlineToPoly, pointInPoly } from './geom';
 import { primGap, primPointGap } from './shapes';
 import { candidatePairs, copperItems, type CopperItem, courtyardBBox, sharesLayer } from './board';
 import { pointInFill, zoneFills } from './zones';
+import { carried, netCopper } from './flow';
 import { findSwitchers, type Switcher } from './switcher';
 import { findFootprint } from '../library';
 
@@ -24,6 +25,44 @@ const THIN = 0.4, THIN_RUN = 3;
 const BULK = 0.9e-6;
 
 const mm = (v: number): string => `${v.toFixed(1)} mm`;
+
+/**
+ * A via through which a switch node changes layer: the switched current comes to it on one layer and leaves it
+ * on another, on its way between the pads of the parts it goes through. Or the node's copper wanders off from
+ * it and ends at no pad, which is as bad.
+ *
+ * Not a via on a branch that leads from the node to some other pad and no further, which is how the capacitor a
+ * chip makes its gate supply with is joined, or a test point: such a branch carries pulses of charge and none
+ * of the switched current, and it is so whether its via stands on the branch or on the node's own wide copper.
+ * (Told by the ways there are from the via, no two through the same place, and not by cutting leaves off: a via
+ * beside a pad with a stub to it makes a ring that has no leaf.)
+ */
+function viaOnTheWay(project: Project, net: string, items: CopperItem[], power: string[]): CopperItem | undefined {
+  const g = netCopper(project, net, items);
+  const pads = g.places.map((pl, i) => (pl.item?.kind === 'pad' ? i : -1)).filter((i) => i >= 0);
+  const live = new Set(pads.filter((i) => power.some((ref) => g.places[i].item!.label.startsWith(`${ref}.`))));
+  /** How many ways lead from some places to others, no two through the same place and none through those shut. */
+  const ways = (from: number[], to: number[], shut: number[] = []): number =>
+    carried({ net, at: g.at, places: g.places.map((pl, i) => ({ ...pl, amps: shut.includes(i) ? 0 : 1 })) }, from, to).amps;
+  const layersOf = (i: number): string[] => g.places[i].item?.layers ?? [project.board.zones.find((z) => z.id === g.places[i].pour?.zone)?.layer ?? ''];
+  const sameLayer = (a: number, b: number): boolean => layersOf(a).length === 1 && layersOf(b).length === 1 && layersOf(a)[0] === layersOf(b)[0];
+  /**
+   * Whether two things that touch the via lead on to the current's pads by ways of their own, each to another
+   * pad. One that is such a pad is there already; the other then has to get to another one without it.
+   */
+  const bothLead = (v: number, a: number, b: number): boolean => {
+    const own = [a, b].filter((x) => live.has(x)), rest = [a, b].filter((x) => !live.has(x));
+    return own.length + (rest.length ? ways(rest, [...live].filter((k) => k !== v && !own.includes(k)), [v, ...own]) : 0) >= 2;
+  };
+  return g.places.find((pl, v) => {
+    if (pl.item?.kind !== 'via') return false;
+    const around = pl.next;
+    // Copper that goes on from it and leads to no pad: the node gone astray. (A via that nothing goes on from
+    // takes nothing anywhere: the rule check calls it loose.)
+    const astray = (n: number): boolean => ways([n], pads, [v]) < 1;
+    return around.some(astray) || around.some((a, i) => around.slice(i + 1).some((b) => !sameLayer(a, b) && bothLead(v, a, b)));
+  })?.item ?? undefined;
+}
 
 export function switcherProblems(project: Project, items: CopperItem[] = copperItems(project)): Violation[] {
   const switchers = findSwitchers(project);
@@ -68,7 +107,7 @@ function check(project: Project, s: Switcher, items: CopperItem[], pads: Map<str
     const far = [s.inductor, s.diode].filter((r): r is string => !!r && placed.has(r)).map((ref) => ({ ref, d: gap(pin, partPads(ref, net)) })).filter((q) => q.d < Infinity && q.d > NEAR_MAX).sort((a, b) => b.d - a.d)[0];
     const tracks = items.filter((i) => i.kind === 'track' && i.net === net);
     const length = tracks.reduce((a, t) => a + Math.hypot(t.prim.pts[2] - t.prim.pts[0], t.prim.pts[3] - t.prim.pts[1]), 0);
-    const via = items.find((i) => i.kind === 'via' && i.net === net);
+    const via = viaOnTheWay(project, net, items, [s.chip, s.inductor, s.diode].filter((r): r is string => !!r));
     if (far) warn('switch-node', `${far.ref} is ${mm(far.d)} from ${pin[0].label}. The net between them (${net}) swings between supply and ground at every switching edge and should be short: move ${far.ref} next to the chip`, pin[0], [far.ref, s.chip]);
     else if (length > SWITCH_TRACK_MAX) warn('switch-node', `The tracks of ${net} add up to ${mm(length)}. This net swings between supply and ground at every switching edge and should be short`, tracks[0], [s.chip], tracks[0].layers[0]);
     if (via) warn('switch-node', `${net} changes layer through a via. The switch node should stay on one side of the board, over unbroken ground`, via, [s.chip]);

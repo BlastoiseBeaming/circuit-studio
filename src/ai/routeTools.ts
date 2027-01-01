@@ -17,6 +17,7 @@ import { pointInFill, unfedFills, zoneFills, type ZoneFill } from '../core/zones
 import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { inTheWay, tooNear } from '../pcb/handRoute';
+import { whyOpen } from '../pcb/room';
 import { isOnBoard } from '../pcb/autoplace';
 import { edit, type Handler, type Input, num, obj, pourLine, projectGone, str, takeable, takeBack, ToolError } from './toolkit';
 import { boardStates, when } from './boardStates';
@@ -26,13 +27,14 @@ const LAYER = { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'] };
 export const ROUTE_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: 'look_at_board',
-    description: 'Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters. Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via. Coordinates are mm with Y down.',
+    description: 'Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters. Of an open connection that ends there it says when that end is boxed in: no track gets away from it, and what shuts it in (boxed_in). Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via; via_room finds where a via fits on all layers. Coordinates are mm with Y down.',
     input_schema: obj({
       at: str('What to centre on: a part ("U3") or one of its pads ("U3.14")'),
       x: num('Instead of at: X of the centre in mm'),
       y: num('Instead of at: Y of the centre in mm'),
       radius: num('Half the width of the square looked at, in mm. Default 4, at most 25. A small one reads best'),
       layer: { ...LAYER, description: 'Layer of the picture. Default: the layer of the pad named in at, else F.Cu' },
+      nets: { type: 'array', items: { type: 'string' }, description: 'List only the pads, tracks and vias of these nets. The picture shows everything all the same' },
       picture: { type: 'boolean', description: 'false leaves the picture out and gives the lists only' },
     }),
   },
@@ -147,14 +149,12 @@ function ruled(p: Project, tracks: Track[], vias: Via[]): { next: Project; warni
   return { next, warnings: [...new Set(found.map((v) => v.message))].slice(0, 6) };
 }
 
-const at = (it: CopperItem): string => `(${um(it.x)}, ${um(it.y)})`;
-
 // ------------------------------------------------------------- the picture
 
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 
 /** One layer of a window of the board in letters: which net's copper is where. */
-function picture(p: Project, items: CopperItem[], fills: Map<string, ZoneFill>, layer: CopperLayer, win: BBox): { layer: CopperLayer; mm_per_character: number; top_left: [number, number]; rows: string[]; nets: Record<string, string>; key: string } {
+function picture(p: Project, items: CopperItem[], fills: Map<string, ZoneFill>, layer: CopperLayer, win: BBox): { layer: CopperLayer; mm_per_character: number; top_left: [number, number]; ruler: { every_characters: number; x_of_columns: number[]; y_of_rows: number[] }; rows: string[]; nets: Record<string, string>; key: string } {
   const span = win.x2 - win.x1;
   const step = Math.max(0.1, Math.ceil(span / 56 / 0.05 - 1e-9) * 0.05);
   const n = Math.max(1, Math.round(span / step));
@@ -196,10 +196,14 @@ function picture(p: Project, items: CopperItem[], fills: Map<string, ZoneFill>, 
     }
     rows.push(row);
   }
+  // Where every tenth character is, so that a place seen in the picture can be read off without counting from the corner.
+  const EVERY = 10, marks = Array.from({ length: Math.ceil(n / EVERY) }, (_, k) => k * EVERY);
   return {
-    layer, mm_per_character: um(step), top_left: [um(win.x1), um(win.y1)], rows,
+    layer, mm_per_character: um(step), top_left: [um(win.x1), um(win.y1)],
+    ruler: { every_characters: EVERY, x_of_columns: marks.map((i) => um(win.x1 + (i + 0.5) * step)), y_of_rows: marks.map((j) => um(win.y1 + (j + 0.5) * step)) },
+    rows,
     nets: Object.fromEntries([...letter].map(([net, l]) => [l, net])),
-    key: 'Capital letter or digit: pad, track or via of that net. Small letter: its pour, which gives way to a track. ~ a pour or area that has no copper there yet: it gets it when a via or track of its own net lands in it. * copper without a net. . free. # no copper allowed (off the board, too near its edge, or a copper-free area). Each character is mm_per_character wide and high; the first one of the first row has its top left corner at top_left.',
+    key: 'Capital letter or digit: pad, track or via of that net. Small letter: its pour, which gives way to a track. ~ a pour or area that has no copper there yet: it gets it when a via or track of its own net lands in it. * copper without a net. . free. # no copper allowed (off the board, too near its edge, or a copper-free area). Each character is mm_per_character wide and high; the first one of the first row has its top left corner at top_left. ruler gives the middle of the first character and of every tenth after it: x for the columns, y for the rows.',
   };
 }
 
@@ -229,19 +233,28 @@ export const routeHandlers: Record<string, Handler> = {
     const layer = layerOf(p, input.layer) ?? (pad && pad.layers.length === 1 ? pad.layers[0] : 'F.Cu');
     const win: BBox = { x1: cx - radius, y1: cy - radius, x2: cx + radius, y2: cy + radius };
     const near = items.filter((it) => bboxOverlap(it.bbox, win, 0));
+    // The lists of some nets only, where that was asked: in a crowded place the nets in question are a few among dozens.
+    const only = strings(input.nets);
+    // A net may have copper and no pad left; one that has neither is a name mistyped.
+    for (const net of only) if (!items.some((it) => it.net === net)) knownNet(p, net);
+    const listed = only.length ? near.filter((it) => only.includes(it.net)) : near;
     const fills = zoneFills(p);
     const open = analyzeConnectivity(p, items).ratsnest;
     const openEnds = new Set(open.flatMap((r) => [r.from, r.to]));
     const inWin = (x: number, y: number): boolean => x >= win.x1 && x <= win.x2 && y >= win.y1 && y <= win.y2;
     const far = (it: CopperItem): number => Math.hypot(it.x - cx, it.y - cy);
     const byNearness = (a: CopperItem, k: CopperItem): number => far(a) - far(k);
-    const pads = near.filter((it) => it.kind === 'pad').sort(byNearness);
-    const tracks = near.filter((it) => it.kind === 'track').sort(byNearness);
-    const vias = near.filter((it) => it.kind === 'via').sort(byNearness);
+    const pads = listed.filter((it) => it.kind === 'pad').sort(byNearness);
+    const tracks = listed.filter((it) => it.kind === 'track').sort(byNearness);
+    const vias = listed.filter((it) => it.kind === 'via').sort(byNearness);
     const trackOf = new Map(b.tracks.map((t) => [t.id, t]));
     const viaOf = new Map(b.vias.map((v) => [v.id, v]));
     const MOST = 80;
     const cut = pads.length > MOST || tracks.length > MOST || vias.length > MOST;
+    // Of the open connections that end here: which end no track gets away from, and what shuts it in.
+    const openHere = open.filter((r) => inWin(r.x1, r.y1) || inWin(r.x2, r.y2));
+    const conn = openHere.length ? analyzeConnectivity(p, items) : null;
+    const boxed = conn ? [...new Set(openHere.slice(0, 8).flatMap((r) => whyOpen(p, items, r, { cluster: conn.cluster })))] : [];
     return {
       centre: [um(cx), um(cy)], centred_on: centre, window: [um(win.x1), um(win.y1), um(win.x2), um(win.y2)],
       rules: { clearance: b.rules.clearance, track_width: b.rules.trackWidth, via: `${b.rules.viaDia}/${b.rules.viaDrill}`, edge_clearance: b.rules.edgeClearance },
@@ -259,8 +272,10 @@ export const routeHandlers: Record<string, Handler> = {
       }),
       pours: b.zones.filter((z) => !z.keepout).map((z) => ({ ...pourLine(p, z, fills), copper_at_centre: pointInFill(fills.get(z.id) ?? [], cx, cy) >= 0 })),
       copper_free_areas: keepoutAreas(p).map((a) => polyBBox(a.pts)).filter((k) => bboxOverlap(k, win, 0)).map((k) => [um(k.x1), um(k.y1), um(k.x2), um(k.y2)]),
-      open_connections: open.filter((r) => inWin(r.x1, r.y1) || inWin(r.x2, r.y2)).map((r) => `${r.net}: ${r.from} at (${um(r.x1)}, ${um(r.y1)}) to ${r.to} at (${um(r.x2)}, ${um(r.y2)})`),
-      ...(cut ? { note: `Only the ${MOST} nearest of each kind are listed: look at a smaller region for the rest.` } : {}),
+      open_connections: openHere.map((r) => `${r.net}: ${r.from} at (${um(r.x1)}, ${um(r.y1)}) to ${r.to} at (${um(r.x2)}, ${um(r.y2)})`),
+      ...(boxed.length ? { boxed_in: boxed } : {}),
+      ...(only.length ? { listed_nets: only } : {}),
+      ...(cut ? { note: `Only the ${MOST} nearest of each kind are listed: look at a smaller region for the rest${only.length ? '' : ', or give nets to list those of some nets only'}.` } : {}),
       ...(input.picture === false ? {} : { picture: picture(p, near, fills, layer, win) }),
     };
   },
@@ -304,11 +319,11 @@ export const routeHandlers: Record<string, Handler> = {
     const vias: Via[] = input.via_at_end ? [{ id: uid('v'), net, x: end.x, y: end.y, dia: rules.viaDia, drill: rules.viaDrill }] : [];
     for (const t of tracks) {
       const hit = inTheWay(items, net, [{ prim: trackPrim(t), layers: [layer] }], rules.clearance);
-      if (hit) throw new ToolError(`Not placed, nothing was changed: the piece from (${um(t.x1)}, ${um(t.y1)}) to (${um(t.x2)}, ${um(t.y2)}) on ${layer} ${tooNear(hit, rules.clearance)}, which is at ${at(hit.item)}. look_at_board there shows what room there is.`);
+      if (hit) throw new ToolError(`Not placed, nothing was changed: the piece from (${um(t.x1)}, ${um(t.y1)}) to (${um(t.x2)}, ${um(t.y2)}) on ${layer} ${tooNear(hit, rules.clearance)}, which is nearest at (${um(hit.x)}, ${um(hit.y)}). look_at_board there shows what room there is.`);
     }
     for (const v of vias) {
       const hit = inTheWay(items, net, [{ prim: viaPrim(v), layers: 'all' }], rules.clearance);
-      if (hit) throw new ToolError(`Not placed, nothing was changed: the via at the end (${um(v.x)}, ${um(v.y)}) ${tooNear(hit, rules.clearance)}, which is at ${at(hit.item)} on ${hit.item.layers.length > 1 ? 'all layers' : hit.item.layers[0]}. End the track somewhere with room for a via on every layer.`);
+      if (hit) throw new ToolError(`Not placed, nothing was changed: the via at the end (${um(v.x)}, ${um(v.y)}) ${tooNear(hit, rules.clearance)}, which is nearest at (${um(hit.x)}, ${um(hit.y)}) on ${hit.item.layers.length > 1 ? 'all layers' : hit.item.layers[0]}. End the track somewhere with room for a via on every layer.`);
     }
     const { next, warnings } = ruled(p, tracks, vias);
     const before = openOf(p, net);
@@ -346,7 +361,7 @@ export const routeHandlers: Record<string, Handler> = {
     if (!((dia - drill) / 2 >= rules.minAnnular - 1e-9 && dia <= 6)) throw new ToolError(`A ${drill} mm hole needs a diameter of at least ${mm(drill + 2 * rules.minAnnular)} mm (a copper ring of ${rules.minAnnular} mm round it), and at most 6 mm.`);
     const via: Via = { id: uid('v'), net, x, y, dia, drill };
     const hit = inTheWay(items, net, [{ prim: viaPrim(via), layers: 'all' }], rules.clearance);
-    if (hit) throw new ToolError(`Not placed, nothing was changed: the via ${tooNear(hit, rules.clearance)}, which is at ${at(hit.item)} on ${hit.item.layers.length > 1 ? 'all layers' : hit.item.layers[0]}. A via needs room on every layer.`);
+    if (hit) throw new ToolError(`Not placed, nothing was changed: the via ${tooNear(hit, rules.clearance)}, which is nearest at (${um(hit.x)}, ${um(hit.y)}) on ${hit.item.layers.length > 1 ? 'all layers' : hit.item.layers[0]}. A via needs room on every layer.`);
     const { next, warnings } = ruled(p, [], [via]);
     const before = openOf(p, net);
     edit(ctx, (d) => {
@@ -414,8 +429,11 @@ export const routeHandlers: Record<string, Handler> = {
     const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : `state ${numbered + 1}`;
     const kept = await boardStates.save(generation, name, p.board, Date.now());
     if (projectGone(ctx)) throw new ToolError('The person opened another project while this was running.');
+    // Only so many are kept: what went to make room is said, before somebody counts on it.
+    const still = new Set(kept.states.map((k) => k.name)), dropped = have.map((k) => k.name).filter((k) => !still.has(k));
     return {
       saved: name, ...figures(p), states_kept: kept.states.map((k) => k.name),
+      ...(dropped.length ? { let_go: dropped, let_go_means: `Only the last ${kept.states.length} states are kept: the oldest went to make room and cannot be restored.` } : {}),
       note: kept.stored
         ? 'Kept in this browser beside the project: it is still there after the page is reloaded.'
         : kept.problem

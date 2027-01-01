@@ -15,7 +15,7 @@ import { autoroute, type AutorouteResult } from './autoroute';
 import { moreVias } from './viaCount';
 import { groundShort, groundVias, roomOn } from './powerCopper';
 import { applyPlacement, autoplace } from './autoplace';
-import { stepDown } from '../examples/supplies';
+import { stepDown, stepDownDiode } from '../examples/supplies';
 
 /** A footprint of surface-mount pads in a row along x, each of a given size, `pitch` apart. */
 const row = (w: number, h: number, n = 1, pitch = 0): FootprintDef => ({
@@ -927,5 +927,99 @@ describe('vias set beside another afterwards', () => {
     const far = produce(p, (d) => { d.board.vias.push(via('far', 15, 6)); });
     const one = { ...group, vias: group.vias.slice(0, 1) };
     expect(moreVias(far, one).vias).toHaveLength(4);
+  });
+});
+
+describe('a pad that takes none of the net\'s current', () => {
+  /** The tracks of a net that touch a pad. */
+  const onPad = (p: Project, r: AutorouteResult, label: string): Track[] => {
+    const pad = copperItems(p).find((i) => i.label === label)!;
+    return r.tracks.filter((t) => t.net === pad.net && pad.layers.includes(t.layer) && [[t.x1, t.y1], [t.x2, t.y2]].some(([x, y]) => primPointGap(pad.prim, x, y) <= 0));
+  };
+  /** The tracks of VBUS that leave the line between the connector and the fuse: the way to whatever lies below it. */
+  const aside = (r: AutorouteResult): Track[] => r.tracks.filter((t) => t.net === 'VBUS' && Math.max(t.y1, t.y2) > 6.8);
+
+  it('is joined by a thin track, whatever width the current asks for', () => {
+    // A test point below the line from the connector to the fuse: once those two are joined, the point hangs on them alone.
+    const p = supply(2, (put) => put('TP1', 15, 10, 'VBUS'));
+    const thin = p.board.rules.trackWidth;
+    expect(trackWidthOf(p.board.rules, 'VBUS')).toBeGreaterThan(4 * thin);
+    const r = autoroute(p);
+    const q = apply(p, r);
+    expect(r.failed).toEqual([]);
+    expect(errors(q)).toEqual([]);
+    expect(joined(q, 'TP1.1', 'J1.1')).toBe(true);
+    expect(aside(r).length).toBeGreaterThan(0);
+    expect(aside(r).every((t) => t.width === thin)).toBe(true);
+    // The trunk is as wide as ever, and the check has nothing against the board.
+    expect(r.tracks.some((t) => t.net === 'VBUS' && t.width === trackWidthOf(p.board.rules, 'VBUS'))).toBe(true);
+    expect(said(q, 'track-current')).toEqual([]);
+    // The same pad as a capacitor takes what comes: it is joined at the width of the net, narrowing only at its pad.
+    const cap = supply(2, (put) => put('C8', 15, 10, 'VBUS'));
+    const wide = autoroute(cap);
+    expect(Math.max(...aside(wide).map((t) => t.width))).toBeGreaterThan(thin);
+  });
+
+  it('keeps the width of the net where a width was set for it, all but the link to such a pad', () => {
+    const p = supply(2, (put, d) => {
+      put('TP1', 15, 10, 'VBUS');
+      d.board.rules.netWidths = { VBUS: 1.2 };
+    });
+    const r = autoroute(p);
+    expect(r.failed).toEqual([]);
+    expect(aside(r).every((t) => t.width === p.board.rules.trackWidth)).toBe(true);
+    expect(r.tracks.filter((t) => t.net === 'VBUS' && Math.max(t.y1, t.y2) <= 6.8).every((t) => t.width === 1.2)).toBe(true);
+    // A width set below the ordinary one holds for the link too, as it does for everything of the net.
+    const fine = supply(2, (put, d) => {
+      put('TP1', 15, 10, 'VBUS');
+      d.board.rules.netWidths = { VBUS: 0.18 };
+    });
+    expect(fine.board.rules.trackWidth).toBeGreaterThan(0.18);
+    const laid = autoroute(fine);
+    expect(aside(laid).length).toBeGreaterThan(0);
+    expect(laid.tracks.every((t) => t.width === 0.18)).toBe(true);
+  });
+
+  it('is left at the width of the net where something else is joined through it', () => {
+    // A capacitor beyond the test point, nearer to it than to anything else: the way to the capacitor leads over
+    // the point, and is not made thin for the point's sake.
+    const p = supply(2, (put) => {
+      put('TP1', 15, 8.5, 'VBUS');
+      put('C8', 15, 10.5, 'VBUS');
+    });
+    const r = autoroute(p);
+    const q = apply(p, r);
+    expect(r.failed).toEqual([]);
+    expect(joined(q, 'C8.1', 'J1.1')).toBe(true);
+    // Neither the way from the line to the point nor the way on to the capacitor is thin, whichever was laid first.
+    const thin = p.board.rules.trackWidth;
+    const above = r.tracks.filter((t) => t.net === 'VBUS' && Math.max(t.y1, t.y2) > 6.8 && Math.max(t.y1, t.y2) <= 8.6);
+    const below = r.tracks.filter((t) => t.net === 'VBUS' && Math.max(t.y1, t.y2) > 9);
+    expect(above.length).toBeGreaterThan(0);
+    expect(below.length).toBeGreaterThan(0);
+    expect(Math.max(...above.map((t) => t.width))).toBeGreaterThan(thin);
+    expect(Math.max(...below.map((t) => t.width))).toBeGreaterThan(thin);
+    expect(onPad(p, r, 'TP1.1').length).toBeGreaterThan(0);
+  });
+
+  it('is the boot capacitor of a regulator and its enable pin, which get thin links however much the regulator carries', () => {
+    const bare = stepDownDiode();
+    const placed = produce(bare, (d) => {
+      applyPlacement(d, autoplace(bare, { seed: 1 }).placed);
+      d.board.rules.netCurrents = { '+12V': 1.5, PHASE: 3, '+5V': 3 };
+    });
+    const thin = placed.board.rules.trackWidth;
+    const r = autoroute(placed);
+    const q = apply(placed, r);
+    expect(errors(q)).toEqual([]);
+    // The boot capacitor on the switch node, and the enable pin on the input.
+    for (const label of ['C3.2', 'U1.2', 'R1.1']) {
+      const at = onPad(placed, r, label);
+      expect(at.length, label).toBeGreaterThan(0);
+      expect(at.every((t) => t.width <= thin + 1e-9), `${label}: ${at.map((t) => t.width).join(', ')}`).toBe(true);
+    }
+    // The coil is joined to the switch pin by copper for the current, as before.
+    expect(Math.max(...onPad(placed, r, 'L1.1').map((t) => t.width))).toBeGreaterThan(2 * thin);
+    expect(said(q, 'track-current')).toEqual([]);
   });
 });

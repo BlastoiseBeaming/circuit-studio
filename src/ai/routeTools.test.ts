@@ -121,6 +121,103 @@ describe('a look at one region of the board', () => {
   });
 });
 
+describe('a look at a crowded region', () => {
+  interface Look { pads: { pad: string; net: string }[]; tracks: { id: string; net: string }[]; vias: { id: string; net: string }[]; listed_nets?: string[]; note?: string; picture: { mm_per_character: number; top_left: number[]; rows: string[]; nets: Record<string, string>; ruler: { every_characters: number; x_of_columns: number[]; y_of_rows: number[] } } }
+
+  it('lists the copper of the nets asked for only, and draws everything all the same', async () => {
+    await call('place_via', { x: 12, y: 12, net: 'A' });
+    const all = await call<Look>('look_at_board', { x: 15, y: 10, radius: 6 });
+    expect(new Set(all.pads.map((q) => q.net)).size).toBeGreaterThan(2);
+    expect(all.tracks.map((q) => q.id)).toEqual(['wall']);
+    expect(all.listed_nets).toBeUndefined();
+    const some = await call<Look>('look_at_board', { x: 15, y: 10, radius: 6, nets: ['A'] });
+    expect(some.listed_nets).toEqual(['A']);
+    expect(some.pads.map((q) => q.pad).sort()).toEqual(['R1.2', 'R2.1']);
+    expect(some.tracks).toEqual([]);
+    expect(some.vias.map((q) => q.net)).toEqual(['A']);
+    expect(some.picture.rows).toEqual(all.picture.rows);
+    expect(Object.values(some.picture.nets)).toContain('C');
+    const two = await call<Look>('look_at_board', { x: 15, y: 10, radius: 6, nets: ['A', 'C'] });
+    expect(two.tracks.map((q) => q.id)).toEqual(['wall']);
+    expect(await fails('look_at_board', { x: 15, y: 10, nets: ['NOPE'] })).toMatch(/No pad on the board is on net "NOPE"/);
+  });
+
+  it('says where every tenth character of the picture is', async () => {
+    const r = await call<Look>('look_at_board', { x: 15, y: 10, radius: 2.8 });
+    const p = r.picture, n = p.rows.length;
+    expect(p.ruler.every_characters).toBe(10);
+    expect(p.ruler.x_of_columns).toHaveLength(Math.ceil(n / 10));
+    expect(p.ruler.y_of_rows).toHaveLength(Math.ceil(n / 10));
+    // The middle of the first character, and of every tenth after it.
+    p.ruler.x_of_columns.forEach((x, k) => expect(x).toBeCloseTo(p.top_left[0] + (k * 10 + 0.5) * p.mm_per_character, 6));
+    p.ruler.y_of_rows.forEach((y, k) => expect(y).toBeCloseTo(p.top_left[1] + (k * 10 + 0.5) * p.mm_per_character, 6));
+    // The wall of C stands at x = 15: the column the ruler puts nearest to it is where its letter is.
+    const letter = Object.entries(p.nets).find(([, net]) => net === 'C')![0];
+    const col = Math.round((15 - p.ruler.x_of_columns[0]) / p.mm_per_character);
+    expect(p.rows[Math.round((10 - p.ruler.y_of_rows[0]) / p.mm_per_character)][col]).toBe(letter);
+  });
+
+  it('says so when more is there than it lists, and how to get at the rest', async () => {
+    doc.update((d) => { for (let i = 0; i < 85; i++) d.board.tracks.push({ id: `m${i}`, net: 'C', layer: 'F.Cu', width: 0.2, x1: 14, y1: 8 + i * 0.01, x2: 16, y2: 8 + i * 0.01 }); });
+    const all = await call<Look>('look_at_board', { x: 15, y: 10, radius: 6 });
+    expect(all.tracks).toHaveLength(80);
+    expect(all.note).toBe('Only the 80 nearest of each kind are listed: look at a smaller region for the rest, or give nets to list those of some nets only.');
+    const some = await call<Look>('look_at_board', { x: 15, y: 10, radius: 6, nets: ['A'] });
+    expect(some.note).toBeUndefined();
+    expect((await call<Look>('look_at_board', { x: 15, y: 10, radius: 6, nets: ['C'] })).note).toBe('Only the 80 nearest of each kind are listed: look at a smaller region for the rest.');
+  });
+});
+
+describe('an end of an open connection that is boxed in', () => {
+  /** A track of C round R1.2 on the front, clear of it by more than the rule, and a wide one of C on the back under it. */
+  const box = (lid = true): void => doc.update((d) => {
+    const ring = [[9.975, 9.075, 11.675, 9.075], [11.675, 9.075, 11.675, 10.925], [11.675, 10.925, 9.975, 10.925], [9.975, 10.925, 9.975, 9.075]];
+    ring.forEach(([x1, y1, x2, y2], i) => d.board.tracks.push({ id: `ring${i}`, net: 'C', layer: 'F.Cu', width: 0.25, x1, y1, x2, y2 }));
+    if (lid) d.board.tracks.push({ id: 'lid', net: 'C', layer: 'B.Cu', width: 3, x1: 8, y1: 10, x2: 14, y2: 10 });
+  });
+  interface Look { open_connections: string[]; boxed_in?: string[] }
+  interface Routed { routed_connections: number; open_connections: number; still_unrouted: string[]; boxed_in?: string[]; boxed_in_means?: string; vias_on_solder_pads?: string[]; vias_on_solder_pads_means?: string }
+
+  it('is said by the look at the board, with what shuts it in on which layer', async () => {
+    // Open, and free to go where it likes: nothing is said of it.
+    expect((await call<Look>('look_at_board', { at: 'R1.2' })).boxed_in).toBeUndefined();
+    box();
+    expect(errors()).toEqual([]);
+    const r = await call<Look>('look_at_board', { at: 'R1.2' });
+    expect(r.open_connections.some((q) => q.startsWith('A: R1.2 at'))).toBe(true);
+    expect(r.boxed_in).toHaveLength(1);
+    expect(r.boxed_in![0]).toMatch(/^R1\.2 is boxed in: a 0\.\d+ mm track gets no further than 0\.\d\d mm from it on F\.Cu\. No via fits anywhere it gets to: a track of C on B\.Cu \(lid\) is too near for one\. In its way: a track of C on F\.Cu \(ring\d\)/);
+    // Looked at from the other end of the connection, where nothing is shut in, it is said all the same: it is why the connection is open.
+    expect((await call<Look>('look_at_board', { at: 'R2.1', radius: 1 })).boxed_in).toEqual(r.boxed_in);
+    // A region that no open connection ends in says nothing.
+    expect((await call<Look>('look_at_board', { x: 5, y: 26, radius: 1 })).boxed_in).toBeUndefined();
+  });
+
+  it('is said by the router for what it leaves open, and is what another seed cannot mend', async () => {
+    box();
+    const r = await call<Routed>('autoroute', { nets: ['A'] });
+    expect(r.still_unrouted.some((q) => q.includes('R1.2'))).toBe(true);
+    expect(r.boxed_in).toHaveLength(1);
+    expect(r.boxed_in![0]).toMatch(/^R1\.2 is boxed in: /);
+    expect(r.boxed_in_means).toMatch(/whatever seed is tried/);
+    expect((await call<Look>('look_at_board', { at: 'R1.2' })).boxed_in).toEqual(r.boxed_in);
+    // With the back free a via fits, on the pad and nowhere else: the router takes it, and says that it did.
+    await call('remove_copper', { ids: ['lid'] });
+    expect((await call<Look>('look_at_board', { at: 'R1.2' })).boxed_in).toBeUndefined();
+    const again = await call<Routed>('autoroute', { nets: ['A'] });
+    expect(again.boxed_in).toBeUndefined();
+    expect(openOf('A')).toBe(0);
+    expect(again.vias_on_solder_pads).toEqual(['R1.2']);
+    expect(again.vias_on_solder_pads_means).toMatch(/check_board warns of each/);
+    expect(runDrc(doc.get()).filter((v) => v.code === 'via-in-pad').map((v) => v.message)).toEqual(['Via in pad R1.2: solder can run down the hole and leave a weak joint. Move it until its hole is clear of the pad (its ring may still touch), or have the via filled']);
+    // A routing that puts no via on a pad says nothing of it.
+    doc.update((d) => { d.board.tracks = d.board.tracks.filter((t) => t.net !== 'C' && t.net !== 'A'); d.board.vias = []; });
+    const plain = await call<Routed>('autoroute', { nets: ['A'] });
+    expect(plain.open_connections).toBeLessThan(again.open_connections + 3);
+    expect(plain.vias_on_solder_pads).toBeUndefined();
+  });
+});
+
 describe('a track drawn by hand', () => {
   it('goes from pad to pad along the points given and closes the connection', async () => {
     const r = await call<{ net: string; layer: string; width: number; pieces: string[]; length_mm: number; starts_on: string; ends_on: string; open_connections_of_net: { before: number; now: number }; warnings?: string[] }>(
@@ -138,7 +235,7 @@ describe('a track drawn by hand', () => {
   it('is not placed across another net, and says what is in the way and where', async () => {
     const said = await fails('route_track', { from: 'R1.2', to: 'R2.1' });
     expect(said).toMatch(/nothing was changed/);
-    expect(said).toMatch(/would touch a track on F\.Cu of C, which is at \(15, 10\)/);
+    expect(said).toMatch(/would touch a track on F\.Cu of C, which is nearest at \(15, 10\)/);
     // Nearer than the rule allows is refused as well, with the figure.
     const near = await fails('route_track', { net: 'A', layer: 'F.Cu', points: [14.6, 6, 14.6, 14] });
     expect(near).toMatch(/would be 0\.1[45] mm from a track on F\.Cu of C, and the rule is 0\.2 mm/);
@@ -357,6 +454,21 @@ describe('a board state kept to come back to', () => {
     await call('undo');
     expect(doc.get().board).toBe(good);
     expect(await fails('restore_board', { name: 'nope' })).toMatch(/no saved state "nope". Saved: "good", "state \d+"/);
+  });
+
+  it('says which state went to make room when more are saved than are kept', async () => {
+    interface Saved { saved: string; states_kept: string[]; let_go?: string[]; let_go_means?: string }
+    for (let i = 1; i <= 12; i++) {
+      const r = await call<Saved>('save_board', { name: `n${i}` });
+      expect(r.let_go, `n${i}`).toBeUndefined();
+    }
+    const more = await call<Saved>('save_board', { name: 'n13' });
+    expect(more.states_kept).toHaveLength(12);
+    expect(more.let_go).toEqual(['n1']);
+    expect(more.let_go_means).toBe('Only the last 12 states are kept: the oldest went to make room and cannot be restored.');
+    expect(await fails('restore_board', { name: 'n1' })).toMatch(/no saved state "n1"/);
+    // Saving again under a name that is kept lets nothing go.
+    expect((await call<Saved>('save_board', { name: 'n13' })).let_go).toBeUndefined();
   });
 
   it('belongs to its project, and a name used twice keeps the later state', async () => {

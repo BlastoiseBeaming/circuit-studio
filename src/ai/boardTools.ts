@@ -4,7 +4,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import type { BoardComponent, CopperLayer, OutlinePath, Project, Zone } from '../core/types';
 import { copperItems, analyzeConnectivity, courtyardBBox, syncBoard } from '../core/board';
-import { DRIFT_CODES, runDrc } from '../core/drc';
+import { DRIFT_CODES, runDrc, viasInPads } from '../core/drc';
 import { copperLayers, primBBox } from '../core/shapes';
 import { type BBox, bboxOverlap, circleOutline, outlineBBox, outlineToPoly, pointInPoly, rectOutline, rotatePt, polyBBox, selfCrossing } from '../core/geom';
 import { buildNetlist } from '../core/netlist';
@@ -15,7 +15,7 @@ import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { findFootprint, findSymbol } from '../library';
 import { isGroundNetName } from '../core/build';
-import { schematicHeat } from '../core/heat';
+import { amount, groundParts, schematicHeat } from '../core/heat';
 import { acceptWarnings, bringBack, warningName } from '../core/accept';
 import { copperOf } from '../core/ampacity';
 import { keepoutAreas } from '../core/keepout';
@@ -23,10 +23,14 @@ import { moveOfPart, moveWithTracks } from '../pcb/follow';
 import { applyPlacement, type Edge, edgeSpots, isOnBoard, opensOntoBoard, suggestBoardSize } from '../pcb/autoplace';
 import { FINE_PITCH_RULES, routeBudget, tooFineForRules, type AutorouteResult } from '../pcb/autoroute';
 import { applyLayout } from '../pcb/autolayout';
+import { whyOpen } from '../pcb/room';
 import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
 import { coversBoard, edit, type Handler, num, obj, pourLine, str, ToolError } from './toolkit';
 import { arrangeLoose } from './draw';
 import { boardStates, when } from './boardStates';
+
+/** Open connections that are asked why they are open, at most: each takes a tenth of a second. */
+const BOXED_ASKED = 16;
 
 export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
@@ -144,7 +148,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'autoroute',
-    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so (add_copper_area then gives it the room a track does not have), and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
+    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain; of those, which have an end that is boxed in (no track gets away from it as the board stands, so no other seed closes it: make room there first) and what shuts it in; and which solder pads got a via on them for want of another place. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so (add_copper_area then gives it the room a track does not have), and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
     input_schema: obj({
       nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' },
       again: { type: 'boolean', description: 'Take the existing tracks and vias off and route afresh; kept only if fewer connections stay open than now' },
@@ -177,7 +181,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'check_board',
-    description: 'Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings.',
+    description: 'Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings. ground_judged_for names the parts whose way back through ground was held to their current, so that no warning about a ground pin can be told from a ground pin that was never looked at.',
     input_schema: obj({}),
   },
   {
@@ -646,7 +650,7 @@ export const boardHandlers: Record<string, Handler> = {
     unchangedSince(p);
     const fine = r.failed.length ? tooFineForRules(p) : [];
     const next: Project = { ...start, board: { ...start.board, tracks: [...start.board.tracks, ...r.tracks], vias: [...start.board.vias, ...r.vias] } };
-    const open = analyzeConnectivity(next).ratsnest.length;
+    const after = analyzeConnectivity(next), open = after.ratsnest.length;
     const clock = r.byClock ? { stopped_by_the_clock: 'The router ran out of time, so another run may come out differently; what it had by then is what is reported.' } : {};
     if (again && open >= was) {
       return {
@@ -660,11 +664,19 @@ export const boardHandlers: Record<string, Handler> = {
         d.board.vias = next.board.vias;
       });
     }
+    // Why what is left is left: an end that no track gets away from stays open whatever the order of the
+    // connections, and is the first thing to know about it. (The line from one end to the other says nothing of it.)
+    const left = after.ratsnest.filter((q) => !nets.length || nets.includes(q.net)).slice(0, BOXED_ASKED);
+    const boxed = [...new Set(left.flatMap((q) => whyOpen(next, after.items, q, { usePlanes, cluster: after.cluster })))];
+    // Vias the router could only put on a solder pad: the check warns of each, and one routing is better than another by them.
+    const made = new Set(r.vias.map((v) => v.id)), onPads = [...new Set(viasInPads(after.items).filter((q) => made.has(q.via.id)).map((q) => q.pad.label))];
     return {
       routed_connections: r.routed, vias_added: r.vias.length,
       ...(again ? { kept: 'the new routing', open_connections_before: was } : {}),
       open_connections: open,
       still_unrouted: r.failed.slice(0, 40).map(openLine),
+      ...(boxed.length ? { boxed_in: boxed, boxed_in_means: 'These ends stay open whatever seed is tried: no track gets away from them as the board stands. Make room there first (via_room says where a via fits and what it lacks), then autoroute the net again.' } : {}),
+      ...(onPads.length ? { vias_on_solder_pads: onPads.slice(0, 30), vias_on_solder_pads_means: 'The router found no other place for these vias. check_board warns of each; move_copper takes one off its pad where via_room finds room.' } : {}),
       ...forCurrent(r),
       ...clock,
       ...(parked.length ? { parked_parts_cannot_be_routed: parked } : {}),
@@ -746,6 +758,9 @@ export const boardHandlers: Record<string, Handler> = {
     const at = (x: (typeof v)[number]): string => (x.x === undefined ? x.message : `${x.message} (near ${mm(x.x)}, ${mm(x.y ?? 0)})`);
     // Warnings that were accepted are set aside: they neither count nor stand among the rest.
     const set = real.filter((x) => x.accepted), open = real.filter((x) => !x.accepted);
+    // Whose way back through ground was judged: without this, no warning about a ground pin reads the same
+    // whether its copper was found good or was never looked at.
+    const back = groundParts(p).flatMap((g) => g.parts.map((q) => `${q.ref.replace(/\+/g, ', ')}: ${amount(q.amps)}${q.atMost ? ' at most' : ''}`));
     return {
       ready: !open.length && !facing.length && !unrouted.length && !parked.length && !missing.length,
       errors: open.filter((x) => x.severity === 'error').slice(0, 40).map(at),
@@ -755,6 +770,7 @@ export const boardHandlers: Record<string, Handler> = {
       ...(unrouted.length > 40 ? { unrouted_total: unrouted.length } : {}),
       ...(parked.length ? { parked_off_board: parked } : {}),
       ...(missing.length ? { missing_from_board: missing } : {}),
+      ...(back.length ? { ground_judged_for: back.slice(0, 30), ground_judged_means: 'The copper between the ground pads of these parts was held to what comes back through them. The ground pins of other parts were not judged: nothing certain is known of their current (set_pin_use on a supply pin says that a chip carries it).' } : {}),
     };
   },
 

@@ -122,6 +122,23 @@ export function primPointGap(p: Prim, x: number, y: number): number {
   return coreDist(p.pts, [x, y]) - p.r;
 }
 
+/** The point on the middle line of a shape (its centre, its segment, its outline) that is nearest to a point. */
+export function nearestOn(prim: Prim, x: number, y: number): [number, number] {
+  const p = prim.pts;
+  if (p.length === 2) return [p[0], p[1]];
+  let best: [number, number] = [p[0], p[1]], least = Infinity;
+  // A capsule is one piece from its first point to its second; a polygon comes round again.
+  const n = p.length / 2, sides = n === 2 ? 1 : n;
+  for (let i = 0; i < sides; i++) {
+    const ax = p[2 * i], ay = p[2 * i + 1], bx = p[2 * ((i + 1) % n)], by = p[2 * ((i + 1) % n) + 1];
+    const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+    const t = len ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len)) : 0;
+    const qx = ax + t * dx, qy = ay + t * dy, d = Math.hypot(x - qx, y - qy);
+    if (d < least) [best, least] = [[qx, qy], d];
+  }
+  return best;
+}
+
 export const primContains = (p: Prim, x: number, y: number, tol = 0): boolean => primPointGap(p, x, y) <= tol;
 
 /** Shortest distance from the primitive to segment AB, minus the radius. */

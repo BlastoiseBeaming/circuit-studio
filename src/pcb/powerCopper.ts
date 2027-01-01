@@ -46,7 +46,9 @@ export function powerPads(project: Project, switchers: Switcher[]): (net: string
   for (const s of switchers) {
     for (const n of powerNets(s)) if (!nets.has(n)) nets.set(n, new Set());
     for (const n of s.switchNets) {
-      for (const c of project.board.components) for (const [pad, net] of Object.entries(c.padNets)) if (net === n) nets.get(n)!.add(`${c.ref}.${pad}`);
+      // Everything on the switch node but the capacitor the chip makes its gate supply with: that one carries
+      // pulses of charge and none of the coil's current, and a thin track to it is all it needs.
+      for (const c of project.board.components) for (const [pad, net] of Object.entries(c.padNets)) if (net === n && !s.boot.includes(c.ref)) nets.get(n)!.add(`${c.ref}.${pad}`);
     }
     for (const h of s.hot) {
       for (const p of h.at.pads) nets.get(h.net)!.add(`${h.at.ref}.${p}`);

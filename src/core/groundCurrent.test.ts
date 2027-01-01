@@ -16,6 +16,7 @@ import { sectionWork } from './section';
 import { zoneFills } from './zones';
 import { findSymbol } from '../library';
 import { SUPPLIES, stepDown, stepUp } from '../examples/supplies';
+import { findSwitchers } from './switcher';
 
 const stepDownDiode = SUPPLIES['step-down with a diode'];
 
@@ -206,6 +207,69 @@ describe('the parts a current comes back through', () => {
     expect(leg).toHaveLength(1);
     expect(leg[0][0]).toBe('U1.2');
     expect(leg[0][1]).toBeCloseTo(((2 * 5) / (3.7 * 0.9)) * Math.sqrt(1 - 3.7 / 5), 6);
+  });
+});
+
+describe('a switching regulator whose voltages no name says', () => {
+  const at = (p: Project, ref: RegExp) => groundParts(p)[0]?.parts.filter((q) => ref.test(q.ref)).map((q) => [q.pins.join(' '), q.amps]) ?? [];
+  const renamed = (p: Project, names: Record<string, string>): Project => {
+    let text = JSON.stringify(p);
+    for (const [from, to] of Object.entries(names)) text = text.replaceAll(`"${from}"`, `"${to}"`);
+    return JSON.parse(text) as Project;
+  };
+
+  it('is taken at the whole current of its coil, which is the most its loop can carry', () => {
+    // 5 V to 3.3 V at 2 A, known by its names: 1.17 A. With the input called after what it is for, the share of
+    // the time is not known, and the coil's 2 A are taken.
+    const down = produce(stepDown(), (d) => { d.board.rules.netCurrents = { VBUCK: 2 }; });
+    expect(at(down, /^U/)).toEqual([['U1.2', 2 * Math.sqrt(1 - 3.3 / 5)]]);
+    expect(at(renamed(down, { '+5V': 'VIN_RAW' }), /^U/)).toEqual([['U1.2', 2]]);
+    expect(at(renamed(down, { '+3V3': 'VOUT_CLEAN' }), /^U/)).toEqual([['U1.2', 2]]);
+    // Whoever lists the parts is told which figure is the most it can be.
+    const flagged = (p: Project) => groundParts(p)[0].parts.filter((q) => q.atMost).map((q) => q.ref);
+    expect(flagged(renamed(down, { '+5V': 'VIN_RAW' }))).toEqual(['U1']);
+    expect(flagged(down)).toEqual([]);
+    // With a diode, through the diode.
+    const caught = renamed(produce(stepDownDiode(), (d) => { d.board.rules.netCurrents = { '+5V': 2 }; }), { '+5V': 'VOUT', '+12V': 'VIN' });
+    expect(at(caught, /^D/)).toEqual([['D1.2', 2]]);
+    expect(at(caught, /^U/)).toEqual([]);
+    // Nothing where no current is known for the output of one that steps down.
+    expect(at(renamed(produce(stepDown(), (d) => { d.board.rules.netCurrents = { '+5V': 2 }; }), { '+5V': 'VIN_RAW' }), /^U/)).toEqual([]);
+  });
+
+  it('that steps up carries what goes into it, and one that does either the more of the two', () => {
+    // From a battery: the coil carries the battery's current, where that is stated.
+    const up = produce(stepUp(), (d) => { d.board.rules.netCurrents = { '+5V': 2, VBAT: 3 }; });
+    expect(at(up, /^U/)).toEqual([['U1.2', 3]]);
+    // The output's current alone says nothing of the coil's without the voltages.
+    expect(at(produce(stepUp(), (d) => { d.board.rules.netCurrents = { '+5V': 2 }; }), /^U/)).toEqual([]);
+    const either = SUPPLIES['step-up/down']();
+    const sw = findSwitchers(either)[0];
+    const both = renamed(produce(either, (d) => { d.board.rules.netCurrents = { [sw.input]: 1.5, [sw.output]: 2.5 }; }), { [sw.input]: 'SRC', [sw.output]: 'DST' });
+    const legs = at(both, /^U/);
+    expect(legs).toHaveLength(1);
+    expect(legs[0][1]).toBe(2.5);
+    const other = renamed(produce(either, (d) => { d.board.rules.netCurrents = { [sw.input]: 4, [sw.output]: 2.5 }; }), { [sw.input]: 'SRC', [sw.output]: 'DST' });
+    expect(at(other, /^U/)[0][1]).toBe(4);
+  });
+
+  it('says in the warning that the figure is the most it can be, and what would make it exact', () => {
+    // The chip's ground pin joined to the two connectors by a thin track.
+    const down = renamed(produce(stepDown(), (d) => { d.board.rules.netCurrents = { VBUCK: 2 }; }), { '+5V': 'VIN_RAW' });
+    const pad = (label: string) => copperItems(down).find((i) => i.label === label)!;
+    const wired = produce(down, (d) => {
+      for (const [i, far] of ['J1.2', 'J2.2'].entries()) d.board.tracks.push({ id: `g${i}`, net: 'GND', layer: 'B.Cu', width: 0.2, x1: pad('U1.2').x, y1: pad('U1.2').y, x2: pad(far).x, y2: pad(far).y });
+      d.board.vias.push({ id: 'gv', net: 'GND', x: pad('U1.2').x, y: pad('U1.2').y, dia: 1.2, drill: 0.8 });
+    });
+    const said = back(wired).filter((m) => m.includes('U1.2'));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(/^GND: up to 2 A come back through U1\.2, and the copper between it and .* is good for about [\d.]+ A: a track only 0\.20 mm wide\. Make it about [\d.]+ mm wide, or use a copper pour\. U1 is taken at the whole current of its coil, L1: how much of the time that goes round by ground follows from the voltages, and the name of VIN_RAW does not say its own \(a name like \+5V or 12V0 does\)$/);
+    // With the voltage in the name the figure is exact, and nothing is added.
+    const exact = renamed(wired, { VIN_RAW: '+5V' });
+    expect(back(exact).filter((m) => m.includes('U1.2')).every((m) => !m.includes('whole current'))).toBe(true);
+    // Both unknown: both are named.
+    const neither = renamed(wired, { '+3V3': 'VOUT_CLEAN' });
+    expect(back(neither).find((m) => m.includes('U1.2'))).toMatch(/and the names of VIN_RAW and VBUCK do not say theirs/);
   });
 });
 

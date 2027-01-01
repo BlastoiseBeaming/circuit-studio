@@ -10,7 +10,7 @@ import { analyzeConnectivity, copperItems, type CopperItem } from '../core/board
 import { outlineAlong, outlineAround } from '../core/areaShapes';
 import { widthOn } from '../core/ampacity';
 import { netCopper, throughPour, withPourWidths } from '../core/flow';
-import { amount, LEEWAY } from '../core/heat';
+import { amount, LEEWAY, thinTracks } from '../core/heat';
 import { bboxOverlap, outlineBBox, pointInPoly, polyArea, polyBBox, selfCrossing } from '../core/geom';
 import { primGap, primOutline } from '../core/shapes';
 import { narrowestBetween, pointInFill, unfedFills, zoneFills, type ZoneFill } from '../core/zones';
@@ -32,7 +32,7 @@ const NARROW_SHAPES = 60, NARROW_CORNERS = 6000;
 export const AREA_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: 'add_copper_area',
-    description: 'Put a piece of copper of any shape on one layer for one net: where a heavy current has no room for a track that is wide enough, to join pads that lie close together, or to take the heat off a part. Say the shape one way: around (the pads it is to take in, with a margin round them), along (a line of points with a width: a wide track that takes what room there is), box, or points (the corners of any outline). Like a pour over the whole board it keeps clear of other nets by itself and joins every pad, track and via of its net that it reaches; inside a larger pour of another net it keeps its place and that pour flows round it. The answer says what copper came of it, which pads it joins, which pads in it the copper does not reach and what is in the way, whether it came out in one piece, and how wide it is at its narrowest between what it joins, and what current the copper carries past that place as check_board reckons it (all ways round together; a short pinch carries far more than a long strip of its width). On a layer where nothing of its net is yet it has no copper until a via of its net lands in it: place_via at the pads that lie over it (several side by side for amps), or autoroute, which brings them down into it. remove_copper_pour with its id takes it away again.',
+    description: 'Put a piece of copper of any shape on one layer for one net: where a heavy current has no room for a track that is wide enough, to join pads that lie close together, or to take the heat off a part. Say the shape one way: around (the pads it is to take in, with a margin round them), along (a line of points with a width: a wide track that takes what room there is), box, or points (the corners of any outline). Like a pour over the whole board it keeps clear of other nets by itself and joins every pad, track and via of its net that it reaches; inside a larger pour of another net it keeps its place and that pour flows round it. The answer says what copper came of it, which pads and vias it joins and how many pieces of track it lies over, which pads in it the copper does not reach and what is in the way, whether it came out in one piece, how wide it is at its narrowest between what it joins, what current the copper carries past that place as check_board reckons it (all ways round together; a short pinch carries far more than a long strip of its width), and what check_board makes of the copper of the whole net with the area in it (check_board_on_this_net): an area laid beside a thin track is judged together with the track. On a layer where nothing of its net is yet it has no copper until a via of its net lands in it: place_via at the pads that lie over it (several side by side for amps), or autoroute, which brings them down into it. remove_copper_pour with its id takes it away again.',
     input_schema: obj({
       net: str('Net the copper belongs to, e.g. "+5V"'),
       layer: { ...LAYER, description: 'Copper layer. Not needed with around when the pads named are surface-mount pads on one side' },
@@ -74,12 +74,16 @@ export function areaReport(p: Project, z: Zone): Record<string, unknown> {
   const items = copperItems(p);
   const own = items.filter((it) => it.net === z.net && it.kind !== 'track');
   const here = (it: CopperItem): boolean => it.layers.includes(z.layer);
+  // The tracks that run into its copper or through it, which can only be tracks of its net (it keeps clear of all
+  // others): it joins those too. (An area laid over a thin track to give it more copper used to say that it joined nothing.)
+  const tracks = items.filter((it) => it.kind === 'track' && here(it));
+  const ends = (it: CopperItem): [number, number][] => [[it.x, it.y], [it.prim.pts[0], it.prim.pts[1]], [it.prim.pts[2], it.prim.pts[3]]];
   const name = (it: CopperItem): string => (it.kind === 'pad' ? it.label : `via at (${um(it.x)}, ${um(it.y)})`);
   const inOutline = (it: CopperItem): boolean => pointInPoly(it.x, it.y, z.pts);
 
   // Piece by piece, the largest first: the pads and vias of the net that sit in its copper.
   const pieces = fill
-    .map((region, k) => ({ region, k, mm2: copperOf([region]), held: own.filter((it) => here(it) && pointInFill(fill, it.x, it.y) === k) }))
+    .map((region, k) => ({ region, k, mm2: copperOf([region]), held: own.filter((it) => here(it) && pointInFill(fill, it.x, it.y) === k), tracks: tracks.filter((it) => ends(it).some(([x, y]) => pointInFill(fill, x, y) === k)).length }))
     .sort((a, b) => b.mm2 - a.mm2);
   const padsOf = (held: CopperItem[]): string[] => unique(held.filter((it) => it.kind === 'pad').map(name));
   const joined = pieces.flatMap((q) => q.held);
@@ -143,11 +147,19 @@ export function areaReport(p: Project, z: Zone): Record<string, unknown> {
 
   const waiting = !fill.length && dry.length > 0;
   const open = analyzeConnectivity(p).ratsnest;
+  // What the board check makes of the net's copper now, all of it: the area may be a way beside tracks, and what
+  // it carries by itself is then not what decides. (Nothing comes of asking where no current is known.)
+  const said = fill.length ? thinTracks(p, items, z.net) : [];
+  const inIt = (q: { held: CopperItem[]; tracks: number }): Record<string, unknown> => ({
+    joins: few(padsOf(q.held)),
+    ...(q.held.some((it) => it.kind === 'via') ? { vias_in_it: q.held.filter((it) => it.kind === 'via').length } : {}),
+    ...(q.tracks ? { tracks_in_it: q.tracks } : {}),
+  });
   return {
     copper_mm2: mm(copperOf(fill)),
-    ...(pieces.length === 1 ? { joins: few(padsOf(joined)), ...(joined.some((it) => it.kind === 'via') ? { vias_in_it: joined.filter((it) => it.kind === 'via').length } : {}) } : {}),
+    ...(pieces.length === 1 ? inIt(pieces[0]) : {}),
     ...(pieces.length > 1 ? {
-      in_pieces: pieces.slice(0, 8).map((q) => ({ copper_mm2: mm(q.mm2), joins: few(padsOf(q.held)), ...(q.held.some((it) => it.kind === 'via') ? { vias_in_it: q.held.filter((it) => it.kind === 'via').length } : {}) })),
+      in_pieces: pieces.slice(0, 8).map((q) => ({ copper_mm2: mm(q.mm2), ...inIt(q) })),
       pieces_note: `The copper came out in ${pieces.length} pieces that do not touch each other: other nets' copper cuts through. Only what is in one piece is joined by it.`,
     } : {}),
     ...(missed.length ? { not_reached: few(missed) } : {}),
@@ -159,7 +171,11 @@ export function areaReport(p: Project, z: Zone): Record<string, unknown> {
     ...(narrow ? { narrow_on_the_way_to: few(narrow.cut) } : {}),
     ...(need && measured ? {
       for_its_current: narrow && good * LEEWAY < amps
-        ? `${amps} A asks for ${mm(need)} mm of copper on ${z.layer}. This narrows to about ${width} mm on the way to ${narrow.cut.slice(0, 3).join(', ')}, and the copper there is good for about ${amount(good)}: too little, and check_board warns of it where the current of the net has to get through there. Widen the area there, or move what cuts into it (look_at_board shows it).`
+        ? said.some((v) => v.ids?.includes(z.id))
+          ? `${amps} A asks for ${mm(need)} mm of copper on ${z.layer}. This narrows to about ${width} mm on the way to ${narrow.cut.slice(0, 3).join(', ')}, and the copper there is good for about ${amount(good)}: too little, and check_board warns of it. Widen the area there, or move what cuts into it (look_at_board shows it).`
+          : said.length
+            ? `${amps} A asks for ${mm(need)} mm of copper on ${z.layer}. This narrows to about ${width} mm on the way to ${narrow.cut.slice(0, 3).join(', ')}, and the copper there is good for about ${amount(good)}: too little where the net's current has to get through there. check_board warns about ${z.net} as it is, of a place that holds the current back more (check_board_on_this_net): once that is mended, this may be next.`
+            : `${amps} A asks for ${mm(need)} mm of copper on ${z.layer}. This narrows to about ${width} mm on the way to ${narrow.cut.slice(0, 3).join(', ')}, and the copper there is good for about ${amount(good)} by itself: too little if the net's current had to get through there alone. check_board has nothing against it as the board stands: other copper carries the current beside it, or the current does not go that way.`
         : narrow && narrow.width < need
           ? `${amps} A asks for ${mm(need)} mm of copper on ${z.layer}. This narrows to about ${width} mm on the way to ${narrow.cut.slice(0, 3).join(', ')}, but the narrow place is short or has ways round it: the copper there is good for ${Number.isFinite(good) ? `about ${amount(good)}` : 'that current'}, as the board check reckons it.`
           : pieces.length === 1 ? `${amps} A asks for ${mm(need)} mm of copper on ${z.layer}: it is that wide everywhere between what it joins.` : `${amps} A asks for ${mm(need)} mm of copper on ${z.layer}: each piece is that wide between what it joins, but the pieces are not joined to each other.`,
@@ -170,6 +186,11 @@ export function areaReport(p: Project, z: Zone): Record<string, unknown> {
         : missed.length
           ? `No copper yet: it does not get to the pads of ${z.net} that lie in it (not_reached says what is in the way), and a pour that touches nothing of its net is left out. It becomes copper when a track or via of ${z.net} ends in it.`
           : `No copper yet: no pad of ${z.net} lies in it or over it. It becomes copper when a track or via of ${z.net} ends in it.`,
+    } : {}),
+    ...(fill.length && (amps > 0 || said.length) ? {
+      check_board_on_this_net: said.length
+        ? said.slice(0, 3).map((v) => v.message)
+        : `Nothing against the copper of ${z.net}${amps > 0 ? ` for its ${amps} A` : ''} as the board stands now.`,
     } : {}),
     ...(!fill.length && !dry.length ? { no_copper: 'No copper can be here: the outline is off the board, in a copper-free area, or wholly within the clearance of other nets.' } : {}),
     unrouted_connections: open.length,

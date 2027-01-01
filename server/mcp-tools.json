@@ -1,5 +1,5 @@
 {
- "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports; a current warning that names a pin which only measures: set_pin_use; one about a current that \"comes back through\" a part is about its ground pads (place_vias beside them). accept_warnings sets a harmless warning aside with the reason: say what you accepted. Connections left open: one marked \"left open\" had no room for copper that carries its current, so make room or give that net copper with add_copper_area, never a thin track; otherwise autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. copper_between two pads shows the copper between them and what holds a current back; change_copper, move_copper and place_vias mend it. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished. export_files only when the person asks for files.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
+ "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports; a current warning that names a pin which only measures: set_pin_use; one about a current that \"comes back through\" a part is about its ground pads (place_vias beside them). accept_warnings sets a harmless warning aside with the reason: say what you accepted. Connections left open: one marked \"left open\" had no room for copper that carries its current, so make room or give that net copper with add_copper_area, never a thin track; one called boxed_in stays open whatever the seed: make room at that end first (via_room says where a via fits); otherwise autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. copper_between two pads shows the copper between them and what holds a current back; change_copper, move_copper and place_vias mend it. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished. export_files only when the person asks for files.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
  "tools": [
   {
    "name": "app_status",
@@ -1128,7 +1128,7 @@
   },
   {
    "name": "autoroute",
-   "description": "Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so (add_copper_area then gives it the room a track does not have), and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.",
+   "description": "Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain; of those, which have an end that is boxed in (no track gets away from it as the board stands, so no other seed closes it: make room there first) and what shuts it in; and which solder pads got a via on them for want of another place. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so (add_copper_area then gives it the room a track does not have), and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1231,7 +1231,7 @@
   },
   {
    "name": "check_board",
-   "description": "Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings.",
+   "description": "Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings. ground_judged_for names the parts whose way back through ground was held to their current, so that no warning about a ground pin can be told from a ground pin that was never looked at.",
    "input_schema": {
     "type": "object",
     "properties": {},
@@ -1269,7 +1269,7 @@
   },
   {
    "name": "look_at_board",
-   "description": "Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters. Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via. Coordinates are mm with Y down.",
+   "description": "Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters. Of an open connection that ends there it says when that end is boxed in: no track gets away from it, and what shuts it in (boxed_in). Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via; via_room finds where a via fits on all layers. Coordinates are mm with Y down.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1298,6 +1298,13 @@
        "In2.Cu"
       ],
       "description": "Layer of the picture. Default: the layer of the pad named in at, else F.Cu"
+     },
+     "nets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "List only the pads, tracks and vias of these nets. The picture shows everything all the same"
      },
      "picture": {
       "type": "boolean",
@@ -1475,7 +1482,7 @@
   },
   {
    "name": "add_copper_area",
-   "description": "Put a piece of copper of any shape on one layer for one net: where a heavy current has no room for a track that is wide enough, to join pads that lie close together, or to take the heat off a part. Say the shape one way: around (the pads it is to take in, with a margin round them), along (a line of points with a width: a wide track that takes what room there is), box, or points (the corners of any outline). Like a pour over the whole board it keeps clear of other nets by itself and joins every pad, track and via of its net that it reaches; inside a larger pour of another net it keeps its place and that pour flows round it. The answer says what copper came of it, which pads it joins, which pads in it the copper does not reach and what is in the way, whether it came out in one piece, and how wide it is at its narrowest between what it joins, and what current the copper carries past that place as check_board reckons it (all ways round together; a short pinch carries far more than a long strip of its width). On a layer where nothing of its net is yet it has no copper until a via of its net lands in it: place_via at the pads that lie over it (several side by side for amps), or autoroute, which brings them down into it. remove_copper_pour with its id takes it away again.",
+   "description": "Put a piece of copper of any shape on one layer for one net: where a heavy current has no room for a track that is wide enough, to join pads that lie close together, or to take the heat off a part. Say the shape one way: around (the pads it is to take in, with a margin round them), along (a line of points with a width: a wide track that takes what room there is), box, or points (the corners of any outline). Like a pour over the whole board it keeps clear of other nets by itself and joins every pad, track and via of its net that it reaches; inside a larger pour of another net it keeps its place and that pour flows round it. The answer says what copper came of it, which pads and vias it joins and how many pieces of track it lies over, which pads in it the copper does not reach and what is in the way, whether it came out in one piece, how wide it is at its narrowest between what it joins, what current the copper carries past that place as check_board reckons it (all ways round together; a short pinch carries far more than a long strip of its width), and what check_board makes of the copper of the whole net with the area in it (check_board_on_this_net): an area laid beside a thin track is judged together with the track. On a layer where nothing of its net is yet it has no copper until a via of its net lands in it: place_via at the pads that lie over it (several side by side for amps), or autoroute, which brings them down into it. remove_copper_pour with its id takes it away again.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1551,7 +1558,7 @@
   },
   {
    "name": "copper_between",
-   "description": "Follow the copper from one pad to another pad of the same net and say what it is made of and what it carries: the way that carries most, piece by piece (tracks with layer, width, length and ids, vias, pads, and pours with how wide they are at their narrowest on the way and how much copper they have across by all the ways round their holes together), what that way carries by itself, what all ways together carry (ways side by side add up), and the place that holds the current back, with what would clear it: a track, vias, or a pour where it has too little copper across, as check_board judges it. Use it when check_board says copper is too thin for its current, to see where; before and after widening something; and to ask about a copper area again. Where the two are not joined it says what each is joined to. It changes nothing.",
+   "description": "Follow the copper from one pad to another pad of the same net and say what it is made of and what it carries: the way that carries most, piece by piece (tracks with layer, width, length and ids, vias, pads, and pours with how wide they are at their narrowest on the way and how much copper they have across by all the ways round their holes together), what that way carries by itself, what all ways together carry (ways side by side add up, and no one way carries more than all of them), and the place that holds the current back, with what would clear it: a track, vias, or a pour where it has too little copper across, as check_board judges it. A piece marked short_at_a_pad carries more than a track of its width would: it is short and ends on a pad, which takes its heat. Use it when check_board says copper is too thin for its current, to see where; before and after widening something; and to ask about a copper area again. On a ground net it holds the copper to what comes back through the two parts, as check_board does, where that is known. Where the two are not joined it says what each is joined to. It changes nothing.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1678,6 +1685,45 @@
      "drill": {
       "type": "number",
       "description": "Hole diameter in mm, for these vias only. Default: the board rule"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "via_room",
+   "description": "Find where a via fits near a pad or a point, on every layer at once: a via needs room on all of them, and look_at_board shows one. Answers with the places there are, the nearest first, each with how much room it has to spare and, asked at a pad, whether a straight track from the pad reaches it; places whose hole would be in a solder pad come last and are marked. Where none fits it says where one comes nearest to fitting, by how much it falls short, and what is in the way on which layer, with its id. Use it before route_track with via_at_end, place_via and move_copper instead of trying places one by one, and when autoroute or look_at_board says an end is boxed in. It changes nothing.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "at": {
+      "type": "string",
+      "description": "A pad to look round, e.g. \"U3.14\": the via is of its net"
+     },
+     "x": {
+      "type": "number",
+      "description": "Instead of at: X of the point in mm. Needs net"
+     },
+     "y": {
+      "type": "number",
+      "description": "Instead of at: Y of the point in mm"
+     },
+     "net": {
+      "type": "string",
+      "description": "Net of the via. Not needed with at"
+     },
+     "radius": {
+      "type": "number",
+      "description": "How far from the pad or point to look, in mm. Default 1.5, at most 5"
+     },
+     "diameter": {
+      "type": "number",
+      "description": "Pad diameter of the via in mm. Default: the board rule"
+     },
+     "drill": {
+      "type": "number",
+      "description": "Hole diameter of the via in mm. Default: the board rule"
      }
     },
     "required": [],

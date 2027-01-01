@@ -39,7 +39,7 @@ import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trac
 import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
 import { planeLayers, pointInFill, unfedFills, zoneFills } from '../core/zones';
-import { currentParts, groundParts, LEEWAY, thinTracks, trackWidthOf } from '../core/heat';
+import { currentParts, groundParts, idlePads, LEEWAY, thinTracks, trackWidthOf } from '../core/heat';
 import { copperOf, neckAmps, RISE, trackAmps, viaAmps, widthForCurrent, widthOn } from '../core/ampacity';
 import { pourGraph } from '../core/section';
 import { carried, netCopper, type Place, withPourWidths } from '../core/flow';
@@ -501,6 +501,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     trunks.set(c.net, { amps: c.amps, pads });
   }
   const isTerminal = (net: string, label: string): boolean => !!trunks.get(net)?.pads.has(label);
+  /** Pads that carry none of their net's current for certain, as `net|label`. */
+  const idle = idlePads(project);
   /**
    * A trunk goes before the signals where it needs more room than one of them: more than one via, or more
    * than twice the ordinary width. A lighter one (an ampere on a small board) is laid by the same rules but
@@ -1259,9 +1261,21 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       result.failed.push({ net: r.net, from: r.from, to: r.to });
     };
 
-    // A width set by the person always holds.
-    const heavy = !need && rank > 0 && heavyNets.has(r.net) && rules.netWidths?.[r.net] === undefined && !slim.has(key);
-    const w = need || heavy ? trunkWidth(r.net) : widthOf(r.net);
+    // A pad that takes none of its net's current (a pin that measures, a boot capacitor, a test point), with
+    // nothing on it yet and nothing else to be joined through it: the copper to it needs no width, whatever the
+    // net's current asks for or was set for it. (Laid at the width of the supply, such links took the room under
+    // the chips they lead to.)
+    const lone = (label: string): boolean => {
+      if (!idle.has(`${r.net}|${label}`)) return false;
+      const pad = mine.find((q) => q.kind === 'pad' && q.label === label);
+      if (!pad) return false;
+      const k = conn.cluster.get(pad.key);
+      return mine.every((q) => q.label === label || conn.cluster.get(q.key) !== k) && conn.ratsnest.filter((q) => q.from === label || q.to === label).length <= 1;
+    };
+    const thin = !need && (lone(r.from) || lone(r.to));
+    // A width set by the person always holds where current goes.
+    const heavy = !need && !thin && rank > 0 && heavyNets.has(r.net) && rules.netWidths?.[r.net] === undefined && !slim.has(key);
+    const w = thin ? Math.min(widthOf(r.net), rules.trackWidth) : need || heavy ? trunkWidth(r.net) : widthOf(r.net);
     const owner = owners.get(w)!;
     // Pads of the net too narrow for a track of its width: the end of a sense line on a supply net, a
     // small resistor, the pin of a chip. The track may narrow on its way to them instead of failing.

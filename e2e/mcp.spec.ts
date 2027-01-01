@@ -291,6 +291,20 @@ test('says when a strip of copper is too thin for its current, in the board chec
     expect(back).toHaveLength(1);
     expect(back[0]).toMatch(/^GND: up to 5 A come back through J\d\.2, and the copper between it and J\d\.2 is good for about 1\.4 A: a track only 0\.30 mm wide\. Make it about 1\.85 mm wide, or use a copper pour/);
     await expect(app.locator('.check-row.warning', { hasText: 'GND: up to 5 A come back through' })).toHaveCount(1);
+
+    // Whose way back was judged is said with the answer of the check.
+    expect((await ask<{ ground_judged_for: string[] }>('check_board')).ground_judged_for).toEqual(['J1: 5 A', 'J2: 5 A']);
+    // Room for a via, found on every layer at once: the place the tool names takes the via.
+    const room = await ask<{ net: string; fits: { at: [number, number]; to_spare_mm: number }[] }>('via_room', { x: away('J1')[0], y: away('J1')[1], net: 'GND', radius: 1 });
+    expect(room.net).toBe('GND');
+    expect(room.fits.length).toBeGreaterThan(0);
+    expect(room.fits[0].to_spare_mm).toBeGreaterThanOrEqual(0);
+    await ask('place_via', { x: room.fits[0].at[0], y: room.fits[0].at[1], net: 'GND' });
+    // A via of the other net does not fit on that track, and the answer says what is in the way.
+    const none = await ask<{ fits: unknown[]; none: { in_the_way: string }; says: string }>('via_room', { x: away('J1')[0], y: away('J1')[1], net: '+5V', radius: 0.2 });
+    expect(none.fits).toEqual([]);
+    expect(none.none.in_the_way).toMatch(/^a (track|via) of GND/);
+    expect(none.says).toMatch(/^No via of [\d./]+ fits within 0\.2 mm\./);
   } finally {
     mcp.close();
   }
