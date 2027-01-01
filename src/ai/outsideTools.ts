@@ -39,7 +39,7 @@ export const SERVER_TOOLS = ['app_status', 'use_project'];
  */
 export const OUTSIDE_INSTRUCTIONS = `Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).
 
-Start with app_status, then get_design, and reuse what is already there.
+Start with app_status, then get_design, and reuse what is already there. get_net reads one net by itself.
 
 Schematic
 - Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.

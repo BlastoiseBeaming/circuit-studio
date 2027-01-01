@@ -11,6 +11,7 @@ import { rectOutline } from '../core/geom';
 import { newProject } from '../core/project';
 import { doc } from '../core/store';
 import { findSymbol } from '../library';
+import { stepDown } from '../examples/supplies';
 import { describeCall, executeTool, newToolContext, TOOLS, type ToolContext } from './tools';
 
 let ctx: ToolContext;
@@ -186,6 +187,108 @@ describe('what the check held the ground to', () => {
     const r = await call<Judged>('check_board');
     expect(r.ground_judged_for).toBeUndefined();
     expect(r.ground_judged_means).toBeUndefined();
+  });
+});
+
+describe('one net read by itself', () => {
+  interface Net {
+    net: string; stated_current_a?: number; width_of_new_tracks_mm: number; width_was_set?: boolean;
+    pads: { pad: string; value: string; at: number[]; on: string }[]; current_goes_through?: string[]; and_may_go_to?: string[];
+    current_comes_back_through?: string[]; take_none_of_it?: string[];
+    copper: { tracks: number; by_layer_and_width: { layer: string; width_mm: number; pieces: number; length_mm: number }[]; vias: number; pours: unknown[] };
+    open_connections: string[];
+  }
+
+  it('says its pads, who carries its current, its copper and what of it is open', async () => {
+    const before = doc.get();
+    const r = await call<Net>('get_net', { net: 'RAIL' });
+    expect(doc.get()).toBe(before);
+    expect(r).toMatchObject({ net: 'RAIL', stated_current_a: 3 });
+    expect(r.width_was_set).toBeUndefined();
+    expect(r.width_of_new_tracks_mm).toBeGreaterThan(0.5);
+    expect(r.pads.map((q) => q.pad).sort()).toEqual(['J1.1', 'J2.1', 'U1.5']);
+    expect(r.pads.find((q) => q.pad === 'U1.5')).toMatchObject({ value: 'U1', on: 'F.Cu' });
+    expect(r.pads.find((q) => q.pad === 'J1.1')!.on).toBe('all layers');
+    // Two connectors carry it between them; the chip is a place it may go to.
+    expect(r.current_goes_through).toEqual(['J1 (pin 1): 3 A', 'J2 (pin 1): 3 A']);
+    expect(r.and_may_go_to).toEqual(['U1 (pin 5)']);
+    expect(r.current_comes_back_through).toBeUndefined();
+    expect(r.take_none_of_it).toBeUndefined();
+    // Three pieces of 0.2 mm on the front, and their length.
+    const laid = before.board.tracks.filter((t) => t.net === 'RAIL');
+    expect(r.copper).toEqual({ tracks: 3, by_layer_and_width: [{ layer: 'F.Cu', width_mm: 0.2, pieces: 3, length_mm: Math.round(laid.reduce((a, t) => a + Math.hypot(t.x2 - t.x1, t.y2 - t.y1), 0) * 100) / 100 }], vias: 0, pours: [] });
+    expect(r.open_connections).toEqual([]);
+    expect(describeCall('get_net', { net: 'RAIL' })).toBe('Reading the net RAIL');
+    expect(describeCall('get_net', { pad: 'U1.5' })).toBe('Reading the net of U1.5');
+  });
+
+  it('is found by a pad that is on it, and says for ground what comes back', async () => {
+    expect((await call<Net>('get_net', { pad: 'U1.5' })).net).toBe('RAIL');
+    const gnd = await call<Net>('get_net', { pad: 'J1.2' });
+    expect(gnd.net).toBe('GND');
+    expect(gnd.stated_current_a).toBeUndefined();
+    expect(gnd.current_comes_back_through).toEqual(['J1 (J1.2): 3 A', 'J2 (J2.2): 3 A']);
+    expect(gnd.current_goes_through).toBeUndefined();
+    // Nothing joins the ground pads yet.
+    expect(gnd.copper.tracks).toBe(0);
+    expect(gnd.open_connections).toHaveLength(2);
+    expect(gnd.open_connections[0]).toMatch(/^\S+ at \([\d.]+, [\d.]+\) to \S+ at \([\d.]+, [\d.]+\)$/);
+    // A width that was set is said to be set; a pin said to measure takes none of the current.
+    await call('set_net_width', { nets: ['RAIL'], width: 0.7 });
+    await call('set_pin_use', { pins: ['U1.5'], use: 'sense' });
+    const now = await call<Net>('get_net', { net: 'RAIL' });
+    expect(now).toMatchObject({ width_of_new_tracks_mm: 0.7, width_was_set: true, take_none_of_it: ['U1.5'] });
+    expect(now.and_may_go_to).toBeUndefined();
+  });
+
+  it('tells the copper of one net from the rest: by layer and width, its own vias, pours and pads', async () => {
+    doc.update((d) => {
+      const [a] = [copperItems(d).find((i) => i.label === 'J2.1')!];
+      d.board.tracks.push(
+        { id: 'wide', net: 'RAIL', layer: 'F.Cu', width: 0.5, x1: a.x, y1: a.y, x2: a.x, y2: a.y + 4 },
+        { id: 'back', net: 'RAIL', layer: 'B.Cu', width: 0.2, x1: a.x, y1: a.y + 4, x2: a.x + 8, y2: a.y + 4 },
+      );
+      d.board.vias.push({ id: 'own', net: 'RAIL', x: a.x, y: a.y + 4, dia: 0.6, drill: 0.3 }, { id: 'theirs', net: 'OTHER', x: 30, y: 25, dia: 0.6, drill: 0.3 });
+    });
+    await call('add_copper_pour', { net: 'GND', layer: 'B.Cu' });
+    const laid = doc.get().board.tracks.filter((t) => t.net === 'RAIL' && t.width === 0.2 && t.layer === 'F.Cu');
+    const r = await call<Net>('get_net', { net: 'RAIL' });
+    // The longest first: three pieces of 0.2 mm on the front, then the back, then the short wide piece.
+    expect(r.copper.by_layer_and_width).toEqual([
+      { layer: 'F.Cu', width_mm: 0.2, pieces: 3, length_mm: Math.round(laid.reduce((s, t) => s + Math.hypot(t.x2 - t.x1, t.y2 - t.y1), 0) * 100) / 100 },
+      { layer: 'B.Cu', width_mm: 0.2, pieces: 1, length_mm: 8 },
+      { layer: 'F.Cu', width_mm: 0.5, pieces: 1, length_mm: 4 },
+    ]);
+    expect(r.copper).toMatchObject({ tracks: 5, vias: 1, pours: [] });
+    const gnd = await call<Net>('get_net', { net: 'GND' });
+    expect(gnd.copper.pours).toHaveLength(1);
+    expect(JSON.stringify(gnd.copper.pours[0])).toMatch(/B\.Cu/);
+    expect(gnd.copper).toMatchObject({ tracks: 0, vias: 0 });
+    // A pin that takes none of its net's current is named under its own net alone.
+    await call('set_pin_use', { pins: ['U1.5'], use: 'sense' });
+    expect((await call<Net>('get_net', { net: 'GND' })).take_none_of_it).toBeUndefined();
+    expect((await call<Net>('get_net', { net: 'RAIL' })).take_none_of_it).toEqual(['U1.5']);
+  });
+
+  it('says of a figure that it is the most it can be, as check_board does', async () => {
+    // A converter from 5 V to 3.3 V at 2 A whose input is called after what it is for: the share of the time its
+    // ground pin carries the coil's current is not known, and the whole of it is taken.
+    const named = JSON.parse(JSON.stringify(produce(stepDown(), (d) => { d.board.rules.netCurrents = { VBUCK: 2 }; })).replaceAll('"+5V"', '"VIN_RAW"')) as Project;
+    open(named);
+    expect((await call<{ ground_judged_for?: string[] }>('check_board')).ground_judged_for).toContain('U1: 2 A at most');
+    expect((await call<Net>('get_net', { net: 'GND' })).current_comes_back_through).toContain('U1 (U1.2): 2 A at most');
+    open(produce(stepDown(), (d) => { d.board.rules.netCurrents = { VBUCK: 2 }; }));
+    expect((await call<Net>('get_net', { net: 'GND' })).current_comes_back_through!.filter((q) => / at most$/.test(q))).toEqual([]);
+  });
+
+  it('refuses what is no net and no pad', async () => {
+    expect(await fails('get_net', {})).toBe('Give net (its name), or pad (a pad on it).');
+    expect(await fails('get_net', { net: 'NOPE' })).toMatch(/No pad and no copper on the board is on net "NOPE"/);
+    expect(await fails('get_net', { pad: 'U9.1' })).toMatch(/There is no pad U9\.1 on the board/);
+    expect(await fails('get_net', { pad: 'U1.5', net: 'GND' })).toBe('U1.5 is on RAIL, not on GND.');
+    expect(await fails('get_net', { pad: 'U1.1' })).toBe('U1.1 is not connected to anything in the schematic: it is on no net.');
+    // A net that has copper and no pad any more is read all the same.
+    expect((await call<Net>('get_net', { net: 'OTHER' })).copper.tracks).toBe(1);
   });
 });
 

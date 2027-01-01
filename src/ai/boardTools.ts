@@ -15,7 +15,7 @@ import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { findFootprint, findSymbol } from '../library';
 import { isGroundNetName } from '../core/build';
-import { amount, groundParts, schematicHeat } from '../core/heat';
+import { amount, currentParts, groundParts, idlePads, schematicHeat, trackWidthOf } from '../core/heat';
 import { acceptWarnings, bringBack, warningName } from '../core/accept';
 import { copperOf } from '../core/ampacity';
 import { keepoutAreas } from '../core/keepout';
@@ -42,6 +42,11 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: 'get_board',
     description: 'Read the PCB: outline and size, design rules, every part with its position, rotation, side and the box it occupies, which parts are still parked off the board, copper pours, net track widths and the number of unrouted connections. Board coordinates are millimetres with X to the right and Y DOWN; a rectangular board has its top-left corner at 0,0.',
     input_schema: obj({}),
+  },
+  {
+    name: 'get_net',
+    description: 'Read one net of the board: its pads (with the value of their part, place and layer), which of them its current goes through for certain and which take none of it, its stated current and the width of new tracks, the copper laid for it (tracks by layer and width with their length, vias, pours), and the connections of it that are still open. Far shorter than get_design and get_board when one net or one pin is in question: give the net, or a pad to ask about the net it is on.',
+    input_schema: obj({ net: str('Name of the net'), pad: str('Instead of net: a pad on it, e.g. "U3.14"') }),
   },
   {
     name: 'set_board_outline',
@@ -148,7 +153,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'autoroute',
-    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain; of those, which have an end that is boxed in (no track gets away from it as the board stands, so no other seed closes it: make room there first) and what shuts it in; and which solder pads got a via on them for want of another place. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so (add_copper_area then gives it the room a track does not have), and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
+    description: 'Route the unrouted connections on the board automatically. It respects the clearance rules and leaves any connection it cannot route cleanly. Place the parts and add the copper pours first: parts still parked beside the outline cannot be routed. Returns how many connections were routed and which remain; of those, which have an end that is boxed in (no track gets away from it as the board stands, so no other seed closes it: make room there first) and what shuts it in; and which solder pads got a via on them for want of another place. Where a current is stated for a net (set_net_current), the parts it goes through are joined first, by copper that carries it: full width, vias enough side by side, narrow only right at a pad. One that could only be made too thin is left open and says so (add_copper_area then gives it the room a track does not have), and the ground pads of those parts get vias of their own into the ground pour. With again it takes the tracks off first (all, or those of the given nets) and routes afresh, and the board keeps the new routing only if that leaves fewer connections open than before: otherwise it stays exactly as it was, so trying again never makes a board worse, and the answer still says which connections that routing left open and which of their ends were boxed in: an end that is open in every try wants room made, not another seed. The same board with the same seed comes out the same every time, unless the answer says the clock stopped it. A large board can take a few minutes.',
     input_schema: obj({
       nets: { type: 'array', items: { type: 'string' }, description: 'Route only these nets (optional)' },
       again: { type: 'boolean', description: 'Take the existing tracks and vias off and route afresh; kept only if fewer connections stay open than now' },
@@ -291,6 +296,65 @@ export const boardHandlers: Record<string, Handler> = {
       parked_off_board: parkedParts(p),
       unrouted_connections: analyzeConnectivity(p).ratsnest.length,
       note: 'Parked parts sit to the right of the outline until place_part or auto_place puts them on the board.',
+    };
+  },
+
+  get_net(input) {
+    const p = doc.get();
+    needParts(p);
+    const { rules } = p.board;
+    const items = copperItems(p);
+    let net = typeof input.net === 'string' ? input.net.trim() : '';
+    const padName = typeof input.pad === 'string' ? input.pad.trim() : '';
+    if (padName) {
+      const pad = items.find((it) => it.kind === 'pad' && it.label === padName);
+      if (!pad) throw new ToolError(`There is no pad ${padName} on the board. Pads are named REF.NUMBER, e.g. U1.5.`);
+      if (!pad.net) throw new ToolError(`${padName} is not connected to anything in the schematic: it is on no net.`);
+      if (net && net !== pad.net) throw new ToolError(`${padName} is on ${pad.net}, not on ${net}.`);
+      net = pad.net;
+    }
+    if (!net) throw new ToolError('Give net (its name), or pad (a pad on it).');
+    const own = items.filter((it) => it.net === net);
+    if (!own.length) throw new ToolError(`No pad and no copper on the board is on net "${net}". Check the name with get_design, or run update_board.`);
+    const MOST = 80;
+    const mm2 = (v: number): number => Math.round(v * 100) / 100, um = (v: number): number => Math.round(v * 1000) / 1000;
+    const pads = own.filter((it) => it.kind === 'pad'), values = new Map(p.board.components.map((c) => [c.ref, c.value]));
+    const refOf = (label: string): string => label.slice(0, label.lastIndexOf('.'));
+    // Who carries its current, as the board check has it: on a supply the parts it goes through, on ground those it comes back through.
+    const through = currentParts(p, items).find((q) => q.net === net), back = groundParts(p, items).find((q) => q.net === net);
+    const none = [...idlePads(p, items)].filter((k) => k.startsWith(`${net}|`)).map((k) => k.slice(net.length + 1));
+    const tracks = p.board.tracks.filter((t) => t.net === net), vias = p.board.vias.filter((v) => v.net === net);
+    const runs = new Map<string, { layer: CopperLayer; width_mm: number; pieces: number; length: number }>();
+    for (const t of tracks) {
+      const key = `${t.layer}|${t.width}`, had = runs.get(key) ?? { layer: t.layer, width_mm: mm2(t.width), pieces: 0, length: 0 };
+      had.pieces++;
+      had.length += Math.hypot(t.x2 - t.x1, t.y2 - t.y1);
+      runs.set(key, had);
+    }
+    const fills = zoneFills(p);
+    const open = analyzeConnectivity(p, items).ratsnest.filter((r) => r.net === net);
+    const amps = rules.netCurrents?.[net];
+    return {
+      net,
+      ...(amps ? { stated_current_a: amps } : {}),
+      width_of_new_tracks_mm: mm2(trackWidthOf(rules, net)),
+      ...(rules.netWidths?.[net] !== undefined ? { width_was_set: true } : {}),
+      pads: pads.slice(0, MOST).map((it) => ({ pad: it.label, value: values.get(refOf(it.label)) ?? '', at: [um(it.x), um(it.y)], on: it.layers.length > 1 ? 'all layers' : it.layers[0] })),
+      ...(pads.length > MOST ? { pads_in_all: pads.length } : {}),
+      ...(through ? {
+        current_goes_through: through.parts.filter((q) => q.sure).map((q) => `${q.ref} (pin ${q.pins.join(', ')}): ${amount(q.amps)}`),
+        ...(through.parts.some((q) => !q.sure) ? { and_may_go_to: through.parts.filter((q) => !q.sure).map((q) => `${q.ref} (pin ${q.pins.join(', ')})`) } : {}),
+      } : {}),
+      ...(back ? { current_comes_back_through: back.parts.map((q) => `${q.ref.replace(/\+/g, ', ')} (${q.pins.join(', ')}): ${amount(q.amps)}${q.atMost ? ' at most' : ''}`) } : {}),
+      ...(none.length ? { take_none_of_it: none.slice(0, MOST) } : {}),
+      copper: {
+        tracks: tracks.length,
+        by_layer_and_width: [...runs.values()].sort((a, b) => b.length - a.length).map((q) => ({ layer: q.layer, width_mm: q.width_mm, pieces: q.pieces, length_mm: mm2(q.length) })),
+        vias: vias.length,
+        pours: p.board.zones.filter((z) => !z.keepout && z.net === net).map((z) => pourLine(p, z, fills)),
+      },
+      open_connections: open.slice(0, 40).map((r) => `${r.from} at (${um(r.x1)}, ${um(r.y1)}) to ${r.to} at (${um(r.x2)}, ${um(r.y2)})`),
+      ...(open.length > 40 ? { open_in_all: open.length } : {}),
     };
   },
 
@@ -652,10 +716,19 @@ export const boardHandlers: Record<string, Handler> = {
     const next: Project = { ...start, board: { ...start.board, tracks: [...start.board.tracks, ...r.tracks], vias: [...start.board.vias, ...r.vias] } };
     const after = analyzeConnectivity(next), open = after.ratsnest.length;
     const clock = r.byClock ? { stopped_by_the_clock: 'The router ran out of time, so another run may come out differently; what it had by then is what is reported.' } : {};
+    // Why what is left is left: an end that no track gets away from stays open whatever the order of the
+    // connections, and is the first thing to know about it. (The line from one end to the other says nothing of it.)
+    const left = after.ratsnest.filter((q) => !nets.length || nets.includes(q.net)).slice(0, BOXED_ASKED);
+    const boxed = [...new Set(left.flatMap((q) => whyOpen(next, after.items, q, { usePlanes, cluster: after.cluster })))];
     if (again && open >= was) {
+      // What the routing that was not kept left open, and which of those ends were shut in: a pin that is open in
+      // every try is open for a reason that no other order mends.
       return {
-        kept: 'the board as it was', open_connections: was, the_new_routing_left_open: open, ...clock,
-        hint: 'Another seed takes the connections in another order. To finish single connections by hand: look_at_board at one end, then route_track and place_via.',
+        kept: 'the board as it was', open_connections: was, the_new_routing_left_open: open,
+        it_left_open: r.failed.slice(0, 40).map(openLine),
+        ...(boxed.length ? { of_those_boxed_in: boxed.map((q) => q.split(' is boxed in')[0]) } : {}),
+        ...clock,
+        hint: 'Another seed takes the connections in another order, which does not help an end that is open in every try. To finish single connections by hand: look_at_board at one end, then route_track and place_via.',
       };
     }
     if (again || r.tracks.length || r.vias.length) {
@@ -664,16 +737,13 @@ export const boardHandlers: Record<string, Handler> = {
         d.board.vias = next.board.vias;
       });
     }
-    // Why what is left is left: an end that no track gets away from stays open whatever the order of the
-    // connections, and is the first thing to know about it. (The line from one end to the other says nothing of it.)
-    const left = after.ratsnest.filter((q) => !nets.length || nets.includes(q.net)).slice(0, BOXED_ASKED);
-    const boxed = [...new Set(left.flatMap((q) => whyOpen(next, after.items, q, { usePlanes, cluster: after.cluster })))];
     // Vias the router could only put on a solder pad: the check warns of each, and one routing is better than another by them.
     const made = new Set(r.vias.map((v) => v.id)), onPads = [...new Set(viasInPads(after.items).filter((q) => made.has(q.via.id)).map((q) => q.pad.label))];
     return {
       routed_connections: r.routed, vias_added: r.vias.length,
-      ...(again ? { kept: 'the new routing', open_connections_before: was } : {}),
-      open_connections: open,
+      ...(again ? { kept: 'the new routing' } : {}),
+      // Both of the whole board, whichever nets were asked for: what was laid need not be what the count fell by.
+      open_connections_before: was, open_connections: open,
       still_unrouted: r.failed.slice(0, 40).map(openLine),
       ...(boxed.length ? { boxed_in: boxed, boxed_in_means: 'These ends stay open whatever seed is tried: no track gets away from them as the board stands. Make room there first (via_room says where a via fits and what it lacks), then autoroute the net again.' } : {}),
       ...(onPads.length ? { vias_on_solder_pads: onPads.slice(0, 30), vias_on_solder_pads_means: 'The router found no other place for these vias. check_board warns of each; move_copper takes one off its pad where via_room finds room.' } : {}),

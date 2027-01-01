@@ -799,6 +799,7 @@ export function describeCall(name: string, input: unknown): string {
     case 'simulate': return i.frequency ? 'Simulating the circuit by frequency' : 'Simulating the circuit';
     case 'update_board': return 'Updating the board from the schematic';
     case 'get_board': return 'Reading the board';
+    case 'get_net': return `Reading the net ${i.net ?? (i.pad ? `of ${i.pad}` : '')}`;
     case 'set_board_outline': return `Setting the board outline (${i.shape ?? ''})`;
     case 'place_part': return `Placing ${i.ref ?? 'a part'}${i.edge ? ` on the ${i.edge} edge` : ''}`;
     case 'auto_place': return 'Placing the parts on the board';

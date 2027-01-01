@@ -43,13 +43,14 @@ export interface ViaFit {
  * of them, the room a drill needs from every other hole, the edge clearance from the edge of the board and
  * from unplated holes, and stays out of copper-free areas.
  */
-export function viaRoomIn(project: Project, items: CopperItem[], net: string, box: { x1: number; y1: number; x2: number; y2: number }, size: { dia: number; drill: number }): (x: number, y: number) => ViaFit {
+export function viaRoomIn(project: Project, items: CopperItem[], net: string, box: { x1: number; y1: number; x2: number; y2: number }, size: { dia: number; drill: number }, moving?: string): (x: number, y: number) => ViaFit {
   const { board } = project, { rules } = board;
   const r = size.dia / 2, hole = size.drill / 2;
   const far = r + Math.max(rules.clearance, rules.edgeClearance, rules.minHoleGap) + 1;
   const inBox = (b: { x1: number; y1: number; x2: number; y2: number }): boolean => b.x1 <= box.x2 + far && b.x2 >= box.x1 - far && b.y1 <= box.y2 + far && b.y2 >= box.y1 - far;
   const foreign = items.filter((it) => it.net !== net && inBox(it.bbox));
-  const holes = boardHoles(project).filter((h) => inBox(h.bbox));
+  // `moving`: a via that is to be moved to the place asked about. Its own hole is not in its way.
+  const holes = boardHoles(project).filter((h) => h.id !== moving && inBox(h.bbox));
   const { outline, cutouts } = boardPolygons(board);
   const bare = keepoutAreas(project);
   return (x, y) => {
@@ -114,14 +115,15 @@ const IN_PADS = 2;
 
 /**
  * Where a via of a net fits within `reach` of a point, the nearest first (those whose hole would be in a solder
- * pad of the net after the others: they are the last resort), and where it comes nearest to fitting when it
- * fits nowhere. Looked for every 0.05 mm (every 0.1 mm beyond 2 mm of reach), and a place that
+ * pad of the net after the others: they are the last resort), where it comes nearest to fitting when it
+ * fits nowhere, and what room it has at the point itself. `moving` is the id of a via that is to be moved
+ * there: it is not in its own way. Looked for every 0.05 mm (every 0.1 mm beyond 2 mm of reach), and a place that
  * is short of room by less than a step is moved off what is in its way and asked again: on a crowded board the
  * places there are have hundredths of a millimetre to spare.
  */
-export function viaSites(project: Project, items: CopperItem[], net: string, cx: number, cy: number, reach: number, size: { dia: number; drill: number }, most = 12): { sites: ViaSite[]; nearest: NearMiss | null } {
+export function viaSites(project: Project, items: CopperItem[], net: string, cx: number, cy: number, reach: number, size: { dia: number; drill: number }, most = 12, moving?: string): { sites: ViaSite[]; nearest: NearMiss | null; there: ViaFit } {
   const step = reach <= 2 ? 0.05 : 0.1, n = Math.ceil(reach / step);
-  const fit = viaRoomIn(project, items, net, { x1: cx - reach, y1: cy - reach, x2: cx + reach, y2: cy + reach }, size);
+  const fit = viaRoomIn(project, items, net, { x1: cx - reach, y1: cy - reach, x2: cx + reach, y2: cy + reach }, size, moving);
   const um = (v: number): number => Math.round(v * 1000) / 1000;
   const found: { x: number; y: number; far: number; slack: number }[] = [];
   let nearest: NearMiss | null = null;
@@ -153,7 +155,8 @@ export function viaSites(project: Project, items: CopperItem[], net: string, cx:
     into.push({ x: q.x, y: q.y, far: q.far, spare: q.slack, ...(pad ? { inPad: pad } : {}) });
   }
   sites.push(...inPads);
-  return { sites, nearest: sites.length ? null : nearest };
+  // `there`: the very point asked about, whatever fits round it.
+  return { sites, nearest: sites.length ? null : nearest, there: fit(cx, cy) };
 }
 
 /** What was found out about the way from a piece of copper into the board. */

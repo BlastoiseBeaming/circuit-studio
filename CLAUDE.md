@@ -50,7 +50,10 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   AI-placed parts are made the same way.
 - Diodes and LEDs: pin / pad 1 is the **cathode** (KiCad convention).
 - Switching regulators are found by `findSwitchers` in `src/core/switcher.ts` (by connections, not part
-  numbers). Placer, router, rule check and schematic arranger all go by it: teach it, not each of them.
+  numbers). Placer, router, rule check and schematic arranger all go by it: teach it, not each of them. Which pads
+  of a chip carry a net's current is `powerPads` there, by pin names: the pins called VIN, VOUT or PGND where there
+  are such, else every pin that is no input (enable, mode, sync, power-good; a pin of two uses, "EN/UVLO", is one
+  by either name).
 - Voltages are read from net names (`src/core/volts.ts`); currents are stated per net in `rules.netCurrents`. Width of
   new tracks: `trackWidthOf` in `src/core/heat.ts`, never `rules.netWidths` directly.
 - Simulation (`src/sim`): `planSimulation(project)` works everything out from the schematic as plain data (which part
@@ -116,7 +119,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   once (`viaRoomIn`, `viaSites`: the tests the rule check makes of finished copper, asked of a point), and whether a
   track gets away from the end of an open connection at all (`wayOut`, `whyOpen`: spread out over every place a track
   of the ordinary width fits, changing layer where a via does, as far as 2.5 mm). The tool `via_room`, the router's
-  answer (`boxed_in`) and `look_at_board` go through it: nobody tries places for a via one by one.
+  answer (`boxed_in`), `look_at_board` and `place_vias` (where nothing is free right beside a pad) go through it:
+  nobody tries places for a via one by one. `moving` names a via that is to be moved: it is not in its own way.
 - Board states an assistant saves (`save_board` / `restore_board`; `src/ai/boardStates.ts`, rules tested without a
   browser; `browserStates.ts` is the browser side): kept in the browser beside the project, under the vault's project
   id, in a database of their own (`circuit-studio-board-states`), as the conversations are; `core/browserRecords.ts`
@@ -158,7 +162,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   corner on its rim, so that each edge across is a place where the copper could be cut; `wide` is the width of a
   track for `amps` on that layer). A narrow place carries what a track there would, by the same two rules: its share
   of `amps` by its width (as much as it has of the wide width), or, where that is more, what its shortness lets
-  through (`neckAmps`, counted in widths from the nearest wide copper or pad, `MOUTH` more for opening out). So a
+  through (`neckAmps`, counted in widths from the nearest wide copper, pad, or track that carries `amps` by itself,
+  `MOUTH` more for opening out). So a
   long strip is judged as a thin track is, and a pinch, the spokes of a pad or the gaps in a row of vias are not
   mistaken for one. All ways round add up, as for tracks. `throughPour` is what one piece carries by itself. The
   check, the router's judgement of a trunk and the tools (`copper_between`, `add_copper_area`) all go through it:
@@ -187,6 +192,9 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   their own into the ground pour, as many as carry it. A pad that takes none of the current (`idlePads`), with
   nothing on it yet and nothing else to be joined through it, is joined at the ordinary width whatever the net's
   current or width (`lone`): at the width of the supply such links took the room under the chips they lead to.
+  And what branches off such a net to a pad the current does not go through (the supply pin of a chip, a small
+  capacitor) is no wider than twice that pad and no thinner than the ordinary width (`branch`), whether the
+  net's width follows from its current or was set; the copper between a regulator's own power parts is no branch.
   Each is judged as laid by `flow.ts`, as the check judges it (with the pours looked into: arriving in a pour
   means in its wide copper, or anywhere in it where it has none), and when a round's queue is empty the check
   itself (`thinTracks`) looks at what stands (`audit`); where that names a pour, the connections that ended in it
@@ -240,7 +248,7 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2027-01-01. `npm test`: 1498 passing,
+Working and verified (unit tests + checked in the browser), as of 2027-01-01. `npm test`: 1512 passing,
 `npm run test:ui`: 43 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
@@ -464,7 +472,7 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
 
 MCP server (2026-12-23, asked for by the user: "to use it here too"):
 - `.mcp.json` registers `circuit-studio` for Claude Code sessions in this folder (the desktop app's Code tab reads
-  it too); tools show up as `mcp__circuit-studio__<name>`. 58 tools: the assistant's 54 and `app_status`,
+  it too); tools show up as `mcp__circuit-studio__<name>`. 59 tools: the assistant's 55 and `app_status`,
   `use_project`, `new_project`, `show_view`. The instructions it sends are `OUTSIDE_INSTRUCTIONS` (Claude Code shows
   the first 4096 characters; a test keeps them shorter).
 - It works on the project in an open tab, live, and stays in the tab it was first used in (the one used last at that
@@ -1154,7 +1162,7 @@ A trial by a fresh assistant, and what it led to (2027-01-01; the user: "Start t
   It got ten mistakes of its own, two not noticed: one condition went, and one was made the same whichever way
   round two things are taken. In the end 121, all noticed but one: that the second thing at a via may get to the
   very pad the first one is (no test board has copper that leads back to it).
-- Not checked: a second trial with the fixes in; the assistant inside the app; the user's open project.
+- Not checked: the assistant inside the app; the user's open project. (A second trial followed: next section.)
 - Limits. An end counts as boxed in only within 2.5 mm of it, for a track of the ordinary width, looked at every
   0.05 mm: one that gets out of its corner and is stopped further on is said to have a way out, and the answer says
   nothing of it. `via_room` looks no further than 5 mm; a pour is no obstacle to it (pours give way), and it says
@@ -1164,6 +1172,79 @@ A trial by a fresh assistant, and what it led to (2027-01-01; the user: "Start t
   the voltages in the net names would clear. A via the router had to put on a solder pad is said, not moved.
   `look_at_board` still lists pieces of track in no order (`copper_between` gives runs). A warning that only a
   moved part clears can be left or accepted, and nothing in between.
+
+A second trial, and what it led to (2027-01-01; the user: "Start the second trial", then "Start the fixes"):
+- How: the same board and the same brief as the first, the rig as it is in the repository, another fresh assistant.
+  447 open connections to none in 41 minutes and 89 calls (the first: an hour and 106), 3 placements refused where
+  it had been 8, and the three ends that were boxed in closed in 5 calls with what `boxed_in` named. No error, one
+  warning left that only a moved part clears, one accepted. Its points were checked against the rig's record.
+- What got in its way, most important first, and what was done about each:
+  1. The check said nothing of two ground pads that `copper_between` called too thin, and `copper_between` said
+     "check_board says so". The cause was in `powerPads` (`switcher.ts`): "PG" stood for a power-good pin and so
+     threw out every pin called PGND, and the loop of each converter that has one was closed through its quiet
+     ground or a mode pin tied to ground. The ground check, the router's ground vias, the hot-loop warning and the
+     placer all went by the wrong pad. Now PGND is what it says (see Conventions). With the right pad the
+     step-up/down test supply came out with its coil against one switch pin and 6.5 mm from the other in half the
+     arrangements: the two ties of a coil between two pins now cost more than as much again with distance
+     (`Tie.even` in `autoplace.ts`), which gives 4.1 and 3.9 mm. `copper_between` says whether the check warns
+     about the net as well, and why it may not (it judges between the pads a current goes through for certain).
+  2. The same gap was good for 1.1 A as an area and for 5.1 A as a thinner track. What cools the end of a narrow
+     place of a pour was a pad or wide pour, and the end of a trunk is neither: now a track that carries the
+     current in question by itself does too (`cools` in `withPourWidths`).
+  3. Six vias on solder pads took 25 calls. `via_room` takes `moving` (the via is not in its own way; without a
+     place it looks round where the via stands, for a via of its size) and says what stands at the very point
+     asked about (`at_the_point`). `move_copper` joins a via moved up to 1.5 mm to where it stood by a short piece
+     on each layer where the tracks that end on it cannot come along (a long one swings into something for a move
+     of a tenth), and says whether the hole is clear of the solder pads then (`hole`).
+  4. `place_vias` with `beside` found no room where `via_room` listed eight places: it looked along sixteen rays
+     and kept off the solder of every pad, those of its own net included. Where nothing is free right beside the
+     pad it now takes what `viaSites` finds up to 1.2 mm beyond it: between the pads of one net in a row, say, the
+     via on both and its hole between them, each with a straight track from the pad.
+  5. A routing that is not kept said nothing: it now lists what it left open and which of those ends were boxed
+     in (`it_left_open`, `of_those_boxed_in`), so that nobody tries a third seed for a pin that is open in each.
+  6. There was no way to ask about one net but to read the whole design and the whole board: `get_net` (its pads
+     with place and layer, who carries its current and who takes none, its copper by layer and width, its pours,
+     what of it is open; by name or by a pad on it).
+  7. The router laid what branches off a heavy net to the pin of a chip at the width of the net. Now: see
+     Conventions (`branch`).
+  Small: an area names the pads it joins through a track that runs from them into it (`joins_by_a_track`: at a
+  pin between close neighbours the copper stops short of the pad, which read as an area that joined nothing);
+  `autoroute` gives the open count before as well as after, of the whole board; `copper_between`'s description
+  says which pieces are not on the way.
+- Measured on a backup copy of that board routed from nothing (before / now): 9 / 9 open, 3778 / 3535 tracks,
+  442 / 387 vias, the work 136 000 / 133 000, no error and no warning about a current either way, 10 / 8 vias on
+  solder pads, 674 / 482 mm of track at 1.85 mm. Two hot-loop warnings where it was one: with the right ground
+  pad a second capacitor shows as too far off, which is so (the parts were not moved). Four of the six power
+  ground pads of the converters get no via of their own: they lie in rows, and the router's ground vias still
+  look beside one pad only. On the copies as routed before (read only): the board as its owner finished it has
+  that second hot-loop warning and nothing else new; the first trial's routing now gets the warning about its
+  converter's ground pad (good for 2.1 A of up to 5) that the second trial's assistant had found by hand; the
+  second trial's routing, where it had mended that, gets none. The check asked again takes 0.50 to 0.61 s there,
+  as before. The small RP2040 board, 16 arrangements counted by work: the same tracks and vias arrangement for
+  arrangement, with no current stated (16 complete) and with 1 A on its two supplies (14).
+- Checked: the pins (`switcher.test.ts`), the placer (`switcherLayout.test.ts`), the area at the end of a trunk
+  and the pads joined through a track (`areaTools.test.ts`), the tools (`copperTools.test.ts`, `checkTools.test.ts`,
+  `routeTools.test.ts`), the branches (`routeCurrent.test.ts`), and through the real MCP server and page
+  (`e2e/mcp.spec.ts`: a via found room for as one to be moved, moved, its hole clear; the point asked about; one
+  net read). Deliberate mistakes: of the first 89, 9 were not noticed. Five are noticed by four new tests (nothing
+  had held a pin whose name ends like a supply and begins like an input, a pair of pads the check is silent about
+  while it warns of another net, another hole of the via's own net beside one that is to be moved, a trunk that
+  starts at a small pad). Two were code that changed nothing and went: a stricter reading of "ON" than the one
+  that was there, and a quick test of the joining piece with a message that could never be shown. With the small
+  points added, 93 in the end, all noticed (one only after an area in two pieces got its test) but two that are
+  left in as they are: that only a coil between two pins of its chip is tied evenly (tied so, every test supply
+  passes as well, but the others were measured as they are), and that the copper between a regulator's own power
+  parts is no branch (it is widened afterwards wherever there is room, so no test board tells). Writing the list
+  took out four conditions that others already imply, and the tests written for it changed the branch rule
+  twice: held to its pad only where nothing hangs behind it, a small pin with a capacitor behind it kept the
+  full width both ways; and held back where the net's width was set by hand, it did nothing at all on the real
+  board, whose widths are all set (674 mm of 1.85 mm track stayed 673).
+- Not checked: a third trial with these fixes in; the assistant inside the app; the user's open project.
+- Limits. A branch is held to twice its pad by the widths the router has maps for: on a board whose widths are
+  thin, ordinary and wide it comes out at the ordinary width. The router's own ground vias do not use the new
+  places between pads (only `place_vias` does). A via is joined by a short piece only when moved by itself, no
+  further than 1.5 mm, and the piece is straight. `get_net` lists the first 80 pads of a net. The hot-loop
+  warning is about where parts stand: with the parts fixed it can be left or accepted, as before.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
@@ -1197,7 +1278,7 @@ or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
 - Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" and the
-  limits of "A trial by a fresh assistant" above
+  limits of "A trial by a fresh assistant" and "A second trial" above
 - The current check and the router's trunks: their limits under "The current check", "The router, taught where
   the current goes", "The current check, taught what a pour carries" and "The way back through ground" above;
   what is left of the assistant's second list is named at the end of the first

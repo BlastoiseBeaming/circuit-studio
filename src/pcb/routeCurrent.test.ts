@@ -1002,6 +1002,105 @@ describe('a pad that takes none of the net\'s current', () => {
     expect(onPad(p, r, 'TP1.1').length).toBeGreaterThan(0);
   });
 
+  it('is no wider than twice the pad where it is a branch off a known current to a small pad', () => {
+    // The pin of a chip, 0.3 mm wide, below the line from the connector to the fuse: nothing says what it takes, and
+    // its lead cannot take 5 A. Twice its width is 0.6 mm; of the widths the router has (thin, ordinary, half the
+    // trunk, the trunk) the widest below that is the ordinary one.
+    const p = supply(2, (put) => put('U5', 15, 10, 'VBUS', { w: 0.3, h: 0.8 }));
+    const r = autoroute(p);
+    const q = apply(p, r);
+    const widest = (x: AutorouteResult): number => Math.max(...aside(x).map((t) => t.width));
+    expect(r.failed).toEqual([]);
+    expect(errors(q)).toEqual([]);
+    expect(joined(q, 'U5.1', 'J1.1')).toBe(true);
+    expect(widest(r)).toBe(p.board.rules.trackWidth);
+    expect(said(q, 'track-current')).toEqual([]);
+    // A pad of half a millimetre takes a branch of one: half the width of the trunk is the widest below that.
+    const half = autoroute(supply(2, (put) => put('U5', 15, 10, 'VBUS', { w: 0.5, h: 0.8 })));
+    expect(half.failed).toEqual([]);
+    expect(widest(half)).toBeGreaterThan(0.8);
+    expect(widest(half)).toBeLessThanOrEqual(1);
+    // A pad of a millimetre takes a branch of two, which is the width of the net.
+    const full = autoroute(supply(2, (put) => put('U5', 15, 10, 'VBUS', { w: 1, h: 1 })));
+    expect(widest(full)).toBe(1.85);
+    // A small pad with a larger one behind it, which is joined through it: both pieces go by the small one, the
+    // narrower of the two pads the piece between them ends on.
+    const two = supply(2, (put) => {
+      put('U5', 14, 10, 'VBUS', { w: 0.3, h: 0.8 });
+      put('C9', 16.5, 10, 'VBUS', { w: 1, h: 1 });
+    });
+    const pair = autoroute(two);
+    expect(pair.failed).toEqual([]);
+    expect(joined(apply(two, pair), 'C9.1', 'F1.1')).toBe(true);
+    expect(aside(pair).length).toBeGreaterThan(1);
+    expect(Math.max(...aside(pair).filter((t) => t.width < 1.85).map((t) => t.width))).toBeLessThanOrEqual(0.3 + 1e-9);
+    expect(aside(pair).filter((t) => t.width >= 1.85)).toEqual([]);
+    // What branches off at a pad the current goes through is held to the other pad alone: a fuse with narrow
+    // pads and a capacitor of a millimetre beside it.
+    const narrow = board(30, 12, 2, (put, d) => {
+      put('J1', 5, 6, 'VBUS', { w: 2, h: 2 });
+      put('F1', 25, 6, 'VBUS', { w: 0.4, h: 2 });
+      put('C9', 25, 10.5, 'VBUS', { w: 1, h: 1 });
+      d.board.rules.netCurrents = { VBUS: 5 };
+    });
+    const beside = autoroute(narrow);
+    expect(beside.failed).toEqual([]);
+    expect(Math.max(...beside.tracks.filter((t) => Math.min(t.y1, t.y2) > 7.5).map((t) => t.width))).toBe(1.85);
+    // However small the pad, the branch is of the ordinary width, never thinner.
+    const tiny = autoroute(supply(2, (put) => put('U5', 15, 10, 'VBUS', { w: 0.1, h: 0.8 })));
+    expect(tiny.failed).toEqual([]);
+    expect(widest(tiny)).toBe(p.board.rules.trackWidth);
+    // One connector and two chips: nothing says how the chips share what comes in, so no way of the current is
+    // known, and the pins are joined at the width of the net as before.
+    const chips = board(30, 12, 2, (put, d) => {
+      put('J1', 5, 6, 'VBUS', { w: 2, h: 2 });
+      put('U5', 15, 10, 'VBUS', { w: 0.3, h: 0.8 });
+      put('U6', 22, 10, 'VBUS', { w: 0.3, h: 0.8 });
+      d.board.rules.netCurrents = { VBUS: 5 };
+    });
+    const shared = autoroute(chips);
+    expect(shared.failed).toEqual([]);
+    expect(Math.max(...shared.tracks.map((t) => t.width))).toBe(1.85);
+    // Where no current is stated, nothing says which way it goes: a width set for the net holds all the way.
+    const unknown = supply(2, (put, d) => {
+      put('U5', 15, 10, 'VBUS', { w: 0.3, h: 0.8 });
+      d.board.rules.netCurrents = {};
+      d.board.rules.netWidths = { VBUS: 1.2 };
+    });
+    const plain = autoroute(unknown);
+    expect(plain.failed).toEqual([]);
+    expect(widest(plain)).toBe(1.2);
+    // A width that was set for the net with the current stated was set for the current: the branch to the small
+    // pad is held to the pad all the same (here half the width set is the widest below twice the pad).
+    const set = autoroute(supply(2, (put, d) => {
+      put('U5', 15, 10, 'VBUS', { w: 0.3, h: 0.8 });
+      d.board.rules.netWidths = { VBUS: 1.2 };
+    }));
+    expect(set.failed).toEqual([]);
+    expect(widest(set)).toBeCloseTo(0.6, 6);
+    expect(Math.max(...set.tracks.map((t) => t.width))).toBe(1.2);
+  });
+
+  it('is not what a trunk is, though the connection that closes the trunk ends on a small pad', () => {
+    // An ampere and a half, which is light enough to take its turn by length: the small pad between the two parts is joined
+    // to the connector first, by a branch, and then the fuse to what stands. That second piece carries the
+    // current, and is as wide as the current asks whatever pad it starts from.
+    const p = board(30, 12, 2, (put, d) => {
+      put('J1', 5, 6, 'VBUS', { w: 2, h: 2 });
+      put('F1', 25, 6, 'VBUS', { w: 2, h: 2 });
+      put('C9', 10, 6, 'VBUS', { w: 0.1, h: 0.8 });
+      d.board.rules.netCurrents = { VBUS: 1.5 };
+    });
+    const need = trackWidthOf(p.board.rules, 'VBUS');
+    expect(need).toBeGreaterThan(p.board.rules.trackWidth);
+    const r = autoroute(p);
+    expect(r.failed).toEqual([]);
+    const on = r.tracks.filter((t) => Math.min(t.x1, t.x2) > 10.5);
+    expect(on.length).toBeGreaterThan(0);
+    expect(Math.min(...on.map((t) => t.width))).toBe(need);
+    expect(said(apply(p, r), 'track-current')).toEqual([]);
+  });
+
   it('is the boot capacitor of a regulator and its enable pin, which get thin links however much the regulator carries', () => {
     const bare = stepDownDiode();
     const placed = produce(bare, (d) => {

@@ -84,6 +84,8 @@ const SMALL_BYPASS = 1.3, BULK_BYPASS = 0.8;
 const HOT_TIE = 3, MORE_HOT_TIE = 1.2, SMOOTH_TIE = 1;
 /** The inductor at the switch pin of the chip, on the side where the pin points. */
 const SWITCH_TIE = 1.5, SWITCH_LEAD = 1.5;
+/** The distance, mm, at which one of two ties that are to come out alike costs twice what its length says. */
+const EVEN = 4;
 /** Weight of the wire length of the switch node and of the feedback net, where a signal net counts 1. */
 const SWITCH_NET = 3, FEEDBACK_NET = 2;
 /** The feedback parts keep this far from the inductor, mm, at this cost per mm short of it. */
@@ -95,7 +97,11 @@ const snap = (v: number): number => Math.round(v / GRID) * GRID;
  * `lead` the distance is taken from a point that far in front of the target, on the side where a
  * track leaves it: a spot behind the pin looks just as near, but the track has to go round the chip.
  */
-interface Tie { pad: number; part: number; targets: number[]; weight: number; lead?: number }
+interface Tie {
+  pad: number; part: number; targets: number[]; weight: number; lead?: number;
+  /** One of two ties that are to come out alike: far costs more than as much again as near. */
+  even?: boolean;
+}
 
 interface LocalPad { x: number; y: number; net: number }
 
@@ -214,7 +220,9 @@ function assignSwitchers(project: Project, parts: Part[], padNumbers: string[][]
     if (s.diode) join(s.diode, 60);
     join(s.inductor, 50, s.switchNets.map((net) => {
       const on = (ref: string): string[] => Object.entries(parts[index.get(ref)!].c.padNets).filter(([, n]) => n === net).map(([p]) => p);
-      return { ...tie(s.inductor, on(s.inductor)[0], s.chip, on(s.chip), SWITCH_TIE), lead: SWITCH_LEAD };
+      // A coil between two pins of the chip belongs as near the one as the other: with the capacitors at the pins
+      // beside them it used to be put against one pin and a coil's length from the other, as often as not.
+      return { ...tie(s.inductor, on(s.inductor)[0], s.chip, on(s.chip), SWITCH_TIE), lead: SWITCH_LEAD, ...(s.switchNets.length > 1 ? { even: true } : {}) };
     }));
     for (const b of s.boot) join(b, 40);
     if (s.smooth) {
@@ -601,7 +609,7 @@ function attempt(project: Project, opts: AutoplaceOptions, seed: number, deadlin
         }
         near = Math.min(near, Math.abs(x - tx) + Math.abs(y - ty));
       }
-      total += t.weight * near;
+      total += t.weight * (t.even ? near * (1 + near / EVEN) : near);
     }
     return total;
   };

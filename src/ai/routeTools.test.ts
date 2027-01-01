@@ -201,6 +201,17 @@ describe('an end of an open connection that is boxed in', () => {
     expect(r.boxed_in![0]).toMatch(/^R1\.2 is boxed in: /);
     expect(r.boxed_in_means).toMatch(/whatever seed is tried/);
     expect((await call<Look>('look_at_board', { at: 'R1.2' })).boxed_in).toEqual(r.boxed_in);
+    // Routed afresh with another seed it comes out no better and is not kept: the answer still says what that
+    // routing left open and which of those ends were shut in, so that nobody tries a third seed for it.
+    const retry = await call<{ kept: string; the_new_routing_left_open: number; it_left_open: string[]; of_those_boxed_in?: string[]; hint: string }>('autoroute', { nets: ['A'], again: true, seed: 2 });
+    expect(retry.kept).toBe('the board as it was');
+    // (The figure counts the whole board; the list is of the nets that were routed.)
+    expect(retry.it_left_open.length).toBeGreaterThan(0);
+    expect(retry.it_left_open.length).toBeLessThanOrEqual(retry.the_new_routing_left_open);
+    expect(retry.it_left_open.every((q) => q.startsWith('A: '))).toBe(true);
+    expect(retry.it_left_open.some((q) => q.includes('R1.2'))).toBe(true);
+    expect(retry.of_those_boxed_in).toEqual(['R1.2']);
+    expect(retry.hint).toMatch(/does not help an end that is open in every try/);
     // With the back free a via fits, on the pad and nowhere else: the router takes it, and says that it did.
     await call('remove_copper', { ids: ['lid'] });
     expect((await call<Look>('look_at_board', { at: 'R1.2' })).boxed_in).toBeUndefined();

@@ -299,12 +299,30 @@ test('says when a strip of copper is too thin for its current, in the board chec
     expect(room.net).toBe('GND');
     expect(room.fits.length).toBeGreaterThan(0);
     expect(room.fits[0].to_spare_mm).toBeGreaterThanOrEqual(0);
-    await ask('place_via', { x: room.fits[0].at[0], y: room.fits[0].at[1], net: 'GND' });
+    const put = await ask<{ via: string }>('place_via', { x: room.fits[0].at[0], y: room.fits[0].at[1], net: 'GND' });
     // A via of the other net does not fit on that track, and the answer says what is in the way.
-    const none = await ask<{ fits: unknown[]; none: { in_the_way: string }; says: string }>('via_room', { x: away('J1')[0], y: away('J1')[1], net: '+5V', radius: 0.2 });
+    const none = await ask<{ fits: unknown[]; none: { in_the_way: string }; says: string; at_the_point: { in_the_way: string } }>('via_room', { x: away('J1')[0], y: away('J1')[1], net: '+5V', radius: 0.2 });
     expect(none.fits).toEqual([]);
     expect(none.none.in_the_way).toMatch(/^a (track|via) of GND/);
     expect(none.says).toMatch(/^No via of [\d./]+ fits within 0\.2 mm\./);
+    // What stands at the very point that was asked about is said too, and a via that is to be moved is not in
+    // its own way: the tool finds where it may go, and the move says whether its hole is clear of the pads then.
+    expect(none.at_the_point.in_the_way).toMatch(/of GND/);
+    const where = await ask<{ moving: string; net: string; fits: { at: [number, number] }[] }>('via_room', { moving: put.via, radius: 1 });
+    expect(where).toMatchObject({ moving: put.via, net: 'GND' });
+    expect(where.fits[0].at).toEqual(room.fits[0].at);
+    const to = where.fits.find((q) => q.at[0] !== room.fits[0].at[0] || q.at[1] !== room.fits[0].at[1])!;
+    const moved = await ask<{ moved: { via: string }; hole: string }>('move_copper', { id: put.via, x: to.at[0], y: to.at[1] });
+    expect(moved).toMatchObject({ moved: { via: put.via }, hole: 'clear of every solder pad' });
+    // One net read by itself: its pads, who carries its current, its copper and what of it is open.
+    const net = await ask<{ net: string; stated_current_a: number; pads: { pad: string }[]; current_goes_through: string[]; copper: { tracks: number; vias: number }; open_connections: string[] }>('get_net', { pad: 'J1.1' });
+    expect(net).toMatchObject({ net: '+5V', stated_current_a: 5 });
+    expect(net.pads.map((q) => q.pad).sort()).toEqual(['J1.1', 'J2.1']);
+    expect(net.current_goes_through).toEqual(['J1 (pin 1): 5 A', 'J2 (pin 1): 5 A']);
+    const ground = await ask<{ net: string; current_comes_back_through: string[]; copper: { tracks: number; vias: number } }>('get_net', { net: 'GND' });
+    expect(ground.current_comes_back_through).toEqual(['J1 (J1.2): 5 A', 'J2 (J2.2): 5 A']);
+    // (The track from pad to pad was drawn along two points: three pieces.)
+    expect(ground.copper).toMatchObject({ tracks: 3, vias: 1 });
   } finally {
     mcp.close();
   }

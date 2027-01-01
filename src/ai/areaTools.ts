@@ -32,7 +32,7 @@ const NARROW_SHAPES = 60, NARROW_CORNERS = 6000;
 export const AREA_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: 'add_copper_area',
-    description: 'Put a piece of copper of any shape on one layer for one net: where a heavy current has no room for a track that is wide enough, to join pads that lie close together, or to take the heat off a part. Say the shape one way: around (the pads it is to take in, with a margin round them), along (a line of points with a width: a wide track that takes what room there is), box, or points (the corners of any outline). Like a pour over the whole board it keeps clear of other nets by itself and joins every pad, track and via of its net that it reaches; inside a larger pour of another net it keeps its place and that pour flows round it. The answer says what copper came of it, which pads and vias it joins and how many pieces of track it lies over, which pads in it the copper does not reach and what is in the way, whether it came out in one piece, how wide it is at its narrowest between what it joins, what current the copper carries past that place as check_board reckons it (all ways round together; a short pinch carries far more than a long strip of its width), and what check_board makes of the copper of the whole net with the area in it (check_board_on_this_net): an area laid beside a thin track is judged together with the track. On a layer where nothing of its net is yet it has no copper until a via of its net lands in it: place_via at the pads that lie over it (several side by side for amps), or autoroute, which brings them down into it. remove_copper_pour with its id takes it away again.',
+    description: 'Put a piece of copper of any shape on one layer for one net: where a heavy current has no room for a track that is wide enough, to join pads that lie close together, or to take the heat off a part. Say the shape one way: around (the pads it is to take in, with a margin round them), along (a line of points with a width: a wide track that takes what room there is), box, or points (the corners of any outline). Like a pour over the whole board it keeps clear of other nets by itself and joins every pad, track and via of its net that it reaches; inside a larger pour of another net it keeps its place and that pour flows round it. The answer says what copper came of it, which pads and vias it joins (and which pads through a track that runs from them into it: the copper stops short of a pin between close neighbours) and how many pieces of track it lies over, which pads in it the copper does not reach and what is in the way, whether it came out in one piece, how wide it is at its narrowest between what it joins, what current the copper carries past that place as check_board reckons it (all ways round together; a short pinch carries far more than a long strip of its width), and what check_board makes of the copper of the whole net with the area in it (check_board_on_this_net): an area laid beside a thin track is judged together with the track. On a layer where nothing of its net is yet it has no copper until a via of its net lands in it: place_via at the pads that lie over it (several side by side for amps), or autoroute, which brings them down into it. remove_copper_pour with its id takes it away again.',
     input_schema: obj({
       net: str('Net the copper belongs to, e.g. "+5V"'),
       layer: { ...LAYER, description: 'Copper layer. Not needed with around when the pads named are surface-mount pads on one side' },
@@ -82,11 +82,19 @@ export function areaReport(p: Project, z: Zone): Record<string, unknown> {
   const inOutline = (it: CopperItem): boolean => pointInPoly(it.x, it.y, z.pts);
 
   // Piece by piece, the largest first: the pads and vias of the net that sit in its copper.
+  // And the pads such a track leads to from inside the copper, though their own middle is not in it: at a pin
+  // of a fine-pitch chip the copper keeps clear of the neighbours and stops short of the pad, and the track
+  // that runs from the pad into it is what joins the two. (That used to read as an area that joined nothing.)
   const pieces = fill
-    .map((region, k) => ({ region, k, mm2: copperOf([region]), held: own.filter((it) => here(it) && pointInFill(fill, it.x, it.y) === k), tracks: tracks.filter((it) => ends(it).some(([x, y]) => pointInFill(fill, x, y) === k)).length }))
+    .map((region, k) => {
+      const held = own.filter((it) => here(it) && pointInFill(fill, it.x, it.y) === k);
+      const inIt = tracks.filter((it) => ends(it).some(([x, y]) => pointInFill(fill, x, y) === k));
+      const led = own.filter((it) => it.kind === 'pad' && here(it) && !held.includes(it) && inIt.some((t) => primGap(it.prim, t.prim) <= 0.005));
+      return { region, k, mm2: copperOf([region]), held, tracks: inIt.length, led };
+    })
     .sort((a, b) => b.mm2 - a.mm2);
   const padsOf = (held: CopperItem[]): string[] => unique(held.filter((it) => it.kind === 'pad').map(name));
-  const joined = pieces.flatMap((q) => q.held);
+  const joined = pieces.flatMap((q) => [...q.held, ...q.led]);
 
   // Pads of the net on this layer that the outline takes in and the copper does not get to, with the nearest thing in the way.
   const foreign = items.filter((it) => it.net !== z.net && here(it));
@@ -150,8 +158,9 @@ export function areaReport(p: Project, z: Zone): Record<string, unknown> {
   // What the board check makes of the net's copper now, all of it: the area may be a way beside tracks, and what
   // it carries by itself is then not what decides. (Nothing comes of asking where no current is known.)
   const said = fill.length ? thinTracks(p, items, z.net) : [];
-  const inIt = (q: { held: CopperItem[]; tracks: number }): Record<string, unknown> => ({
+  const inIt = (q: { held: CopperItem[]; tracks: number; led: CopperItem[] }): Record<string, unknown> => ({
     joins: few(padsOf(q.held)),
+    ...(q.led.length ? { joins_by_a_track: few(padsOf(q.led)) } : {}),
     ...(q.held.some((it) => it.kind === 'via') ? { vias_in_it: q.held.filter((it) => it.kind === 'via').length } : {}),
     ...(q.tracks ? { tracks_in_it: q.tracks } : {}),
   });

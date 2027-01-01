@@ -114,13 +114,19 @@ export function findSwitchers(project: Project, given?: readonly CircuitPart[]):
   }
   const nameOf = (ref: string, pad: string): string => names.get(ref)?.get(pad) ?? '';
   const padsOn = (ref: string, net: string): string[] => Object.entries(byRef.get(ref)!.padNets).filter(([, n]) => n === net).map(([p]) => p);
-  /** Pads on a net that carry its current, leaving out inputs that are merely tied to it (enable, mode). */
+  /**
+   * Pads on a net that carry its current, leaving out inputs that are merely tied to it (enable, mode). A pin of
+   * two uses ("EN/UVLO", "DITH/SYNC") is such an input by either of them. "PG" is a power-good pin only where
+   * ground does not follow: a pin called PGND is the very pad the current comes back by, and it used to be thrown
+   * out here, so that the loop of every chip that has one was closed through its quiet ground or its mode pin.
+   */
   const powerPads = (ref: string, net: string): string[] => {
     const all = padsOn(ref, net);
-    const no = /^[~/]?(N?EN\b|EN\d|ENA|ENABLE|N?SHDN|SHUTDOWN|RUN|ON\/?|MODE|SYNC|PG|PGOOD|SS|FREQ|FB|VOS|SENSE)/i;
-    const strong = all.filter((p) => /(P?V?IN\d*|VREG_VIN|P?VOUT\d*|PGND\w*)$/i.test(nameOf(ref, p)) && !no.test(nameOf(ref, p)));
+    const no = /^[~/]?(N?EN\b|EN\d|ENA|ENABLE|N?SHDN|SHUTDOWN|RUN|ON|MODE|SYNC|PG(?!ND)|SS|FREQ|FB|VOS|SENSE)/i;
+    const control = (p: string): boolean => nameOf(ref, p).split('/').some((part) => no.test(part));
+    const strong = all.filter((p) => /(P?V?IN\d*|VREG_VIN|P?VOUT\d*|PGND\w*)$/i.test(nameOf(ref, p)) && !control(p));
     if (strong.length) return strong;
-    const rest = all.filter((p) => !no.test(nameOf(ref, p)));
+    const rest = all.filter((p) => !control(p));
     return rest.length ? rest : all;
   };
 

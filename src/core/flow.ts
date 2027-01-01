@@ -213,7 +213,8 @@ const ROUND = 8;
  * benefit of that: the places side by side warm each other). Or, where that is more, by how far it is
  * from copper that takes its heat (`neckAmps`): a short pinch between two wide parts, the spokes of a pad
  * and the copper between two pads close together carry far more than a long strip of their width, as a
- * short piece of track that ends on a pad does.
+ * short piece of track that ends on a pad does. What takes the heat is the wide parts of the pour, the pads
+ * in it, and the tracks in it that carry `amps` by themselves.
  *
  * The place that stood for the piece stays, joined to the body of the pour, its largest part; the parts and
  * narrow places come after the places there were, and say which pour they are of as it does.
@@ -301,7 +302,12 @@ export function withPourWidths(project: Project, g: NetCopper, amps: number, nea
     const found = held.map(() => false);
     for (const { inside, out } of parts) {
       const stands = spotsOf.map((list) => list.flatMap(([x, y]) => inside.reach(x, y)));
-      const far = leads(inside, held.flatMap((j, k) => (all[j].item?.kind === 'pad' ? stands[k] : [])));
+      // What takes the heat of a narrow place at its end: a pad, and a track that carries the current in question
+      // by itself, which is wide copper as much as a wide part of the pour is (a wide track, or a short one that
+      // a pad keeps cool). An area laid from the end of a trunk to a pin used to count as a strip with nothing at
+      // either end, and came out thinner than the thin track it was laid instead of.
+      const cools = (q: Place): boolean => q.item?.kind === 'pad' || (q.item?.kind === 'track' && q.amps >= amps * (1 - 1e-6));
+      const far = leads(inside, held.flatMap((j, k) => (cools(all[j]) ? stands[k] : [])));
       // How long the narrow stretch is that a place lies in: twice as far as its middle is from copper that takes its
       // heat. The places of one stretch are those that hang together without wide copper between them.
       // A stretch that goes on beyond the rim of a window is as long as nobody has looked.

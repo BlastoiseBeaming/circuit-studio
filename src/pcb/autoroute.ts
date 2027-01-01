@@ -1275,7 +1275,18 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const thin = !need && (lone(r.from) || lone(r.to));
     // A width set by the person always holds where current goes.
     const heavy = !need && !thin && rank > 0 && heavyNets.has(r.net) && rules.netWidths?.[r.net] === undefined && !slim.has(key);
-    const w = thin ? Math.min(widthOf(r.net), rules.trackWidth) : need || heavy ? trunkWidth(r.net) : widthOf(r.net);
+    // Where the way of the net's current is known, what branches off it is no wider than twice the pad it ends
+    // on, and no thinner than the ordinary width: the current does not go through that pad, and the pin of a
+    // chip that hangs on a 5 A supply takes what its lead takes. At the width of the supply such branches took
+    // the room the pins beside them needed to get out. (So too where the width was set for the net by hand: it
+    // was set for the current. The copper between a regulator's own power parts is not a branch.)
+    const branch = !need && rank === 0 && trunk
+      ? [r.from, r.to].flatMap((label) => (trunk.pads.has(label) ? [] : mine.find((q) => q.kind === 'pad' && q.label === label) ?? []))
+      : [];
+    const most = branch.length ? Math.max(rules.trackWidth, 2 * Math.min(...branch.map((pad) => padAxis(pad.prim).narrow))) : Infinity;
+    const asked = thin ? Math.min(widthOf(r.net), rules.trackWidth) : need || heavy ? trunkWidth(r.net) : widthOf(r.net);
+    // The widest of the widths there are maps for that is no wider than that (the ordinary width is one of them).
+    const w = asked <= most + 1e-9 ? asked : widths.filter((v) => v <= most + 1e-9).pop()!;
     const owner = owners.get(w)!;
     // Pads of the net too narrow for a track of its width: the end of a sense line on a supply net, a
     // small resistor, the pin of a chip. The track may narrow on its way to them instead of failing.

@@ -50,6 +50,31 @@ describe('finding switching regulators', () => {
     expect(s.hot.map((h) => [h.net, h.at.pads, h.caps[0].ref])).toEqual([['VBAT', ['1'], 'C1'], ['+3V3', ['5'], 'C2']]);
   });
 
+  it('closes the loop through the pin called PGND, not through a quiet ground or a mode pin tied to ground', () => {
+    // The chip has its power ground on pin 3 and another ground on pin 7. "PG" is a power-good pin, and PGND is none.
+    const grounds = (p: Project): string[][] => one(p).hot.map((h) => [h.ground.ref, ...h.ground.pads]);
+    expect(grounds(stepUpDown())).toEqual([['U1', '3'], ['U1', '3']]);
+    const named = (names: Record<string, string>) => produce(stepUpDown(), (d) => {
+      for (const pin of d.symbols.TPS6300X.pins) if (names[pin.number]) pin.name = names[pin.number];
+    });
+    // The other ground is an analog ground, or a pin of two uses that is tied to ground: still the power ground alone.
+    expect(grounds(named({ '7': 'AGND' }))).toEqual([['U1', '3'], ['U1', '3']]);
+    expect(grounds(named({ '7': 'DITH/SYNC' }))).toEqual([['U1', '3'], ['U1', '3']]);
+    expect(grounds(named({ '3': 'PGND1', '7': 'MODE' }))).toEqual([['U1', '3'], ['U1', '3']]);
+    // A name that ends like a supply pin and begins like an input (a sync input) is an input, also where no pin
+    // is called PGND and it is the power pins by name that are looked for.
+    expect(grounds(named({ '7': 'SYNCIN' }))).toEqual([['U1', '3'], ['U1', '3']]);
+    expect(one(named({ '8': 'SYNCIN' })).hot.map((h) => h.at.pads)).toEqual([['1'], ['5']]);
+    // No pin is called PGND: every ground pin that is no control input counts, and one that is such an input does not.
+    expect(grounds(named({ '3': 'GND' }))).toEqual([['U1', '3', '7'], ['U1', '3', '7']]);
+    expect(grounds(named({ '3': 'GND', '7': 'DITH/SYNC' }))).toEqual([['U1', '3'], ['U1', '3']]);
+    expect(grounds(named({ '3': 'GND', '7': 'PG' }))).toEqual([['U1', '3'], ['U1', '3']]);
+    expect(grounds(named({ '3': 'GND', '7': 'PGOOD' }))).toEqual([['U1', '3'], ['U1', '3']]);
+    // An enable pin of two uses on the input is no supply pin either, where no pin is called VIN to settle it.
+    expect(one(named({ '1': 'SUPPLY', '8': 'BIAS' })).hot.map((h) => h.at.pads)).toEqual([['1', '8'], ['5']]);
+    expect(one(named({ '1': 'SUPPLY', '8': 'EN/UVLO' })).hot.map((h) => h.at.pads)).toEqual([['1'], ['5']]);
+  });
+
   it('goes by the pins called VIN and VOUT of such a chip, though a divider hangs on its input', () => {
     // The divider that sets the voltage a chip starts at looks like one that sets its output. Here it hangs on the
     // battery, and the output has none: the output is still the pin called VOUT, and no part is taken for feedback.
