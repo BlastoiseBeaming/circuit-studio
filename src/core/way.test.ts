@@ -2,7 +2,7 @@
 // what lies between two pins.
 import { describe, expect, it } from 'vitest';
 import type { CopperItem } from './board';
-import { bestWay, type NetCopper } from './flow';
+import { bestWay, carried, drawnTogether, type NetCopper } from './flow';
 
 const INF = Infinity;
 /** Copper made up of places that are good for so much each and joined so; a length makes a place a track that long. */
@@ -65,5 +65,49 @@ describe('the best single way through copper', () => {
     expect(bestWay(apart, [], [2])).toBeNull();
     expect(bestWay(apart, [0], [])).toBeNull();
     expect(bestWay(copper([], []), [], [])).toBeNull();
+  });
+});
+
+describe('copper drawn together for questions about no more than so many amperes', () => {
+  // A pad, a wide track, a thin one, a wide one and a pad in a row; beside the thin one a second thin one from
+  // the first wide track to the last, and a spur of wide track that leads nowhere.
+  //   0 pad - 1 wide(5) - 2 thin(1) - 3 wide(5) - 4 pad ;  1 - 5 thin(1.5) - 3 ;  3 - 6 wide(8)
+  /** With every place known by what stands there, as the copper of a board is. */
+  const known = (made: NetCopper): NetCopper => ({ ...made, at: new Map(made.places.map((p, i) => [p.item!, i])) });
+  const c = known(copper([INF, 5, 1, 5, INF, 1.5, 8], [[0, 1], [1, 2], [2, 3], [3, 4], [1, 5], [5, 3], [3, 6]]));
+
+  it('is one place for every run of places that carry that much, and the places that do not as they were', () => {
+    const { copper: small, back } = drawnTogether(c, 3);
+    // The pad and the wide track on either side, the spur with its side, and the two thin ones by themselves.
+    expect(small.places).toHaveLength(4);
+    expect(small.places.map((p) => p.amps).sort()).toEqual([1, 1.5, INF, INF]);
+    const thin = small.places.map((p, i) => ({ p, i })).filter(({ p }) => Number.isFinite(p.amps));
+    // A place that holds a current back stands for itself.
+    expect(thin.map(({ i }) => back[i]).sort()).toEqual([2, 5]);
+    expect(thin.map(({ i }) => c.places[back[i]].amps).sort()).toEqual([1, 1.5]);
+    // Each of them lies between the two runs, once.
+    for (const { p } of thin) expect([...p.next].sort()).toEqual(small.places.map((q, i) => (Number.isFinite(q.amps) ? -1 : i)).filter((i) => i >= 0).sort());
+    // What stood in the copper is found in what it became.
+    for (const [item, i] of c.at) expect(back[small.at.get(item)!] === i || c.places[i].amps >= 3).toBe(true);
+    expect(small.at.get(c.places[0].item!)).toBe(small.at.get(c.places[1].item!));
+    expect(small.at.get(c.places[4].item!)).toBe(small.at.get(c.places[6].item!));
+    expect(small.at.get(c.places[0].item!)).not.toBe(small.at.get(c.places[4].item!));
+  });
+
+  it('answers as the whole copper does, up to that many amperes', () => {
+    const { copper: small, back } = drawnTogether(c, 3);
+    const at = (i: number): number => small.at.get(c.places[i].item!)!;
+    const whole = carried(c, [0], [4]), drawn = carried(small, [at(0)], [at(4)]);
+    expect(whole.amps).toBe(2.5);
+    expect(drawn.amps).toBe(2.5);
+    expect(drawn.narrow.map((i) => back[i]).sort()).toEqual([...whole.narrow].sort());
+    // Asked about more than it was drawn together for, it would be wrong: the wide track carries 5 A, not any current.
+    const more = known(copper([INF, 5, INF], [[0, 1], [1, 2]]));
+    expect(carried(more, [0], [2]).amps).toBe(5);
+    expect(carried(drawnTogether(more, 3).copper, [0], [0]).amps).toBe(INF);
+    expect(drawnTogether(more, 3).copper.places).toHaveLength(1);
+    expect(drawnTogether(more, 6).copper.places).toHaveLength(3);
+    // Where every place carries less, nothing is drawn together.
+    expect(drawnTogether(c, 100).copper.places.map((p) => p.amps)).toEqual([INF, 5, 1, 5, INF, 1.5, 8].map((a) => (a >= 100 ? INF : a)));
   });
 });

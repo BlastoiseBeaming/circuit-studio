@@ -85,7 +85,7 @@ function ringArea(pts: number[]): number {
   return a / 2;
 }
 
-type Box = [number, number, number, number];
+export type Box = [number, number, number, number];
 
 interface Obstacle {
   net: string;
@@ -540,6 +540,41 @@ export function pointInFill(fill: ZoneFill, x: number, y: number): number {
     if (pointInPoly(x, y, outer) && !holes.some((h) => pointInPoly(x, y, h))) return i;
   }
   return -1;
+}
+
+const ringBoxes = new WeakMap<number[][], Box[]>();
+/**
+ * What of one piece of a fill lies in some boxes (x1, y1, x2, y2), as pieces of its own: each its outline, then
+ * its holes. Boxes that reach into each other are one window, as large as both together. Holes that lie wholly
+ * elsewhere are not looked at, so that a window into a plane costs what the window holds and not what the plane does.
+ */
+export function fillWithin(region: number[][], within: readonly Box[]): number[][][] {
+  let boxes = ringBoxes.get(region);
+  if (!boxes) {
+    boxes = region.map((ring): Box => {
+      let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+      for (let i = 0; i < ring.length; i += 2) {
+        x1 = Math.min(x1, ring[i]);
+        x2 = Math.max(x2, ring[i]);
+        y1 = Math.min(y1, ring[i + 1]);
+        y2 = Math.max(y2, ring[i + 1]);
+      }
+      return [x1, y1, x2, y2];
+    });
+    ringBoxes.set(region, boxes);
+  }
+  const subject: Paths = [];
+  region.forEach((ring, r) => {
+    const b = boxes![r];
+    if (r === 0 || within.some((box) => b[0] <= box[2] && b[2] >= box[0] && b[1] <= box[3] && b[3] >= box[1])) subject.push(toPath(ring));
+  });
+  const c = new ClipperLib.Clipper();
+  c.AddPaths(subject, ClipperLib.PolyType.ptSubject, true);
+  for (const box of within) c.AddPath(rect(Math.round(box[0] * S), Math.round(box[1] * S), Math.round(box[2] * S), Math.round(box[3] * S)), ClipperLib.PolyType.ptClip, true);
+  const tree = new ClipperLib.PolyTree();
+  // Outline and holes as they come, whichever way round they run.
+  c.Execute(ClipperLib.ClipType.ctIntersection, tree, ClipperLib.PolyFillType.pftEvenOdd, ClipperLib.PolyFillType.pftNonZero);
+  return ClipperLib.JS.PolyTreeToExPolygons(tree).map((ex) => [fromPath(ex.outer), ...ex.holes.map(fromPath).filter((h) => h.length >= 6)]).filter((piece) => piece[0].length >= 6);
 }
 
 /** How far beyond itself a shape still counts as touching copper: across the gap that thermal relief opens round a pad. */

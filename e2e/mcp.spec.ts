@@ -228,7 +228,7 @@ test('keeps a board state through a reload, follows the copper between two pads,
   }
 });
 
-test('says when a strip of copper is too thin for its current, in the board check and in the panel, and no longer once it is wider', async ({ app }, info) => {
+test('says when a strip of copper is too thin for its current, in the board check and in the panel, no longer once it is wider, and says it of the way back through ground', async ({ app }, info) => {
   const mcp = new Mcp();
   try {
     const name = `strip ${Date.now()}`;
@@ -279,6 +279,18 @@ test('says when a strip of copper is too thin for its current, in the board chec
     expect(wide.for_its_current).toBe('5 A asks for 1.85 mm of copper on F.Cu: it is that wide everywhere between what it joins.');
     expect((await ask<{ warnings: string[] }>('check_board')).warnings.filter((w) => w.includes('pour on'))).toEqual([]);
     await expect(row).toHaveCount(0);
+
+    // What goes out comes back: ground joined by a thin track, on the far side of the connectors, is said as soon as it is joined.
+    const away = (ref: string): number[] => {
+      const [x, y] = at(`${ref}.2`), [px, py] = at(`${ref}.1`), far = 3 / Math.hypot(x - px, y - py);
+      return [x + (x - px) * far, y + (y - py) * far];
+    };
+    expect((await ask<{ warnings: string[] }>('check_board')).warnings.filter((w) => w.includes('come back'))).toEqual([]);
+    await ask('route_track', { from: 'J1.2', to: 'J2.2', layer: 'B.Cu', points: [...away('J1'), ...away('J2')], width: 0.3 });
+    const back = (await ask<{ warnings: string[] }>('check_board')).warnings.filter((w) => w.includes('come back'));
+    expect(back).toHaveLength(1);
+    expect(back[0]).toMatch(/^GND: up to 5 A come back through J\d\.2, and the copper between it and J\d\.2 is good for about 1\.4 A: a track only 0\.30 mm wide\. Make it about 1\.85 mm wide, or use a copper pour/);
+    await expect(app.locator('.check-row.warning', { hasText: 'GND: up to 5 A come back through' })).toHaveCount(1);
   } finally {
     mcp.close();
   }

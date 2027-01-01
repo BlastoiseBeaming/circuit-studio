@@ -49,6 +49,8 @@ export interface PourGraph {
   reach(x: number, y: number): number[];
   /** The part with the most copper: the body of the pour, which is what "in the pour" means. */
   body: number;
+  /** The places that have a corner where `there` says: those on the rim of a window the piece was cut out by. */
+  touching(there: (x: number, y: number) => boolean): number[];
 }
 
 const dist = (ax: number, ay: number, bx: number, by: number): number => Math.hypot(bx - ax, by - ay);
@@ -64,7 +66,7 @@ const STEP = 0.5;
 /** Edges are turned round no more often than this for one piece. Never reached: what stops it if the turning should not end. */
 const MOST_TURNS = 50_000_000;
 /** How often edges were turned round, and how many pieces were cut up: for tests and for measuring. */
-export const sectionWork = { turns: 0, pieces: 0 };
+export const sectionWork = { turns: 0, pieces: 0, ms: 0, corners: 0 };
 
 const graphs = new WeakMap<number[][], Map<number, PourGraph>>();
 
@@ -78,7 +80,10 @@ export function pourGraph(region: number[][], wide: number): PourGraph {
   if (!known) graphs.set(region, (known = new Map()));
   const have = known.get(wide);
   if (have) return have;
+  const t0 = performance.now();
   const made = build(region, wide);
+  sectionWork.ms += performance.now() - t0;
+  sectionWork.corners += region.reduce((n, ring) => n + ring.length / 2, 0);
   known.set(wide, made);
   return made;
 }
@@ -274,6 +279,8 @@ function build(region: number[][], wide: number): PourGraph {
     places[p].wide = true;
     places[p].long = 0;
   }
+  /** The narrow edges that are places of their own: the place, and its two corners. */
+  const gaps: [number, number, number][] = [];
   const linked = new Set<number>();
   const link = (p: number, q: number): void => {
     const k = p < q ? p * (places.length + inner.length + 1) + q : q * (places.length + inner.length + 1) + p;
@@ -289,6 +296,7 @@ function build(region: number[][], wide: number): PourGraph {
       // A narrow edge is a place of its own between the two it parts.
       places.push({ width: e.width, x: (X(e.a) + X(e.b)) / 2, y: (Y(e.a) + Y(e.b)) / 2, long: 0, wide: false });
       links.push([p, places.length - 1], [places.length - 1, q]);
+      gaps.push([places.length - 1, e.a, e.b]);
     }
   }
   let body = 0;
@@ -335,7 +343,13 @@ function build(region: number[][], wide: number): PourGraph {
   };
   sectionWork.turns += turns;
   sectionWork.pieces++;
-  return { places, links, beside, at, reach, body };
+  const touching = (there: (x: number, y: number) => boolean): number[] => {
+    const found = new Set<number>(), on = (i: number): boolean => there(X(i), Y(i));
+    for (let t = 0; t < T; t++) if (on(tri[3 * t]) || on(tri[3 * t + 1]) || on(tri[3 * t + 2])) found.add(placeOf[t]);
+    for (const [p, a, b] of gaps) if (on(a) || on(b)) found.add(p);
+    return [...found];
+  };
+  return { places, links, beside, at, reach, body, touching };
 }
 
 /** Whether d lies inside the circle through a, b and c, by a margin that keeps four points on one circle from being turned back and forth. */

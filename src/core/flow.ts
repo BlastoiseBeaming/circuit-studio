@@ -6,7 +6,7 @@ import { type CopperItem, candidatePairs, sharesLayer } from './board';
 import { copperOf, isInner, neckAmps, RISE, trackAmps, viaAmps, widthOn } from './ampacity';
 import { type PourGraph, pourGraph } from './section';
 import { primGap, primPointGap } from './shapes';
-import { pointInFill, zoneFills } from './zones';
+import { type Box, fillWithin, planeLayers, pointInFill, zoneFills } from './zones';
 
 export interface Place {
   /** The pad, track or via; null for a piece of a pour. */
@@ -192,6 +192,14 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
   return { net, places, at };
 }
 
+/** What was seen through the windows into a piece of a fill, by the windows and the width that counts as wide. */
+const lookedInto = new WeakMap<number[][], Map<string, { inside: PourGraph; out: number[] }[]>>();
+
+/** A piece of a pour with more corners than this is a plane, or as good as one: see `withPourWidths`. */
+export const BIG_PIECE = 3000;
+/** How far round a pad the copper of such a piece is looked into, mm. */
+const ROUND = 8;
+
 /**
  * The same copper with its pours looked into. A piece of a pour is one place that carries whatever comes,
  * which is true of a plane and not of a strip of fill between two rows of pads. Here a piece that has
@@ -209,20 +217,66 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
  *
  * The place that stood for the piece stays, joined to the body of the pour, its largest part; the parts and
  * narrow places come after the places there were, and say which pour they are of as it does.
+ *
+ * `near` are the pads that are asked about (the parts a current goes through). With them, a piece of more
+ * than `BIG_PIECE` corners, which is the fill of a whole layer, is looked into only round those pads, as far
+ * as `ROUND` mm: what a pad hangs on is there, and cutting up a whole layer takes longer than all the rest of
+ * a board's check. The rest of such a piece carries whatever comes, as it did, and so does all of one that is
+ * a plane inside the board (`planeLayers`); a pad that sits in such a plane, a pin with a hole, is looked round
+ * on no other layer either. Smaller pieces, every copper area among them, are taken apart whole.
  */
-export function withPourWidths(project: Project, g: NetCopper, amps: number): NetCopper {
+export function withPourWidths(project: Project, g: NetCopper, amps: number, near?: readonly CopperItem[]): NetCopper {
   if (!(amps > 0) || !g.places.some((pl) => pl.pour)) return g;
   const { board } = project, fills = zoneFills(project), cu = copperOf(board.rules);
   let places: Place[] | null = null;
+  const big = (region: number[][]): boolean => region.reduce((n, ring) => n + ring.length / 2, 0) > BIG_PIECE;
+  // What sits in a plane inside the board: such a plane is cut by nothing but holes and is taken whole, and a pad
+  // in it has all the copper it needs there. Nobody has to look round it on the other layers.
+  const planes = near ? planeLayers(board) : new Map<string, string>(), inPlane = new Set<number>();
+  for (const pl of planes.size ? g.places : []) {
+    const zone = pl.pour && board.zones.find((z) => z.id === pl.pour!.zone), region = zone && (fills.get(zone.id) ?? [])[pl.pour!.piece];
+    if (zone && region && planes.get(zone.layer) === zone.net && big(region)) for (const k of pl.next) inPlane.add(k);
+  }
   g.places.forEach((pl, i) => {
     if (!pl.pour) return;
     const zone = board.zones.find((z) => z.id === pl.pour!.zone), fill = zone ? fills.get(zone.id) ?? [] : [];
     const region = fill[pl.pour.piece];
     if (!zone || !region) return;
-    const wide = widthOn(board.rules, zone.layer, amps);
-    const inside = pourGraph(region, wide);
-    // One part and nothing narrow in it: it is what it was taken for.
-    if (inside.places.length < 2) return;
+    const wide = widthOn(board.rules, zone.layer, amps), oz = isInner(zone.layer) ? cu.inner : cu.outer;
+    const here = (x: number, y: number): boolean => pointInFill(fill, x, y) === pl.pour!.piece;
+
+    // What is taken apart: the piece whole, or what of it lies in a window round the pads that are asked about.
+    // `out` are the places on the rim of a window, where the copper goes on into the rest of the piece.
+    let parts: { inside: PourGraph; out: number[] | null }[];
+    const windows: Box[] = [];
+    if (near && big(region)) {
+      for (const pad of near) {
+        if (pad.kind !== 'pad' || inPlane.has(g.at.get(pad) ?? -1) || !pad.layers.includes(zone.layer) || !padSpots(pad).some(([x, y]) => here(x, y))) continue;
+        windows.push([pad.bbox.x1 - ROUND, pad.bbox.y1 - ROUND, pad.bbox.x2 + ROUND, pad.bbox.y2 + ROUND]);
+      }
+      // None of them lies in it, or it is a plane, in which no pad is looked round: it is taken whole.
+      if (!windows.length) return;
+      // Remembered for the piece: while a fill stays what it is, the same windows into it show the same.
+      const key = `${wide}|${windows.map((box) => box.join(',')).join(';')}`;
+      let known = lookedInto.get(region);
+      if (!known) lookedInto.set(region, (known = new Map()));
+      let seen = known.get(key);
+      if (!seen) {
+        const onRim = (x: number, y: number): boolean => windows.some((box) => x >= box[0] - 1e-6 && x <= box[2] + 1e-6 && y >= box[1] - 1e-6 && y <= box[3] + 1e-6 && (Math.abs(x - box[0]) < 1e-6 || Math.abs(x - box[2]) < 1e-6 || Math.abs(y - box[1]) < 1e-6 || Math.abs(y - box[3]) < 1e-6));
+        seen = fillWithin(region, windows).map((local) => {
+          const inside = pourGraph(local, wide);
+          return { inside, out: inside.touching(onRim) };
+        });
+        known.set(key, seen);
+      }
+      parts = seen;
+    } else {
+      const inside = pourGraph(region, wide);
+      // One part and nothing narrow in it: it is what it was taken for.
+      if (inside.places.length < 2) return;
+      parts = [{ inside, out: null }];
+    }
+
     places ??= g.places.map((q) => ({ ...q, next: [...q.next] }));
     const all = places;
     const join = (a: number, b: number): void => {
@@ -230,43 +284,59 @@ export function withPourWidths(project: Project, g: NetCopper, amps: number): Ne
       all[a].next.push(b);
       all[b].next.push(a);
     };
-    // What sat in the piece sits in the part of it that it lies in (a track can lie in several, a pad in all it covers).
     const held = all[i].next;
-    const stands = held.map((j): number[] => {
+    all[i].next = [];
+    const inWindow = (x: number, y: number): boolean => windows.some((b) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]);
+    // Where each thing that sat in the piece stands: a track can lie in several places, a pad in all it covers.
+    // Through windows only what lies in one is asked where it stands; `beyond` is what lies outside them all.
+    const beyond = held.map(() => false);
+    const spotsOf = held.map((j, k): [number, number][] => {
       const item = all[j].item;
       if (!item) return [];
-      return (item.kind === 'pad' ? padSpots(item) : spots(item)).filter(([x, y]) => pointInFill(fill, x, y) === pl.pour!.piece).flatMap(([x, y]) => inside.reach(x, y));
+      const list = item.kind === 'pad' ? padSpots(item) : spots(item);
+      if (!windows.length) return list.filter(([x, y]) => here(x, y));
+      beyond[k] = list.some(([x, y]) => !inWindow(x, y));
+      return list.filter(([x, y]) => inWindow(x, y) && here(x, y));
     });
-    const far = leads(inside, held.flatMap((j, k) => (all[j].item?.kind === 'pad' ? stands[k] : [])));
-    const oz = isInner(zone.layer) ? cu.inner : cu.outer;
-    // How long the narrow stretch is that a place lies in: twice as far as its middle is from copper that takes its
-    // heat. The places of one stretch are those that hang together without wide copper between them.
-    const most = new Float64Array(inside.places.length).fill(-1);
-    inside.places.forEach((q, start) => {
-      if (q.wide || most[start] >= 0) return;
-      const run = [start];
-      most[start] = 0;
-      let top = 0;
-      for (let n = 0; n < run.length; n++) {
-        top = Math.max(top, far[run[n]]);
-        for (const k of inside.beside[run[n]]) if (!inside.places[k].wide && most[k] < 0) (most[k] = 0, run.push(k));
-      }
-      for (const k of run) most[k] = top;
-    });
-    // The parts and narrow places of the piece.
-    const own = inside.places.map((q, k) => {
-      const narrow = q.width !== Infinity;
-      all.push({ item: null, amps: narrow ? Math.max((amps / wide) * q.width, neckAmps(1, MOUTH + far[k], RISE, oz)) : Infinity, next: [], pour: pl.pour, ...(narrow ? { neck: { x: q.x, y: q.y, width: q.width, length: 2 * most[k] * q.width } } : {}), ...(q.wide ? { wide: true } : {}) });
-      return all.length - 1;
-    });
-    // The place that stood for the piece stays, joined to the body of it: what could not be found in the copper hangs there.
-    all[i].next = [];
-    join(i, own[inside.body]);
-    for (const [a, b] of inside.links) join(own[a], own[b]);
+    const found = held.map(() => false);
+    for (const { inside, out } of parts) {
+      const stands = spotsOf.map((list) => list.flatMap(([x, y]) => inside.reach(x, y)));
+      const far = leads(inside, held.flatMap((j, k) => (all[j].item?.kind === 'pad' ? stands[k] : [])));
+      // How long the narrow stretch is that a place lies in: twice as far as its middle is from copper that takes its
+      // heat. The places of one stretch are those that hang together without wide copper between them.
+      // A stretch that goes on beyond the rim of a window is as long as nobody has looked.
+      const most = new Float64Array(inside.places.length).fill(-1), onRim = new Set(out ?? []);
+      inside.places.forEach((q, start) => {
+        if (q.wide || most[start] >= 0) return;
+        const run = [start];
+        most[start] = 0;
+        let top = 0;
+        for (let n = 0; n < run.length; n++) {
+          top = onRim.has(run[n]) ? Infinity : Math.max(top, far[run[n]]);
+          for (const k of inside.beside[run[n]]) if (!inside.places[k].wide && most[k] < 0) (most[k] = 0, run.push(k));
+        }
+        for (const k of run) most[k] = top;
+      });
+      // The parts and narrow places.
+      const own = inside.places.map((q, k) => {
+        const narrow = q.width !== Infinity;
+        all.push({ item: null, amps: narrow ? Math.max((amps / wide) * q.width, neckAmps(1, MOUTH + far[k], RISE, oz)) : Infinity, next: [], pour: pl.pour, ...(narrow ? { neck: { x: q.x, y: q.y, width: q.width, length: 2 * most[k] * q.width } } : {}), ...(q.wide ? { wide: true } : {}) });
+        return all.length - 1;
+      });
+      for (const [a, b] of inside.links) join(own[a], own[b]);
+      // The place that stood for the piece stays. Taken apart whole, it is joined to the body: what could not be
+      // found in the copper hangs there. Seen through a window, it is the rest of the piece, beyond the rim.
+      if (out) for (const k of out) join(i, own[k]);
+      else if (inside.places.length) join(i, own[inside.body]);
+      stands.forEach((list, k) => {
+        for (const q of list) join(held[k], own[q]);
+        if (list.length) found[k] = true;
+      });
+    }
     held.forEach((j, k) => {
       all[j].next = all[j].next.filter((q) => q !== i);
-      if (stands[k].length) for (const q of stands[k]) join(j, own[q]);
-      else join(j, i);
+      // In the rest of the piece: what was found nowhere, and what lies beyond the windows, wholly or in part.
+      if (!found[k] || beyond[k]) join(j, i);
     });
   });
   return places ? { net: g.net, places, at: g.at } : g;
@@ -284,6 +354,46 @@ export function throughPour(g: NetCopper, pour: { zone: string; piece: number },
   keep.forEach((k, i) => { if (k) index.set(i, index.size); });
   const places = [...index.keys()].map((i): Place => ({ ...g.places[i], amps: g.places[i].pour ? g.places[i].amps : Infinity, next: g.places[i].next.filter((n) => keep[n]).map((n) => index.get(n)!) }));
   return carried({ net: g.net, places, at: new Map() }, from.map((i) => index.get(i)!), to.map((i) => index.get(i)!)).amps;
+}
+
+/**
+ * The same copper for questions about no more than `enough` amperes: places that carry that much are as good
+ * as any, so every run of them that hangs together is drawn into one place. What is left is the few places
+ * that can hold such a current back, and each answer of `carried` up to `enough` is the one the whole copper
+ * gives (a cut of less than `enough` goes through none of the places that were drawn together). The ground of
+ * a board is thousands of places, nearly all of them one. `back` gives a place of the copper as it was for
+ * each place here: for one that holds a current back, that very place.
+ */
+export function drawnTogether(c: NetCopper, enough: number): { copper: NetCopper; back: number[] } {
+  const n = c.places.length, home = new Int32Array(n).fill(-1), back: number[] = [];
+  for (let start = 0; start < n; start++) {
+    if (home[start] >= 0) continue;
+    const here = back.push(start) - 1;
+    home[start] = here;
+    if (c.places[start].amps < enough) continue;
+    const todo = [start];
+    while (todo.length) {
+      for (const k of c.places[todo.pop()!].next) {
+        if (home[k] >= 0 || c.places[k].amps < enough) continue;
+        home[k] = here;
+        todo.push(k);
+      }
+    }
+  }
+  const places: Place[] = back.map((i) => ({ ...c.places[i], next: [], ...(c.places[i].amps >= enough ? { amps: Infinity } : {}) }));
+  const joined = new Set<number>();
+  c.places.forEach((p, i) => {
+    for (const k of p.next) {
+      const a = home[i], b = home[k];
+      if (a >= b || joined.has(a * back.length + b)) continue;
+      joined.add(a * back.length + b);
+      places[a].next.push(b);
+      places[b].next.push(a);
+    }
+  });
+  const at = new Map<CopperItem, number>();
+  for (const [item, i] of c.at) at.set(item, home[i]);
+  return { copper: { net: c.net, places, at }, back };
 }
 
 export interface Carried {

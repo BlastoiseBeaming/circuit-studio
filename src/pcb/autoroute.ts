@@ -39,7 +39,7 @@ import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trac
 import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
 import { planeLayers, pointInFill, unfedFills, zoneFills } from '../core/zones';
-import { currentParts, LEEWAY, thinTracks, trackWidthOf } from '../core/heat';
+import { currentParts, groundParts, LEEWAY, thinTracks, trackWidthOf } from '../core/heat';
 import { copperOf, neckAmps, RISE, trackAmps, viaAmps, widthForCurrent, widthOn } from '../core/ampacity';
 import { pourGraph } from '../core/section';
 import { carried, netCopper, type Place, withPourWidths } from '../core/flow';
@@ -942,9 +942,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   // lighter parts and of regulators at the end of the round, where they take nobody's place.
   const grounds: GroundWant[] = [], soon = new Set<string>();
   if (!opts.window) {
-    const add = (w: GroundWant, first: boolean): void => {
-      if ((opts.nets && !opts.nets.includes(w.net)) || grounds.some((q) => q.label === w.label)) return;
-      grounds.push(w);
+    const add = (w: GroundWant, first: boolean, more = false): void => {
+      if (opts.nets && !opts.nets.includes(w.net)) return;
+      const have = grounds.find((q) => q.label === w.label);
+      // What a pad was given by rule stands, unless the rule check will ask for more (`more`).
+      if (have && !more) return;
+      if (have) have.count = Math.max(have.count, w.count);
+      else grounds.push(w);
       if (first) soon.add(w.label);
     };
     const most = new Map<string, number>();
@@ -955,6 +959,15 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       const pads = amps ? Object.entries(part.padNets).filter(([, n]) => n && isGroundNetName(n)) : [];
       const each = pads.length ? Math.max(1, Math.ceil(Math.ceil(amps! / viaAmps(rules.viaDrill) - 1e-9) / pads.length)) : 0;
       for (const [n, net] of pads) add({ label: `${part.ref}.${n}`, net, count: each }, heavy(amps!));
+    }
+    // And what the rule check holds the ground to: the pads a current comes back through for certain, those of
+    // the chips that use it up among them, share as many vias as carry it.
+    for (const g of groundParts(project, items)) {
+      for (const q of g.parts) {
+        if (q.amps < GROUND_FROM) continue;
+        const each = Math.max(1, Math.ceil(Math.ceil(q.amps / viaAmps(rules.viaDrill) - 1e-9) / q.pins.length));
+        for (const label of q.pins) add({ label, net: g.net, count: each }, heavy(q.amps), true);
+      }
     }
   }
   const fitsOn = grounds.length ? roomOn(project) : null;
@@ -1852,7 +1865,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       });
       const want = Math.min(brings(sideA), brings(sideB), trackAmps(rules, layers[0], w));
       // With the pours looked into, as the check does: a trunk that comes down into a strip of pour is no better than the strip.
-      const fine2 = poured.has(r.net) ? withPourWidths(nextWork, now2, trunk!.amps) : now2;
+      const fine2 = poured.has(r.net) ? withPourWidths(nextWork, now2, trunk!.amps, nextItems.filter((it) => it.kind === 'pad' && it.net === r.net && trunk!.pads.has(it.label))) : now2;
       // What the smaller side brings has to get from the parts and the pour of the one to those of the other.
       // In a pour is in its wide copper, or anywhere in it where it has none (a strip): whether a strip between two
       // parts carries the current is for the look at the end, which sees the parts.

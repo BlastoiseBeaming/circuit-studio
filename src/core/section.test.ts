@@ -188,6 +188,27 @@ describe('the copper across a piece of a pour', () => {
     expect(odd.at(10.5, 2.5)).toBe(plain.at(10.5, 2.5));
   });
 
+  it('says which places have a corner on a line: those on the rim of a window the piece was cut out by', () => {
+    // Two plates and a neck between them, as if cut off at x = 0 and at x = 14: the plates are on those rims, the neck is not.
+    const dumbbell = [0, 0, 4, 0, 4, 1.5, 10, 1.5, 10, 0, 14, 0, 14, 4, 10, 4, 10, 2.5, 4, 2.5, 4, 4, 0, 4];
+    const g = pourGraph([dumbbell], 3), left = g.at(2, 2), right = g.at(12, 2);
+    const on = g.touching((x) => x < 1e-6);
+    expect(on).toContain(left);
+    expect(on).not.toContain(right);
+    for (const p of on) expect(g.places[p].x).toBeLessThan(4.01);
+    expect(g.touching((x) => Math.abs(x - 14) < 1e-6)).toContain(right);
+    // The places of the neck, triangles and the edges between them, are on neither.
+    const neck = g.places.map((q, i) => ({ q, i })).filter(({ q }) => q.width !== Infinity && q.x > 4.5 && q.x < 9.5).map(({ i }) => i);
+    expect(neck.length).toBeGreaterThan(10);
+    const ends = new Set([...on, ...g.touching((x) => Math.abs(x - 14) < 1e-6)]);
+    expect(neck.some((i) => ends.has(i))).toBe(false);
+    // A narrow edge is found by its own two corners: the gap between two tips that stand on the line y = 4.
+    const tips = pourGraph([[0, 0, 12, 0, 12, 8, 0, 8], [6, 4.25, 5, 6, 6, 7.75, 7, 6], [6, 3.75, 7, 2, 6, 0.25, 5, 2]], 3);
+    const gap = tips.places.findIndex((q) => Math.abs(q.width - 0.5) < 1e-9 && Math.abs(q.x - 6) < 1e-9);
+    expect(tips.touching((x, y) => Math.abs(x - 6) < 1e-9 && Math.abs(y - 4.25) < 1e-9)).toContain(gap);
+    expect(tips.touching(() => false)).toEqual([]);
+  });
+
   it('makes nothing of no shape', () => {
     expect(pourGraph([], 1)).toMatchObject({ places: [], links: [] });
     expect(pourGraph([[0, 0, 1, 1]], 1).at(0.5, 0.5)).toBe(-1);

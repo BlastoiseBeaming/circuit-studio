@@ -137,7 +137,7 @@ export function areaReport(p: Project, z: Zone): Record<string, unknown> {
   // short pinch for more than a long strip of its width.
   let good = Infinity;
   if (narrow) {
-    const copper = withPourWidths(p, netCopper(p, z.net, items), amps), places = (list: CopperItem[]): number[] => list.map((it) => copper.at.get(it)!);
+    const copper = withPourWidths(p, netCopper(p, z.net, items), amps, [...narrow.off, ...narrow.rest]), places = (list: CopperItem[]): number[] => list.map((it) => copper.at.get(it)!);
     good = throughPour(copper, { zone: z.id, piece: narrow.piece }, places(narrow.off), places(narrow.rest));
   }
 

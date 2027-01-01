@@ -668,6 +668,31 @@ describe('the ground pads of parts that carry a current', () => {
     expect(near(p, r, 'U1.2', 1.3).length).toBeLessThanOrEqual(1);
   });
 
+  it('are those of a chip too where the chip is all the current goes to: it comes back through its ground pad', () => {
+    // No fuse: the connector brings 5 A and the chip uses them up. The rule check holds the ground to that, and the
+    // router gives the chip's ground pad the three vias it takes, as it gives the connector's.
+    const p = board(30, 14, 2, (put, d) => {
+      put('J1', 5, 7, ['VBUS', 'GND'], { w: 1, h: 1.5, pitch: 3, rot: 90 });
+      put('U1', 25, 7, ['VBUS', 'GND'], { w: 1, h: 1.5, pitch: 3, rot: 90 });
+      d.board.rules.netCurrents = { VBUS: 5 };
+      d.board.zones.push({ id: 'g', net: 'GND', layer: 'B.Cu', pts: whole(30, 14) });
+    });
+    const r = autoroute(p);
+    expect(r.failed).toEqual([]);
+    expect(r.ungrounded).toBeUndefined();
+    expect(near(p, r, 'J1.2')).toHaveLength(3);
+    expect(near(p, r, 'U1.2')).toHaveLength(3);
+    const done = apply(p, r);
+    expect(errors(done)).toEqual([]);
+    expect(said(done, 'track-current')).toEqual([]);
+    // With one via at the chip the check would speak of the way back.
+    const one = produce(done, (d) => {
+      const pad = copperItems(done).find((i) => i.label === 'U1.2')!, own = d.board.vias.filter((v) => v.net === 'GND' && primPointGap(pad.prim, v.x, v.y) < 1.5).slice(1).map((v) => v.id);
+      d.board.vias = d.board.vias.filter((v) => !own.includes(v.id));
+    });
+    expect(said(one, 'track-current').join(' ')).toMatch(/^GND: up to 5 A come back through U1\.2, and the copper between it and J1\.2 is good for about 1\.9 A/);
+  });
+
   it('are set in their turn only where the part is one whose supply goes first, and at the end of the round otherwise', () => {
     /** Where in the first round the ground vias were set, and where the last connection was laid. */
     const turn = (q: Project): { vias: number; last: number } => {
@@ -689,6 +714,31 @@ describe('the ground pads of parts that carry a current', () => {
     const loaded = turn(produce(supplyBoard, (d) => { d.board.rules.netCurrents = { '+3V3': 3 }; }));
     expect(loaded.vias).toBeGreaterThan(-1);
     expect(loaded.vias).toBeLessThan(loaded.last);
+  });
+
+  it('get more than the rule gives where the rule check will ask for more: a regulator\'s ground pin by its current', () => {
+    // The ground pin of a step-down regulator gets two vias by rule. At 8 A out of it the coil's current goes round
+    // by that pin for 34 % of the time, 4.7 A in effect, which take three: three are set, or the pad is said to be short of them.
+    const bare = stepDown();
+    const placed = produce(bare, (d) => applyPlacement(d, autoplace(bare, { seed: 1 }).placed));
+    expect(Math.ceil((3 * Math.sqrt(1 - 3.3 / 5)) / viaAmps(0.3))).toBe(1);
+    expect(Math.ceil((8 * Math.sqrt(1 - 3.3 / 5)) / viaAmps(0.3))).toBe(3);
+    const routed = (amps: number) => {
+      const p = produce(placed, (d) => { d.board.rules.netCurrents = { '+3V3': amps }; });
+      return { p, r: autoroute(p) };
+    };
+    /** Whether the pad has so many vias of its own after routing, or was said not to have found room for them. */
+    const has = (amps: number, count: number): boolean => {
+      const { p, r } = routed(amps);
+      return (r.ungrounded ?? []).includes('U1.2') || !groundShort(apply(p, r), [{ label: 'U1.2', net: 'GND', count }]).length;
+    };
+    expect(has(3, 2)).toBe(true);
+    expect(has(3, 3)).toBe(false);
+    expect(has(8, 3)).toBe(true);
+    // And no more than that: what the rule gave is not raised by the 5.9 A that go in at the chip's supply pin.
+    expect(has(8, 4)).toBe(false);
+    // One via more than at 3 A, where the current asks for one and the rule's two stand.
+    expect(routed(8).r.groundVias! - routed(3).r.groundVias!).toBe(1);
   });
 
   it('get only as many as lie wholly on such a pad', () => {

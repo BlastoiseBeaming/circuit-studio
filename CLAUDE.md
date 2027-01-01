@@ -150,11 +150,28 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   long strip is judged as a thin track is, and a pinch, the spokes of a pad or the gaps in a row of vias are not
   mistaken for one. All ways round add up, as for tracks. `throughPour` is what one piece carries by itself. The
   check, the router's judgement of a trunk and the tools (`copper_between`, `add_copper_area`) all go through it:
-  none works a pour's width out for itself.
+  none works a pour's width out for itself. They hand it the pads they ask about (`near`): a piece of more than
+  `BIG_PIECE` corners, the fill of a whole layer, is then looked into only within `ROUND` mm of those pads
+  (`fillWithin` in `zones.ts` cuts the windows out; where the copper goes on beyond a window's rim it is the rest
+  of the piece, which carries anything), and a plane inside the board (`planeLayers`) is taken whole, with no
+  look round a pin that sits in it on any other layer. Cutting up every pour of a big board's ground took three
+  times as long as the rest of its check.
+- The way back: what goes out on a supply comes back on ground, and the check judges that copper too
+  (`groundTerminals` in `heat.ts`; `groundParts(project)` for whoever asks from outside). Only what is certain
+  counts: the ground pads of a connector, of a fuse, coil or measuring resistor in the ground's way, of a
+  transistor that switches to ground (its channel pins), of a capacitor that stores energy, of the part where a
+  switching regulator's loop closes (`HotLoop.ground`, with the coil's current for the share of the time it goes
+  that way), and of the chips that are all one part's current goes to, together. Not a regulator, and no chip that
+  has a second supply: it may be handing the first one on. Ground is judged like a supply, by the same code
+  (`judge` in `thinCopper`), and a new kind of part that sends its current into ground is taught in
+  `groundTerminals`, in one place. `drawnTogether` (`flow.ts`) is what keeps that quick: for a question about so
+  many amperes, every run of places that carry that much is one place.
 - A known current in the router (`autoroute.ts`): the connections between the parts a net's current goes through
   (`currentParts`, the very parts the rule check judges by), and from such a part into the pour of its net, are
   trunks. They are laid first, at `trunkWidth`, on layers whose copper carries the current, through groups of vias
   (`groupShapes`), narrower only where a pad keeps a neck cool, from and to copper the current can reach (`gradeOf`).
+  The ground pads a current comes back through (`groundParts`, what the check holds the ground to) get vias of
+  their own into the ground pour, as many as carry it.
   Each is judged as laid by `flow.ts`, as the check judges it (with the pours looked into: arriving in a pour
   means in its wide copper, or anywhere in it where it has none), and when a round's queue is empty the check
   itself (`thinTracks`) looks at what stands (`audit`); where that names a pour, the connections that ended in it
@@ -208,7 +225,7 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1419 passing,
+Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1452 passing,
 `npm run test:ui`: 43 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
@@ -693,10 +710,9 @@ missed while finishing that board by hand, router, checker and tools, and said: 
   Looking at what the old check said on the board as it stands turned up one more: a converter's own switch pin
   was no part of the net between it and its coil, so a current stated there was not judged.
 - Limits, known: currents are not followed through transistors and measuring resistors, so state them on both sides
-  (a part whose far side is not known is passed over, or counts as a chip does); a pour carried whatever came
-  until 2026-12-31 (see "The current check, taught what a pour carries" below); ground nets are not judged at all,
-  so ground pins that hang on thin strips of fill are still not seen; IPC-2221 is harsh inside the board (IPC-2152
-  allows more); with nothing but chips on a net the
+  (a part whose far side is not known is passed over, or counts as a chip does); a pour carried whatever came,
+  and ground nets were not judged at all, until 2026-12-31 (see "The current check, taught what a pour carries"
+  and "The way back through ground" below); IPC-2221 is harsh inside the board (IPC-2152 allows more); with nothing but chips on a net the
   kindest guess is taken; `partHeat` still cannot read "10m", so a measuring resistor's own heat is not judged; the
   rule for vias set beside another afterwards (`viaCount.ts`) goes by the width of the track, not by a current (where
   a current is known the router counts them by it, see below); KiCad files carry neither the marks on pins, nor
@@ -967,17 +983,84 @@ The current check, taught what a pour carries (2026-12-31; the user: "Start the 
   which what a triangle lets through already says once the rim has a point every half millimetre; and what cannot
   be found in any triangle hangs on the body of its pour, which nothing in the tests fails to be.
 - Not checked: with the live assistant; the user's open project (backup copies only, read and never changed).
-- Limits. Ground nets are still not judged, so the strips of fill that ground pins hang on are not seen. The two
-  rules are those the check has for tracks: the share by width is harsh for a single narrow place (a track of that
+- Limits. (Ground nets were not judged: mended the same day, see "The way back through ground" below, which also
+  changed how much of a big pour is looked into.) The two rules are those the check has for tracks: the share by width is harsh for a single narrow place (a track of that
   width carries more per millimetre), and the shortness rule takes wide copper and any pad for cool, however small
   the pad. A narrow place never carries more than 33 A on one-ounce copper (16.5 A inside) whatever its width,
   which is what `MOUTH` comes to: right for a slit, harsh for a wide gap between two large areas that carry tens of
   amperes. "Wide copper" is reckoned per current: for 20 A nearly everything on a small board is narrow, and a
   plane is then judged by its share of 12 mm. Lengths are good to the half millimetre the rim is cut up by. The
   router lays a track beside a strip that is too thin; it does not widen the strip, and says nothing when the
-  track then has no room either but that the connection stays open. A plane with a current costs every check a
-  third of a second on a big board, in the editor's worker and in every tool that runs the check. The editor shows
-  the warning and selects the pour; it does not draw where in the pour the narrow place is beyond the marker.
+  track then has no room either but that the connection stays open. The editor shows the warning and selects the
+  pour; it does not draw where in the pour the narrow place is beyond the marker.
+
+The way back through ground (2026-12-31; the user: "Start the ground check"):
+- What was missing: the check followed a stated current through the copper of its supply and stopped there. Ground
+  nets were not judged at all, so the ground pin of a part that carries 5 A could hang on one via, a thin track or
+  a strip of fill, and the board passed.
+- Now the check finds, for every ground net, the parts whose current comes back through it for certain, and holds
+  the copper between them to it, by the code that judges a supply (see Conventions: "The way back"). A warning
+  reads like one about a supply, with "come back through": "GND: up to 3 A come back through U1.2, and the copper
+  between it and J1.2 is good for about 1.9 A: a single via of 0.30 mm. Put 2 vias side by side". Chips that
+  share what one part brings are named together ("U1 and U2").
+- Which parts, and how much: a connector, what goes through it on its supplies (the most of them); a fuse, bead,
+  coil or measuring resistor that stands in the ground's way; a transistor that switches a load to ground, by its
+  source or emitter, never its gate; a capacitor of 0.1 F and more; the part where a switching regulator's loop
+  closes, its own ground pin or the diode that catches the coil's current, with the coil's current times the root
+  of the share of the time it goes that way (5 V to 3.3 V at 2 A: 1.17 A; 12 V to 5 V with a diode: 1.53 A; nothing
+  where a voltage or the load is not known); and a chip, or several together, where one part brings a net's
+  current and it goes to chips alone, or where somebody marked the chip's supply pin as carrying it. Not a linear
+  regulator, a power switch or a charger: a chip with a second supply may be handing the first on. A ground pin
+  marked as measuring is left out, and so is a chip whose supply pin is.
+- Two things had to be made quicker for it, because a ground net is most of a board. For a question about so many
+  amperes, copper that carries that much is all one place (`drawnTogether`): the ground of the board of 267 parts
+  is 350 places and, with its pours looked into, tens of thousands, of which a thousand or two are left. And the
+  fill of a whole layer is looked into only round the pads in question (see Conventions: `near`, windows of 8 mm,
+  inner planes whole, and no look round a pin that sits in such a plane): cut up whole, that board's three ground
+  pours took 1.3 s of a check that takes 0.4 s. What is seen through the windows is remembered while the fill
+  stays what it is.
+  The lots of parts that the whole current gets between are now found by holding each part against one part of
+  every lot, not against every other part; the warnings are the same.
+- The router gives the ground pads the check will ask about vias of their own as it does for the parts it knew
+  (a chip that uses a supply up is new among them), and raises what its own rule gave a regulator's ground pin
+  where the current asks for more: three vias at 8 A out of a 5 V to 3.3 V converter where the rule gives two.
+- Measured on three backup copies of the board of 267 parts (read only): six parts are found on its ground
+  (connectors, and capacitors that store energy), all joined by copper that carries what they bring: no warning
+  about ground on any copy, and the warnings about supplies as before. After a change the check takes 0.5 to 0.6 s
+  where it took 0.35 to 0.45 s on the two copies with no current on a plane, and 0.5 s where it took 0.65 to 0.8 s
+  on the one whose supply plane has a current (that plane is taken whole now); asked again with nothing changed,
+  0.41 to 0.47 s against 0.37 to 0.46 s. That board routed from nothing comes out as before (10 open, 4273
+  tracks, 568 vias, the same work counted).
+- Checked: which parts come back through ground and how much, and what the check says, on made-up boards with
+  figures by hand (`src/core/groundCurrent.test.ts`; the four test supplies for the converters), the copper drawn
+  together (`way.test.ts`), the window out of a fill (`areas.test.ts`) and the places on its rim
+  (`section.test.ts`), the router's vias (`routeCurrent.test.ts`), and through the real MCP server and page
+  (`e2e/mcp.spec.ts`: ground joined by a thin track is said by `check_board` and shown in the panel). Deliberate
+  mistakes: of the first 81, 14 were not noticed. Seven got tests (nothing had held a connector whose larger
+  current is on its first supply, two measuring resistors side by side, a small current beside a large one on
+  the same ground, another net's area on a plane's layer, a layer's fill with none of the pads in it, and a track
+  that leads from a pad out of its window, which two of the mistakes shared). Five were code that changed nothing
+  and went: asking which ground a converter's loop closes on, and whether its voltages fit its kind, which the
+  side its loop lies on already says; a resistor between two grounds; which supply a chip uses up; and joining
+  windows that reach into each other, which the cutting-out does by itself. One showed a FAULT of the work, since
+  mended: the router let its own older rule raise a regulator's ground pin to four vias where the check asks for
+  three. A second round of 83 left six, of which two more lines went and three got tests. In the end 84, all
+  noticed but two: a window that takes in every hole of its piece (the same copper, more work), and a pad that is
+  asked more for getting what was asked last though it be less (the regulator's own pass at the end sets what its
+  rule gives in any case).
+- Not checked: with the live assistant; the user's open project (backup copies only, read and never changed).
+- Limits. Only what is certain counts, so much is not seen: the ground pins of chips where two parts or more carry
+  the supply's current between them, of a chip with two supplies (a microcontroller with a core supply of its own
+  among them), of converters built from separate transistors, of a linear regulator however hot; a switching
+  regulator where no name says a voltage. A capacitor's ripple current is not counted. Currents of several
+  supplies that come back through one piece of ground are not added up beyond the largest of them. In the fill
+  of a whole layer a narrow place further than 8 mm from the pads in question is not seen, and neither is
+  anything inside a plane: where a row of tracks cuts a plane, `plane-cut` says so, and that is all. A connector
+  is taken to carry its net's whole current, on ground as on the supply: a header with a supply pin for a sensor
+  is asked for copper it does not need until that pin is marked as measuring. On a big board the ground adds a
+  fifth of a second to every check after a change, in the editor's worker and in every tool that runs the check;
+  most of that is cutting copper into triangles, which takes ten microseconds a corner and could take a third
+  of that. KiCad files carry none of this.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
@@ -1012,8 +1095,8 @@ or a manufacturer's viewer, Digi-Key / Mouser keys.
 Known gaps / next:
 - Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" above
 - The current check and the router's trunks: their limits under "The current check", "The router, taught where
-  the current goes" and "The current check, taught what a pour carries" above; what is left of the assistant's
-  second list is named at the end of the first
+  the current goes", "The current check, taught what a pour carries" and "The way back through ground" above;
+  what is left of the assistant's second list is named at the end of the first
 - Auto-layout does not place parts by heat, and knows nothing about noise and current paths outside switching regulators;
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)
 - Pointer events carry no click count (`detail` is 0): use `clickCount(e)` from `src/ui/viewport.ts`

@@ -7,7 +7,7 @@ import { newProject } from './project';
 import { pointInPoly, polyArea, polyBBox, rectOutline } from './geom';
 import type { Prim } from './shapes';
 import { hull, outlineAlong, outlineAround } from './areaShapes';
-import { fillWork, narrowestBetween, pointInFill, rememberFills, unfedFills, withZoneFills, zoneFills } from './zones';
+import { fillWithin, fillWork, narrowestBetween, pointInFill, rememberFills, unfedFills, withZoneFills, zoneFills } from './zones';
 import { analyzeConnectivity } from './board';
 
 const area = (pts: number[]): number => Math.abs(polyArea(pts));
@@ -286,5 +286,50 @@ describe('the narrowest place of a piece of copper', () => {
     const plate = [[0, 0, 10, 0, 10, 4, 0, 4]];
     expect(narrowestBetween(plate, [dot(2, 2, 0.3), dot(10.45, 2, 0.2)], 3)).toEqual({ width: 3, apart: [] });
     expect(narrowestBetween(plate, [dot(2, 2, 0.3), dot(10.6, 2, 0.2)], 3)).toEqual({ width: 0, apart: [1] });
+  });
+});
+
+describe('what of a piece of copper lies in a window', () => {
+  // A plate of 20 x 10 mm with three holes of 2 x 2 mm along its middle.
+  const plate = [[0, 0, 20, 0, 20, 10, 0, 10], [3, 4, 3, 6, 5, 6, 5, 4], [9, 4, 9, 6, 11, 6, 11, 4], [15, 4, 15, 6, 17, 6, 17, 4]];
+  const area = (piece: number[][]): number => piece.reduce((sum, ring, r) => sum + (r ? -1 : 1) * Math.abs(polyArea(ring)), 0);
+
+  it('is the copper there, with the holes that are there and none of the others', () => {
+    const got = fillWithin(plate, [[7, 0, 13, 10]]);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toHaveLength(2);
+    expect(area(got[0])).toBeCloseTo(6 * 10 - 4, 6);
+    expect(polyBBox(got[0][0])).toEqual({ x1: 7, y1: 0, x2: 13, y2: 10 });
+    expect(polyBBox(got[0][1])).toEqual({ x1: 9, y1: 4, x2: 11, y2: 6 });
+    // A window that cuts a hole takes what of it lies in the window: here it becomes a dent in the rim.
+    const cut = fillWithin(plate, [[10, 0, 13, 10]]);
+    expect(cut).toHaveLength(1);
+    expect(cut[0]).toHaveLength(1);
+    expect(area(cut[0])).toBeCloseTo(3 * 10 - 2, 6);
+  });
+
+  it('comes in pieces where the window holds several, and for several windows at once', () => {
+    // Between the holes and the rim only: two strips, above and below the hole.
+    const strips = fillWithin(plate, [[9.5, 0, 10.5, 10]]);
+    expect(strips.map(area).sort()).toEqual([4, 4]);
+    const two = fillWithin(plate, [[0, 0, 2, 10], [18, 0, 20, 10]]);
+    expect(two.map((piece) => polyBBox(piece[0]).x1).sort((a, b) => a - b)).toEqual([0, 18]);
+    expect(two.map(area)).toEqual([20, 20]);
+    // Nothing where there is no copper.
+    expect(fillWithin(plate, [[30, 0, 40, 10]])).toEqual([]);
+    expect(fillWithin(plate, [[3.5, 4.5, 4.5, 5.5]])).toEqual([]);
+  });
+
+  it('takes the rings as they come, whichever way round a hole runs', () => {
+    // The middle hole the other way round: the same way as the outline.
+    const other = [plate[0], plate[1], [9, 4, 11, 4, 11, 6, 9, 6], plate[3]];
+    expect(area(fillWithin(other, [[7, 0, 13, 10]])[0])).toBeCloseTo(6 * 10 - 4, 6);
+  });
+
+  it('takes windows that reach into each other for one, as large as both together', () => {
+    // Two windows over the left half, one reaching into the other: one piece, with the first hole in it once.
+    const got = fillWithin(plate, [[0, 0, 6, 10], [4, 0, 8, 10]]);
+    expect(got).toHaveLength(1);
+    expect(area(got[0])).toBeCloseTo(8 * 10 - 4, 6);
   });
 });

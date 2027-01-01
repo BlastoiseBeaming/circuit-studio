@@ -146,7 +146,7 @@ export const copperHandlers: Record<string, Handler> = {
     // The way piece by piece: tracks that follow each other on a layer at one width are one run.
     const fills = zoneFills(p);
     // With the pours looked into, as the board check does.
-    const fine = withPourWidths(p, g, asked ?? 0);
+    const fine = withPourWidths(p, g, asked ?? 0, [...from, ...to]);
     const steps: Record<string, unknown>[] = [];
     let run: { layer: CopperLayer; width: number; length: number; ids: string[]; amps: number } | null = null;
     const flush = (): void => {

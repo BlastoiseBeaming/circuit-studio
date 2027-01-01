@@ -297,7 +297,9 @@ describe('on the board', () => {
 
   it('follows the current of a supply to a chip when nothing else on the net takes it', () => {
     const bare = sampleProject(), r = autoroute(bare);
-    expect(on(produce(bare, (d) => { d.board.rules.netCurrents = { '+5V': 3 }; }))).toEqual([]); // not routed yet
+    // Not routed yet, but for the ground track the sample comes with: nothing is said of the supply, and of the way
+    // back that it is a track of 0.3 mm from the chip to the connector.
+    expect(on(produce(bare, (d) => { d.board.rules.netCurrents = { '+5V': 3 }; }))).toEqual(['GND: up to 3 A come back through U1.1, and the copper between it and J1.2 is good for about 1.4 A: a track only 0.30 mm wide. Make it about 0.90 mm wide, or use a copper pour']);
     const p = produce(bare, (d) => {
       d.board.tracks.push(...r.tracks);
       d.board.vias.push(...r.vias);

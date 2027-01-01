@@ -109,7 +109,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'set_net_current',
-    description: 'State the most a supply net has to deliver, in amps. The checks then work out how hot regulators and diodes get and whether the tracks are wide enough, and the router sizes new tracks of that net for it. Give it for the output of every regulator and for supplies that feed motors, LEDs or connectors; the current on the input side of a regulator follows from its output by itself. Use 0 to take a figure back. If you do not know the figure, ask or say what you assumed.',
+    description: 'State the most a supply net has to deliver, in amps. The checks then work out how hot regulators and diodes get and whether the copper is wide enough, both on that net and on ground where the current comes back, and the router sizes new tracks of that net for it and gives the ground pads it comes back through vias enough. Give it for the output of every regulator and for supplies that feed motors, LEDs or connectors; the current on the input side of a regulator follows from its output by itself. Use 0 to take a figure back. If you do not know the figure, ask or say what you assumed.',
     input_schema: obj({
       nets: { type: 'array', items: { type: 'string' }, description: 'Net names, e.g. ["+3V3"]' },
       amps: num('Largest current in amps'),
