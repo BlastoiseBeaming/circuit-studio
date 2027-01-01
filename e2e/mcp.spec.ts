@@ -3,7 +3,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
-import { expect, menu, project, test } from './app';
+import { expect, menu, project, saved, test } from './app';
 
 /** The MCP server, talked to the way Claude Code does: a line of JSON in, a line of JSON out. */
 class Mcp {
@@ -160,6 +160,69 @@ test('lets an assistant outside the app build a circuit in the open project', as
     await menu(app, 'Projects');
     // The project that was worked on before is kept (the new one is listed once something is in it).
     await expect(app.locator('.project-row strong', { hasText: new RegExp(`^${name}$`) })).toHaveCount(1);
+  } finally {
+    mcp.close();
+  }
+});
+
+test('keeps a board state through a reload, follows the copper between two pads, and saves files when asked', async ({ app }) => {
+  const mcp = new Mcp();
+  try {
+    const name = `states ${Date.now()}`;
+    await named(app, name);
+    await mcp.ask('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+    const here = async (): Promise<void> => {
+      await expect.poll(async () => (await mcp.tool('use_project', { name })).text).toBe(JSON.stringify({ working_on: name }));
+    };
+    const ask = async <T>(tool: string, args: unknown = {}): Promise<T> => {
+      const r = await mcp.tool(tool, args);
+      expect(r.isError, r.text).toBe(false);
+      return JSON.parse(r.text) as T;
+    };
+    await here();
+    await ask('place_block', { block: 'led_indicator', params: { from_net: '+5V' } });
+    await ask('update_board');
+    await ask('set_board_outline', { shape: 'rectangle', width: 30, height: 20 });
+    await ask('place_part', { ref: 'R1', x: 8, y: 10 });
+    await ask('place_part', { ref: 'D1', x: 20, y: 10 });
+    expect(await ask<{ open_connections: number }>('autoroute')).toMatchObject({ open_connections: 0 });
+
+    // The copper between the two pads that share a net, piece by piece: it starts and ends on them.
+    const seen = await ask<{ pads: { pad: string; net: string }[] }>('look_at_board', { at: 'R1', radius: 14, picture: false });
+    const of = (ref: string) => seen.pads.filter((q) => q.pad.startsWith(`${ref}.`));
+    const from = of('R1').find((q) => of('D1').some((k) => k.net === q.net))!;
+    const to = of('D1').find((k) => k.net === from.net)!;
+    const way = await ask<{ joined: boolean; way: Record<string, unknown>[]; this_way_carries_a: number }>('copper_between', { from: from.pad, to: to.pad });
+    expect(way.joined).toBe(true);
+    expect(way.way[0]).toMatchObject({ pad: from.pad });
+    expect(way.way[way.way.length - 1]).toMatchObject({ pad: to.pad });
+    expect(way.this_way_carries_a).toBeGreaterThan(0);
+
+    // The board as it is now, kept beside the project in the browser; then the routing is cleared away.
+    const tracks = (await project(app)).board.tracks.length;
+    expect(tracks).toBeGreaterThan(0);
+    expect((await ask<{ note: string }>('save_board', { name: 'routed' })).note).toMatch(/^Kept in this browser beside the project/);
+    await ask('clear_routing');
+    expect((await project(app)).board.tracks).toHaveLength(0);
+    await saved(app);
+
+    // The page is loaded anew, as after closing the program: the state is still there, and brings the tracks back.
+    await app.reload();
+    await expect(app.locator('.project-name')).toHaveText(name);
+    await here();
+    const board = await ask<{ saved_board_states: { name: string; saved_at: string; tracks: number }[] }>('get_board');
+    expect(board.saved_board_states).toEqual([{ name: 'routed', saved_at: expect.stringMatching(/^\d{4}-\d\d-\d\d \d\d:\d\d$/), tracks, vias: expect.any(Number) }]);
+    expect(await ask<{ restored: string; board_now: { tracks: number } }>('restore_board')).toMatchObject({ restored: 'routed', board_now: { tracks } });
+    await expect.poll(async () => (await project(app)).board.tracks.length).toBe(tracks);
+
+    // Asked for the files, the page saves them as the menu would: the browser gets a download of the name the answer gives.
+    const [kicad, said] = await Promise.all([app.waitForEvent('download'), ask<{ saved: string; files: string[] }>('export_files', { what: 'kicad' })]);
+    expect(said.saved).toMatch(/-kicad\.zip$/);
+    expect(kicad.suggestedFilename()).toBe(said.saved);
+    expect(said.files.some((f) => f.endsWith('.kicad_pcb'))).toBe(true);
+    const [fab, made] = await Promise.all([app.waitForEvent('download'), ask<{ saved: string; ready_to_order: boolean; board_check: { errors: number; open_connections: number } }>('export_files', { what: 'fabrication' })]);
+    expect(fab.suggestedFilename()).toBe(made.saved);
+    expect(made).toMatchObject({ ready_to_order: true, board_check: { errors: 0, open_connections: 0 } });
   } finally {
     mcp.close();
   }

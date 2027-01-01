@@ -583,7 +583,7 @@ const said = (t: Terminal): string => (t.pads.length === 1 ? t.pads[0].label : t
 const listed = (names: string[]): string => (names.length < 2 ? names.join('') : names.length <= 3 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`);
 
 /** The narrow place in words, where to point, and what would help. */
-function narrowPlace(project: Project, g: NetCopper, narrow: number[], amps: number): { at: CopperItem; ids: string[]; what: string; fix: string } | null {
+export function narrowPlace(project: Project, g: NetCopper, narrow: number[], amps: number): { at: CopperItem; ids: string[]; what: string; fix: string } | null {
   const { rules } = project.board;
   const items = narrow.map((i) => g.places[i]).filter((p) => p.item).sort((a, b) => a.amps - b.amps).map((p) => p.item!);
   if (!items.length) return null;

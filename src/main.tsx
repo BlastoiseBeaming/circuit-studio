@@ -4,6 +4,7 @@ import { App } from './App';
 import { doc, ui } from './core/store';
 import { startVault } from './core/browserVault';
 import { startChats } from './ai/browserChats';
+import { startStates } from './ai/browserStates';
 import { startBridge } from './ai/bridge';
 import { toast } from './ui/dialogs';
 import './styles.css';
@@ -18,6 +19,8 @@ if (import.meta.env.DEV) {
 void startVault().then((note) => {
   // Each project has its conversation with the assistant; the one of this project comes back with it.
   startChats();
+  // And the board states its assistant saved, which are kept beside it in the same way.
+  startStates();
   // An assistant outside the app (through the MCP server) can work on the project that is open here.
   startBridge();
   createRoot(document.getElementById('root')!).render(

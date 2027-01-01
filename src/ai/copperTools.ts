@@ -1,0 +1,441 @@
+// More of the assistant's tools for copper laid by hand: what copper there is between two pins
+// and what it carries, a track or via changed where it lies, a point of the copper moved, and
+// several vias put down at once. Like the tools of routeTools.ts they change nothing that the
+// hand routing of the editor or the rule check would refuse, and say what is in the way instead.
+import type Anthropic from '@anthropic-ai/sdk';
+import type { CopperLayer, Project, Track, Via } from '../core/types';
+import { analyzeConnectivity, copperItems, type CopperItem } from '../core/board';
+import { boardHoles, runDrc } from '../core/drc';
+import { bestWay, carried, netCopper, type NetCopper } from '../core/flow';
+import { LEEWAY, narrowPlace, trackWidthOf } from '../core/heat';
+import { trackAmps, viaAmps, widthOn } from '../core/ampacity';
+import { copperLayers, type Prim, primGap, trackPrim, viaPrim } from '../core/shapes';
+import { narrowestBetween, zoneFills } from '../core/zones';
+import { doc } from '../core/store';
+import { uid } from '../core/ids';
+import { inTheWay, tooNear } from '../pcb/handRoute';
+import { heatPad, roomOn, VIA_GAP, viaSpots } from '../pcb/powerCopper';
+import { edit, type Handler, type Input, num, obj, str, ToolError } from './toolkit';
+import { knownNet, openOf, padsNamed, restsOn } from './routeTools';
+
+/** Names or ids in a list of an answer, at most. */
+const MOST = 12;
+/** Vias in one call, at most. */
+const MOST_VIAS = 40;
+/** Two ends of copper are at one point when they are no further apart than this, mm. */
+const JOINED = 0.01;
+/** A pour of more corners than this is not measured for its narrowest place: it would take seconds. */
+const MEASURED = 20000;
+
+export const COPPER_TOOLS: Anthropic.Beta.BetaTool[] = [
+  {
+    name: 'copper_between',
+    description: 'Follow the copper from one pad to another pad of the same net and say what it is made of and what it carries: the way that carries most, piece by piece (tracks with layer, width, length and ids, vias, pads, and pours with how wide they are at their narrowest on the way), what that way carries by itself, what all ways together carry (ways side by side add up), and the place that holds the current back, with what would clear it. Use it when check_board says copper is too thin for its current, to see where; before and after widening something; and to ask about a copper area again. Where the two are not joined it says what each is joined to. It changes nothing.',
+    input_schema: obj({
+      from: str('Pad to start at, e.g. "J1.1"'),
+      to: str('Pad to end at, e.g. "U3.8"'),
+      amps: num('Current to hold the copper against, in A. Default: what is stated for the net (set_net_current)'),
+    }, ['from', 'to']),
+  },
+  {
+    name: 'change_copper',
+    description: 'Change tracks and vias where they lie, without removing and drawing them again: the width of one or several pieces of track (copper_between gives the ids of a whole run), or the diameter and drill of vias. Nothing is changed if any of them would then touch another net, come nearer to it than the clearance, or break another rule: the answer says which piece and what is in the way.',
+    input_schema: obj({
+      ids: { type: 'array', items: { type: 'string' }, description: 'Ids of the track pieces and vias to change' },
+      width: num('New width in mm for the tracks among them'),
+      diameter: num('New pad diameter in mm for the vias among them'),
+      drill: num('New hole diameter in mm for the vias among them'),
+    }, ['ids']),
+  },
+  {
+    name: 'move_copper',
+    description: 'Move a via, or one end of a piece of track, to another point. What else of the same net ends at the old point comes along (the pieces that meet in a corner, the tracks that end on a via), so the copper stays joined; with alone only the one thing moves. Nothing is moved if the copper would then touch another net, come too near it, or break another rule. A pad does not move: an end taken off a pad leaves that connection open, and the answer says so.',
+    input_schema: obj({
+      id: str('Id of the via or the piece of track'),
+      end: { type: 'string', enum: ['start', 'end'], description: 'For a track: which of its ends, as look_at_board lists them (from is the start, to the end)' },
+      x: num('X of the new point in mm'),
+      y: num('Y of the new point in mm'),
+      alone: { type: 'boolean', description: 'Move only this, and leave what meets it where it is' },
+    }, ['id', 'x', 'y']),
+  },
+  {
+    name: 'place_vias',
+    description: 'Put several vias down in one go. Either at points you give, or beside a solder pad: then the places are found for you, as near the pad as there is room (inside it where it is a large pad for heat), each joined to the pad by a short track, which is what a pad that carries amps into a pour or onto another layer needs. Each via is placed only where it keeps every rule; those that cannot be are named with what is in the way, and the others are placed all the same.',
+    input_schema: obj({
+      points: { type: 'array', items: { type: 'number' }, description: 'Where the vias go, as a flat list x1, y1, x2, y2, ... in mm. Needs net' },
+      net: str('Net of the vias. Not needed with beside'),
+      beside: str('Instead of points: a solder pad to give vias of its own, e.g. "Q1.2"'),
+      count: num('With beside: how many. Default 2, at most 12'),
+      diameter: num('Pad diameter in mm, for these vias only. Default: the board rule'),
+      drill: num('Hole diameter in mm, for these vias only. Default: the board rule'),
+    }),
+  },
+];
+
+const um = (v: number): number => Math.round(v * 1000) / 1000;
+const mm = (v: number): number => Math.round(v * 100) / 100;
+const strings = (v: unknown): string[] => (Array.isArray(v) ? (v as unknown[]).map((s) => String(s).trim()).filter(Boolean) : []);
+const few = (list: string[]): string[] => (list.length > MOST ? [...list.slice(0, MOST), `and ${list.length - MOST} more`] : list);
+const unique = <T,>(list: T[]): T[] => [...new Set(list)];
+const at = (it: { x: number; y: number }): [number, number] => [um(it.x), um(it.y)];
+/** A current for an answer: two figures are all that is known of it. */
+const amps = (a: number): number => Number(a.toPrecision(2));
+
+/**
+ * What the rule check has against a board after a change that it did not have before it, of the
+ * errors that name one of the pieces changed. (A piece that broke a rule already is not made the
+ * reason for refusing a change that has nothing to do with it.)
+ */
+function newErrors(before: Project | null, next: Project, ids: Set<string>): { errors: string[]; warnings: string[] } {
+  const named = (p: Project) => runDrc(p).filter((v) => v.code !== 'unrouted' && v.ids?.some((id) => ids.has(id)));
+  const was = new Set(before ? named(before).map((v) => v.message) : []);
+  const found = named(next).filter((v) => !was.has(v.message));
+  return { errors: unique(found.filter((v) => v.severity === 'error').map((v) => v.message)), warnings: unique(found.filter((v) => v.severity === 'warning' && !v.accepted).map((v) => v.message)).slice(0, 6) };
+}
+
+/** The size of new vias: the board's rule, or what was asked for where that can be made. */
+function viaSize(p: Project, input: Input): { dia: number; drill: number } {
+  const rules = p.board.rules;
+  const dia = input.diameter === undefined ? rules.viaDia : Number(input.diameter), drill = input.drill === undefined ? rules.viaDrill : Number(input.drill);
+  ringed(p, dia, drill);
+  return { dia, drill };
+}
+function ringed(p: Project, dia: number, drill: number): void {
+  const rules = p.board.rules;
+  if (!(drill >= rules.minDrill - 1e-9 && drill <= 3)) throw new ToolError(`drill must be between ${rules.minDrill} and 3 mm.`);
+  if (!((dia - drill) / 2 >= rules.minAnnular - 1e-9 && dia <= 6)) throw new ToolError(`A ${drill} mm hole needs a diameter of at least ${mm(drill + 2 * rules.minAnnular)} mm (a copper ring of ${rules.minAnnular} mm round it), and at most 6 mm.`);
+}
+
+/** The pads that a set of places of a net's copper hangs together with. */
+function padsReached(g: NetCopper, from: number[]): string[] {
+  const seen = new Uint8Array(g.places.length), todo = [...from];
+  for (const i of from) seen[i] = 1;
+  while (todo.length) for (const k of g.places[todo.pop()!].next) if (!seen[k]) (seen[k] = 1, todo.push(k));
+  return unique(g.places.filter((pl, i) => seen[i] && pl.item?.kind === 'pad').map((pl) => pl.item!.label));
+}
+
+export const copperHandlers: Record<string, Handler> = {
+  copper_between(input) {
+    const p = doc.get();
+    const { rules } = p.board;
+    const items = copperItems(p);
+    const fromName = String(input.from ?? '').trim(), toName = String(input.to ?? '').trim();
+    const from = padsNamed(p, items, fromName), to = padsNamed(p, items, toName);
+    if (fromName === toName) throw new ToolError('from and to are the same pad.');
+    const net = from[0].net;
+    if (!net) throw new ToolError(`${fromName} is not connected to anything in the schematic, so no copper leads from it.`);
+    if (to[0].net !== net) throw new ToolError(`${fromName} is on ${net} and ${toName} on ${to[0].net || 'no net'}: no copper should lead from the one to the other.`);
+    const stated = rules.netCurrents?.[net];
+    const asked = input.amps === undefined ? stated : Number(input.amps);
+    if (asked !== undefined && !(asked > 0 && asked <= 1000)) throw new ToolError('amps is the current to hold the copper against: more than 0, in A.');
+
+    const g = netCopper(p, net, items);
+    const a = from.map((it) => g.at.get(it)!), b = to.map((it) => g.at.get(it)!);
+    const way = bestWay(g, a, b);
+    if (!way) {
+      const open = analyzeConnectivity(p, items).ratsnest.filter((r) => r.net === net);
+      return {
+        net, from: fromName, to: toName, joined: false,
+        from_is_joined_to: few(padsReached(g, a).filter((l) => l !== fromName)),
+        to_is_joined_to: few(padsReached(g, b).filter((l) => l !== toName)),
+        open_connections_of_net: open.slice(0, MOST).map((r) => `${r.from} to ${r.to}`),
+        note: 'No copper leads from the one to the other yet. Close an open connection of the net between the two lots (route_track, place_via, add_copper_area, autoroute).',
+      };
+    }
+
+    // The way piece by piece: tracks that follow each other on a layer at one width are one run.
+    const fills = zoneFills(p);
+    const need = asked ? Math.ceil(widthOn(rules, 'F.Cu', asked) * 20 - 1e-9) / 20 : 0;
+    const steps: Record<string, unknown>[] = [];
+    let run: { layer: CopperLayer; width: number; length: number; ids: string[]; amps: number } | null = null;
+    const flush = (): void => {
+      if (run) steps.push({ track: { layer: run.layer, width_mm: mm(run.width), length_mm: mm(run.length), pieces: run.ids.length, ids: few(run.ids), carries_a: amps(run.amps) } });
+      run = null;
+    };
+    way.places.forEach((i, k) => {
+      const pl = g.places[i], it = pl.item;
+      if (it?.kind === 'track') {
+        const width = 2 * it.prim.r, length = Math.hypot(it.prim.pts[2] - it.prim.pts[0], it.prim.pts[3] - it.prim.pts[1]);
+        // Two pieces that follow each other are on one layer: what tells a run from the next is the width.
+        if (run && Math.abs(run.width - width) < 1e-6) {
+          run.length += length;
+          run.ids.push(it.id);
+          run.amps = Math.min(run.amps, pl.amps);
+        } else {
+          flush();
+          run = { layer: it.layers[0], width, length, ids: [it.id], amps: pl.amps };
+        }
+        return;
+      }
+      flush();
+      if (it?.kind === 'pad') steps.push({ pad: it.label, on: it.layers.length > 1 ? 'all layers' : it.layers[0] });
+      else if (it) steps.push({ via: it.id, at: at(it), size: `${mm(2 * it.prim.r)}/${it.drill ?? rules.viaDrill}`, carries_a: amps(pl.amps) });
+      else {
+        // A piece of a pour: how wide it is at its narrowest between what comes before it on the way and what comes after.
+        const zone = p.board.zones.find((z) => z.id === pl.pour!.zone)!, region = (fills.get(zone.id) ?? [])[pl.pour!.piece];
+        const ends = [g.places[way.places[k - 1]].item, g.places[way.places[k + 1]].item].filter((q): q is CopperItem => !!q).map((q): Prim => q.prim);
+        const most = asked ? Math.max(1, Math.ceil(widthOn(rules, zone.layer, asked) * 20 - 1e-9) / 20) * 1.5 : 3;
+        const step: Record<string, unknown> = { pour: zone.net, id: zone.id, layer: zone.layer };
+        if (region.reduce((n, ring) => n + ring.length / 2, 0) > MEASURED) step.narrowest_mm = 'not measured: the pour is too large a shape';
+        else {
+          const got = narrowestBetween(region, ends, most);
+          if (got.apart.length) {
+            const width = Math.floor(got.width * 20 + 1e-9) / 20;
+            step.narrowest_mm = width;
+            step.a_track_that_wide_carries_a = amps(trackAmps(rules, zone.layer, width));
+          } else step.narrowest_mm = `${mm(most)} or more`;
+        }
+        steps.push(step);
+      }
+    });
+    flush();
+
+    // What gets across by every way at once, and where it is held back.
+    const all = carried(g, a, b);
+    const free = !Number.isFinite(all.amps);
+    const thin = free ? null : narrowPlace(p, g, all.narrow, asked ?? all.amps);
+    const narrowPour = steps.map((s) => s.narrowest_mm).filter((w): w is number => typeof w === 'number');
+    const says = ((): string | undefined => {
+      if (!asked) return undefined;
+      const what = `${asked} A ${input.amps === undefined ? `are stated for ${net}` : 'were asked about'}`;
+      if (free) return `${what}. Nothing but pads and pours lies between the two, and the board check takes a pour to carry any current: ${narrowPour.length ? `judge it by the narrowest place of the pour, ${Math.min(...narrowPour)} mm where a track for that current would be ${mm(need)} mm wide on an outside layer` : 'it is wide enough everywhere on this way for that current'}.`;
+      if (all.amps >= asked) return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: enough.`;
+      if (all.amps * LEEWAY >= asked) return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: a little short, within what the board check lets pass (it speaks up at twice the warming that is aimed at).`;
+      return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: too thin, and check_board says so.`;
+    })();
+    return {
+      net, from: fromName, to: toName, joined: true,
+      way: steps,
+      length_of_tracks_mm: mm(way.length),
+      this_way_carries_a: Number.isFinite(way.amps) ? amps(way.amps) : 'any current',
+      all_ways_together_carry_a: free ? 'any current' : amps(all.amps),
+      ...(!free && all.amps > way.amps * (1 + 1e-9) ? { other_ways: 'There is more copper between the two than this one way: ways side by side add up.' } : {}),
+      ...(thin ? { held_back_by: { what: thin.what, ids: few(thin.ids), at: at(thin.at), layer: thin.at.layers.length > 1 ? 'all layers' : thin.at.layers[0], ...(asked && all.amps < asked ? { to_carry_it: thin.fix } : {}) } } : {}),
+      ...(asked ? { asked_about_a: asked, enough: free ? !narrowPour.some((w) => w < need) : all.amps * LEEWAY >= asked } : {}),
+      ...(says ? { says } : {}),
+    };
+  },
+
+  change_copper(input, ctx) {
+    const p = doc.get();
+    const b = p.board, rules = b.rules;
+    const ids = unique(strings(input.ids));
+    if (!ids.length) throw new ToolError('Give ids: the ids of the track pieces and vias to change (look_at_board, route_track and copper_between give them).');
+    const known = new Set([...b.tracks, ...b.vias].map((q) => q.id));
+    const bad = ids.filter((id) => !known.has(id));
+    if (bad.length) throw new ToolError(`There is no track or via ${bad.map((id) => `"${id}"`).join(', ')} on the board. look_at_board gives the ids of what is there now.`);
+    const width = input.width === undefined ? undefined : Number(input.width);
+    const dia = input.diameter === undefined ? undefined : Number(input.diameter), drill = input.drill === undefined ? undefined : Number(input.drill);
+    if (width === undefined && dia === undefined && drill === undefined) throw new ToolError('Say what to change: width for tracks, diameter and drill for vias.');
+    const tracks = b.tracks.filter((t) => ids.includes(t.id)), vias = b.vias.filter((v) => ids.includes(v.id));
+    if (width !== undefined && !tracks.length) throw new ToolError('width is for tracks, and none of these ids is a track.');
+    if ((dia !== undefined || drill !== undefined) && !vias.length) throw new ToolError('diameter and drill are for vias, and none of these ids is a via.');
+    if (width !== undefined && !(width >= rules.minTrackWidth - 1e-9 && width <= 10)) throw new ToolError(`width must be between ${rules.minTrackWidth} mm (the minimum in the design rules) and 10 mm.`);
+    const newTracks = width === undefined ? [] : tracks.filter((t) => Math.abs(t.width - width) > 1e-9).map((t): Track => ({ ...t, width }));
+    const newVias = dia === undefined && drill === undefined ? [] : vias.map((v): Via => ({ ...v, dia: dia ?? v.dia, drill: drill ?? v.drill })).filter((v, i) => v.dia !== vias[i].dia || v.drill !== vias[i].drill);
+    for (const v of newVias) ringed(p, v.dia, v.drill);
+    if (!newTracks.length && !newVias.length) throw new ToolError('They are that already: there is nothing to change.');
+
+    const changed = new Set([...newTracks, ...newVias].map((q) => q.id));
+    // The quick test looks at other nets only, so the pieces as they were are not in their own way.
+    const others = copperItems(p);
+    for (const t of newTracks) {
+      const hit = inTheWay(others, t.net, [{ prim: trackPrim(t), layers: [t.layer] }], rules.clearance);
+      if (hit) throw new ToolError(`Not changed, nothing was changed: at ${width} mm the piece ${t.id} from (${um(t.x1)}, ${um(t.y1)}) to (${um(t.x2)}, ${um(t.y2)}) on ${t.layer} ${tooNear(hit, rules.clearance)}, which is at (${um(hit.item.x)}, ${um(hit.item.y)}). Leave that piece out, move what is in the way, or take a width that fits.`);
+    }
+    for (const v of newVias) {
+      const hit = inTheWay(others, v.net, [{ prim: viaPrim(v), layers: 'all' }], rules.clearance);
+      if (hit) throw new ToolError(`Not changed, nothing was changed: at ${v.dia} mm the via ${v.id} at (${um(v.x)}, ${um(v.y)}) ${tooNear(hit, rules.clearance)}, which is at (${um(hit.item.x)}, ${um(hit.item.y)}).`);
+    }
+    const put = (board: Project['board']): Project['board'] => ({ ...board, tracks: board.tracks.map((t) => newTracks.find((n) => n.id === t.id) ?? t), vias: board.vias.map((v) => newVias.find((n) => n.id === v.id) ?? v) });
+    const next: Project = { ...p, board: put(b) };
+    const judged = newErrors(p, next, changed);
+    if (judged.errors.length) throw new ToolError(`Not changed, nothing was changed: ${judged.errors.slice(0, 4).join('; ')}.`);
+    edit(ctx, (d) => {
+      d.board = put(d.board);
+    });
+    return {
+      ...(newTracks.length ? {
+        tracks_changed: newTracks.length, width_was: unique(tracks.filter((t) => changed.has(t.id)).map((t) => t.width)).sort((x, y) => x - y), width_now: width,
+        a_track_that_wide_carries_a: Object.fromEntries(unique(newTracks.map((t) => t.layer)).map((l) => [l, amps(trackAmps(rules, l, width!))])),
+      } : {}),
+      ...(newVias.length ? { vias_changed: newVias.length, size_now: unique(newVias.map((v) => `${v.dia}/${v.drill}`)), a_via_like_that_carries_a: amps(viaAmps(Math.min(...newVias.map((v) => v.drill)))) } : {}),
+      ...(changed.size < ids.length ? { left_as_they_were: ids.length - changed.size } : {}),
+      ...(judged.warnings.length ? { warnings: judged.warnings } : {}),
+    };
+  },
+
+  move_copper(input, ctx) {
+    const p = doc.get();
+    const b = p.board, rules = b.rules;
+    const id = String(input.id ?? '').trim();
+    const x = Number(input.x), y = Number(input.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new ToolError('x and y must be numbers, in mm.');
+    const via = b.vias.find((v) => v.id === id), track = b.tracks.find((t) => t.id === id);
+    if (!via && !track) throw new ToolError(`There is no track or via "${id}" on the board. look_at_board gives the ids of what is there now.`);
+    if (track && input.end !== 'start' && input.end !== 'end') throw new ToolError('For a track say which end: "start" or "end" (look_at_board lists a piece from its start to its end).');
+    const net = (via ?? track)!.net;
+    const [ox, oy] = via ? [via.x, via.y] : input.end === 'start' ? [track!.x1, track!.y1] : [track!.x2, track!.y2];
+    if (Math.hypot(x - ox, y - oy) < 1e-6) throw new ToolError('It is there already.');
+
+    // What ends at the old point: with a via there, the tracks of every layer; without one, those of the track's own layer.
+    const here = (px: number, py: number): boolean => Math.hypot(px - ox, py - oy) <= JOINED;
+    const hub = via ?? (input.alone ? undefined : b.vias.find((v) => v.net === net && here(v.x, v.y)));
+    const along = input.alone ? [] : b.tracks.filter((t) => t.net === net && t.id !== id && (hub || t.layer === track!.layer) && (here(t.x1, t.y1) || here(t.x2, t.y2)));
+    const moved = (t: Track, first: boolean, second: boolean): Track => ({ ...t, ...(first ? { x1: x, y1: y } : {}), ...(second ? { x2: x, y2: y } : {}) });
+    const newTracks = [
+      ...(track ? [moved(track, input.end === 'start', input.end === 'end')] : []),
+      ...along.map((t) => moved(t, here(t.x1, t.y1), here(t.x2, t.y2))),
+    ];
+    const newVias = hub ? [{ ...hub, x, y }] : [];
+    const flat = newTracks.find((t) => Math.hypot(t.x2 - t.x1, t.y2 - t.y1) < 1e-6);
+    if (flat) throw new ToolError(`Not moved, nothing was changed: the piece ${flat.id} would have no length left. Take it away with remove_copper first, or move to another point.`);
+
+    const changed = new Set([...newTracks, ...newVias].map((q) => q.id));
+    // The quick test looks at other nets only, so the pieces as they were are not in their own way.
+    const others = copperItems(p);
+    for (const t of newTracks) {
+      const hit = inTheWay(others, net, [{ prim: trackPrim(t), layers: [t.layer] }], rules.clearance);
+      if (hit) throw new ToolError(`Not moved, nothing was changed: the piece ${t.id} from (${um(t.x1)}, ${um(t.y1)}) to (${um(t.x2)}, ${um(t.y2)}) on ${t.layer} ${tooNear(hit, rules.clearance)}, which is at (${um(hit.item.x)}, ${um(hit.item.y)}). look_at_board there shows what room there is.`);
+    }
+    for (const v of newVias) {
+      const hit = inTheWay(others, net, [{ prim: viaPrim(v), layers: 'all' }], rules.clearance);
+      if (hit) throw new ToolError(`Not moved, nothing was changed: the via at (${um(x)}, ${um(y)}) ${tooNear(hit, rules.clearance)}, which is at (${um(hit.item.x)}, ${um(hit.item.y)}) on ${hit.item.layers.length > 1 ? 'all layers' : hit.item.layers[0]}. A via needs room on every layer.`);
+    }
+    const put = (board: Project['board']): Project['board'] => ({ ...board, tracks: board.tracks.map((t) => newTracks.find((n) => n.id === t.id) ?? t), vias: board.vias.map((v) => newVias.find((n) => n.id === v.id) ?? v) });
+    const next: Project = { ...p, board: put(b) };
+    const judged = newErrors(p, next, changed);
+    if (judged.errors.length) throw new ToolError(`Not moved, nothing was changed: ${judged.errors.slice(0, 4).join('; ')}.`);
+    const before = openOf(p, net), now = openOf(next, net);
+    edit(ctx, (d) => {
+      d.board = put(d.board);
+    });
+    return {
+      moved: { ...(newVias.length ? { via: newVias[0].id } : {}), ...(newTracks.length ? { track_ends: newTracks.map((t) => t.id) } : {}) },
+      net, from: [um(ox), um(oy)], to: [um(x), um(y)],
+      open_connections_of_net: { before, now },
+      ...(now > before ? { note: 'The copper came apart by this: something it was joined to at the old point stayed behind (a pad does not move, and with alone nothing else does).' } : {}),
+      ...(judged.warnings.length ? { warnings: judged.warnings } : {}),
+    };
+  },
+
+  place_vias(input, ctx) {
+    const p = doc.get();
+    const b = p.board, rules = b.rules;
+    const items = copperItems(p);
+    const { dia, drill } = viaSize(p, input);
+    const byPoints = input.points !== undefined, beside = typeof input.beside === 'string' ? input.beside.trim() : '';
+    if (byPoints === !!beside) throw new ToolError('Give either points (with net), or beside (a solder pad) with count.');
+    const holes = boardHoles(p).map((h) => ({ prim: h.prim, label: h.label }));
+    const refused: { at: [number, number]; why: string }[] = [];
+    const vias: Via[] = [], tracks: Track[] = [];
+    let net: string;
+
+    /** The hole of another via or pin that a new hole would stand too near, in words. */
+    const holeInTheWay = (v: Via): string | null => {
+      const hole: Prim = { pts: [v.x, v.y], r: v.drill / 2 };
+      const hit = holes.find((h) => primGap(h.prim, hole) < rules.minHoleGap - 5e-4);
+      return hit ? `its hole would be ${mm(Math.max(0, primGap(hit.prim, hole)))} mm from ${hit.label}, and the rule is ${rules.minHoleGap} mm` : null;
+    };
+    const take = (v: Via, t: Track | null): void => {
+      vias.push(v);
+      if (t) tracks.push(t);
+      holes.push({ prim: { pts: [v.x, v.y], r: v.drill / 2 }, label: 'another of these vias' });
+    };
+
+    if (byPoints) {
+      const flat = (input.points as unknown[]).map(Number);
+      if (flat.length < 2 || flat.length % 2 || flat.some((v) => !Number.isFinite(v))) throw new ToolError('points must be x1, y1, x2, y2, ...: an even count of numbers, in mm.');
+      if (flat.length / 2 > MOST_VIAS) throw new ToolError(`That is ${flat.length / 2} vias; ${MOST_VIAS} is the most in one go.`);
+      net = typeof input.net === 'string' ? input.net.trim() : '';
+      if (!net) throw new ToolError('Give the net of the vias.');
+      knownNet(p, net);
+      for (let i = 0; i < flat.length; i += 2) {
+        const v: Via = { id: uid('v'), net, x: flat[i], y: flat[i + 1], dia, drill };
+        const hit = inTheWay(items, net, [{ prim: viaPrim(v), layers: 'all' }], rules.clearance);
+        const why = hit ? `it ${tooNear(hit, rules.clearance)}, which is at (${um(hit.item.x)}, ${um(hit.item.y)}) on ${hit.item.layers.length > 1 ? 'all layers' : hit.item.layers[0]}` : holeInTheWay(v);
+        if (why) refused.push({ at: at(v), why });
+        else take(v, null);
+      }
+    } else {
+      const pads = padsNamed(p, items, beside);
+      const pad = pads[0];
+      if (!pad.net) throw new ToolError(`${beside} is not connected to anything in the schematic, so a via beside it would join nothing.`);
+      if (pad.layers.length > 1) throw new ToolError(`${beside} has a hole and is on every layer already: it needs no via.`);
+      if (typeof input.net === 'string' && input.net.trim() && input.net.trim() !== pad.net) throw new ToolError(`${beside} is on ${pad.net}, not on ${input.net.trim()}.`);
+      net = pad.net;
+      const count = input.count === undefined ? 2 : Math.round(Number(input.count));
+      if (!(count >= 1 && count <= 12)) throw new ToolError('count must be between 1 and 12.');
+      const fits = roomOn(p), all = copperLayers(b.copperLayers), inside = heatPad(pad);
+      const solder = items.filter((it) => it.kind === 'pad' && it.layers.length === 1);
+      // The short track to the pad: as wide as the net's tracks where that is no wider than the via, and thinner where it has to be.
+      const widths = unique([Math.min(dia, trackWidthOf(rules, net)), 0.6, 0.5, 0.4, 0.3, 0.25]).filter((w) => w <= dia + 1e-9 && w >= rules.minTrackWidth - 1e-9).sort((m, n) => n - m);
+      for (const q of viaSpots(pad, rules, dia, drill)) {
+        if (vias.length >= count) break;
+        const v: Via = { id: uid('v'), net, x: q.x, y: q.y, dia, drill };
+        if (holeInTheWay(v)) continue;
+        // Off the solder of every other pad, and with room on every layer.
+        if (solder.some((it) => it !== pad && primGap(it.prim, { pts: [q.x, q.y], r: dia / 2 }) < VIA_GAP)) continue;
+        if (!fits(viaPrim(v), net, all, items)) continue;
+        const ends = { x1: pad.x, y1: pad.y, x2: q.x, y2: q.y };
+        const width = inside ? 0 : widths.find((w) => fits(trackPrim({ ...ends, width: w }), net, pad.layers, items));
+        if (width === undefined) continue;
+        take(v, inside ? null : { id: uid('t'), net, layer: pad.layers[0], width, ...ends });
+      }
+    }
+
+    // The rule check has the last word on what the quick tests let through; what it refuses goes, and the rest is asked about again.
+    let warnings: string[] = [];
+    for (let round = 0; round < 4 && vias.length; round++) {
+      const next: Project = { ...p, board: { ...b, tracks: [...b.tracks, ...tracks], vias: [...b.vias, ...vias] } };
+      const fresh = new Set([...vias, ...tracks].map((q) => q.id));
+      const found = runDrc(next).filter((v) => v.code !== 'unrouted' && v.ids?.some((id) => fresh.has(id)));
+      const errors = found.filter((v) => v.severity === 'error');
+      warnings = unique(found.filter((v) => v.severity === 'warning' && !v.accepted).map((v) => v.message)).slice(0, 6);
+      if (!errors.length) break;
+      for (const e of errors) {
+        for (const v of vias.filter((q) => e.ids!.includes(q.id) || tracks.some((t) => e.ids!.includes(t.id) && t.x2 === q.x && t.y2 === q.y))) {
+          refused.push({ at: at(v), why: e.message });
+          vias.splice(vias.indexOf(v), 1);
+          const t = tracks.findIndex((k) => k.x2 === v.x && k.y2 === v.y);
+          if (t >= 0) tracks.splice(t, 1);
+        }
+      }
+    }
+    if (!vias.length) {
+      throw new ToolError(byPoints
+        ? `None placed, nothing was changed: ${refused.slice(0, 4).map((r) => `at (${r.at[0]}, ${r.at[1]}) ${r.why}`).join('; ')}.`
+        : `None placed, nothing was changed: there is no room for a via of ${dia} mm beside ${beside} that keeps every rule on all layers. look_at_board there shows what is in the way; a smaller via (diameter, drill) may fit.`);
+    }
+    const before = openOf(p, net);
+    edit(ctx, (d) => {
+      d.board.vias.push(...vias);
+      d.board.tracks.push(...tracks);
+    });
+    const next = doc.get();
+    const nextItems = copperItems(next), fills = zoneFills(next);
+    const first = vias[0];
+    const joins = Object.fromEntries(copperLayers(b.copperLayers).map((l) => [l, restsOn(nextItems.filter((it) => it.id !== first.id), fills, next, net, l, first.x, first.y, dia / 2)] as const).filter(([, on]) => on));
+    return {
+      placed: vias.map((v) => ({ via: v.id, at: at(v) })), net, size: `${dia}/${drill}`,
+      ...(tracks.length ? { joined_to_the_pad_by: tracks.map((t) => t.id) } : {}),
+      together_they_carry_a: amps(vias.length * viaAmps(drill)),
+      the_first_joins: Object.keys(joins).length ? joins : 'nothing yet: draw a track to it',
+      ...(refused.length ? { not_placed: refused.slice(0, MOST) } : {}),
+      ...(!byPoints && vias.length < (input.count === undefined ? 2 : Math.round(Number(input.count))) ? { note: `There was room for ${vias.length} only.` } : {}),
+      open_connections_of_net: { before, now: openOf(next, net) },
+      ...(warnings.length ? { warnings } : {}),
+    };
+  },
+};
+
+/** One line for the chat transcript and the status bar. */
+export function describeCopperCall(name: string, i: Input): string | null {
+  switch (name) {
+    case 'copper_between': return `Following the copper from ${String(i.from ?? '')} to ${String(i.to ?? '')}`;
+    case 'change_copper': return `Changing ${Array.isArray(i.ids) ? i.ids.length : 0} piece${Array.isArray(i.ids) && i.ids.length === 1 ? '' : 's'} of copper`;
+    case 'move_copper': return 'Moving a piece of copper';
+    case 'place_vias': return i.beside ? `Placing vias beside ${String(i.beside)}` : `Placing ${Array.isArray(i.points) ? i.points.length / 2 : 0} vias${i.net ? ` of ${String(i.net)}` : ''}`;
+    default: return null;
+  }
+}

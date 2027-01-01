@@ -26,7 +26,7 @@ const WIDER = [1, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3];
 /** A ground via counts as a pad's own when it is no further from it than this. */
 const VIA_REACH = 1.2;
 /** Gap between a solder pad and the via beside it, so that solder stays on the pad. */
-const VIA_GAP = 0.1;
+export const VIA_GAP = 0.1;
 /** Below this a pad belongs to a fine-pitch chip, which takes little current per pin. */
 const FINE = 0.45;
 const BULK = 0.9e-6;
@@ -196,6 +196,42 @@ function wanting(p: Project, wants: readonly GroundWant[], items: readonly Coppe
 /** The pads among these that are short of their vias as the board stands. */
 export const groundShort = (p: Project, wants: readonly GroundWant[]): string[] => [...new Set(wanting(p, wants, copperItems(p)).filter((q) => q.have < q.want.count).map((q) => q.want.label))];
 
+/** A pad large enough both ways to be there for heat and current: its vias go into it. */
+export const heatPad = (pad: CopperItem): boolean => Math.min(pad.bbox.x2 - pad.bbox.x1, pad.bbox.y2 - pad.bbox.y1) >= HEAT_PAD;
+
+/**
+ * Where the vias of one solder pad can go, the nearest first: into it where it is large enough to be
+ * there for heat, from its middle outwards; else beside it, clear of it by what keeps the solder on the
+ * pad and no further off than still counts as its own. Whether there is room at a place is for the
+ * caller to say.
+ */
+export function viaSpots(pad: CopperItem, rules: Project['board']['rules'], dia = rules.viaDia, drill = rules.viaDrill): { x: number; y: number; far: number }[] {
+  const spots: { x: number; y: number; far: number }[] = [], r = dia / 2;
+  if (heatPad(pad)) {
+    // In the pad, from its middle outwards, with a little more than the least between them.
+    const pitch = Math.max(dia, drill + rules.minHoleGap) + 0.2;
+    for (let i = -4; i <= 4; i++) {
+      for (let j = -4; j <= 4; j++) {
+        const x = Math.round((pad.x + i * pitch) * 1000) / 1000, y = Math.round((pad.y + j * pitch) * 1000) / 1000;
+        // Wholly on the pad: its rim all round.
+        if (Array.from({ length: 8 }, (_, a) => (a * Math.PI) / 4).every((a) => primPointGap(pad.prim, x + r * Math.cos(a), y + r * Math.sin(a)) <= 0)) spots.push({ x, y, far: Math.hypot(i, j) });
+      }
+    }
+  } else {
+    for (let a = 0; a < 16; a++) {
+      const dx = Math.cos((a * Math.PI) / 8), dy = Math.sin((a * Math.PI) / 8);
+      for (let d = 0.2; d < 6; d += 0.05) {
+        const x = Math.round((pad.x + dx * d) * 1000) / 1000, y = Math.round((pad.y + dy * d) * 1000) / 1000;
+        const gap = primPointGap(pad.prim, x, y) - r;
+        if (gap < VIA_GAP) continue;
+        if (gap > VIA_REACH) break;
+        spots.push({ x, y, far: gap });
+      }
+    }
+  }
+  return spots.sort((a, b) => a.far - b.far);
+}
+
 /**
  * Vias from solder pads to the pour of their net on another layer, each beside its pad with a short
  * track to it: the nearest place that keeps every rule and leaves the solder on the pad. The large
@@ -217,31 +253,8 @@ export function groundVias(p: Project, wants: readonly GroundWant[], fits: Retur
     const { label, net, count } = want;
     for (const { pad, below } of wanting(p, [want], items)) {
       let have = wanting(p, [want], [pad], made.map((m) => m.via))[0].have;
-      const spots: { x: number; y: number; far: number }[] = [];
-      const inside = Math.min(pad.bbox.x2 - pad.bbox.x1, pad.bbox.y2 - pad.bbox.y1) >= HEAT_PAD;
-      if (inside) {
-        // In the pad, from its middle outwards, with a little more than the least between them.
-        const pitch = Math.max(rules.viaDia, rules.viaDrill + rules.minHoleGap) + 0.2;
-        for (let i = -4; i <= 4; i++) {
-          for (let j = -4; j <= 4; j++) {
-            const x = Math.round((pad.x + i * pitch) * 1000) / 1000, y = Math.round((pad.y + j * pitch) * 1000) / 1000;
-            // Wholly on the pad: its rim all round.
-            if (Array.from({ length: 8 }, (_, a) => (a * Math.PI) / 4).every((a) => primPointGap(pad.prim, x + r * Math.cos(a), y + r * Math.sin(a)) <= 0)) spots.push({ x, y, far: Math.hypot(i, j) });
-          }
-        }
-      }
-      for (let a = 0; a < 16 && !inside; a++) {
-        const dx = Math.cos((a * Math.PI) / 8), dy = Math.sin((a * Math.PI) / 8);
-        for (let d = 0.2; d < 6; d += 0.05) {
-          const x = Math.round((pad.x + dx * d) * 1000) / 1000, y = Math.round((pad.y + dy * d) * 1000) / 1000;
-          const gap = primPointGap(pad.prim, x, y) - r;
-          if (gap < VIA_GAP) continue;
-          if (gap > VIA_REACH) break;
-          spots.push({ x, y, far: gap });
-        }
-      }
-      spots.sort((a, b) => a.far - b.far);
-      for (const q of spots) {
+      const inside = heatPad(pad);
+      for (const q of viaSpots(pad, rules)) {
         if (have >= count) break;
         const via: Via = { id: `vpw${label}-${have}`, net, x: q.x, y: q.y, dia: rules.viaDia, drill: rules.viaDrill };
         const hole: Prim = { pts: [q.x, q.y], r: via.drill / 2 };

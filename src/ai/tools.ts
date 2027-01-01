@@ -25,6 +25,8 @@ import { isOnBoard } from '../pcb/autoplace';
 import { BOARD_TOOLS, boardHandlers } from './boardTools';
 import { describeRouteCall, ROUTE_TOOLS, routeHandlers } from './routeTools';
 import { AREA_TOOLS, areaHandlers, describeAreaCall } from './areaTools';
+import { COPPER_TOOLS, copperHandlers, describeCopperCall } from './copperTools';
+import { describeExportCall, EXPORT_TOOLS, exportHandlers } from './exportTools';
 import { SIM_TOOLS, simHandlers } from './simTools';
 import { edit, type Handler, type Input, num, obj, type Schema, str, type ToolContext, ToolError } from './toolkit';
 import type { CadPart } from '../parts/types';
@@ -169,6 +171,8 @@ export const TOOLS: Anthropic.Beta.BetaTool[] = [
   ...BOARD_TOOLS,
   ...ROUTE_TOOLS,
   ...AREA_TOOLS,
+  ...COPPER_TOOLS,
+  ...EXPORT_TOOLS,
 ].map((t) => ({ ...t, eager_input_streaming: true }));
 
 // ------------------------------------------------------------- validation
@@ -739,6 +743,8 @@ const handlers: Record<string, Handler> = {
   ...boardHandlers,
   ...routeHandlers,
   ...areaHandlers,
+  ...copperHandlers,
+  ...exportHandlers,
 };
 
 export { newToolContext, type ToolContext } from './toolkit';
@@ -810,6 +816,6 @@ export function describeCall(name: string, input: unknown): string {
     case 'check_board': return 'Checking the board';
     case 'accept_warnings': return i.bring_back === true ? 'Making accepted warnings count again' : `Accepting ${Array.isArray(i.warnings) ? i.warnings.length : 0} warning${Array.isArray(i.warnings) && i.warnings.length === 1 ? '' : 's'} as harmless here`;
     case 'set_pin_use': return `Noting what ${Array.isArray(i.pins) ? i.pins.join(', ') : ''} ${Array.isArray(i.pins) && i.pins.length === 1 ? 'is' : 'are'} for`;
-    default: return describeRouteCall(name, i) ?? describeAreaCall(name, i) ?? name;
+    default: return describeRouteCall(name, i) ?? describeAreaCall(name, i) ?? describeCopperCall(name, i) ?? describeExportCall(name, i) ?? name;
   }
 }

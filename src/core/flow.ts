@@ -13,6 +13,8 @@ export interface Place {
   /** What it carries at the usual rise, A. Pads and pours take whatever comes. */
   amps: number;
   next: number[];
+  /** For a piece of a pour: which pour, and which piece of its fill. */
+  pour?: { zone: string; piece: number };
 }
 
 export interface NetCopper {
@@ -108,7 +110,7 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
           let p = pieces.get(k);
           if (p === undefined) {
             p = places.length;
-            places.push({ item: null, amps: Infinity, next: [] });
+            places.push({ item: null, amps: Infinity, next: [], pour: { zone: z.id, piece: k } });
             pieces.set(k, p);
           }
           join(p, i);
@@ -196,3 +198,57 @@ export function carried(c: NetCopper, from: number[], to: number[], enough = Inf
   for (let i = 0; i < n; i++) if (via[2 * i] !== -1 && via[2 * i + 1] === -1) narrow.push(i);
   return { amps, narrow };
 }
+
+export interface Way {
+  /** The places on the way in order, from one of those it starts at to one of those it leads to. */
+  places: number[];
+  /** What this way carries by itself: what its thinnest place does. */
+  amps: number;
+  /** The length of its tracks, mm. */
+  length: number;
+}
+
+/**
+ * The one way through the copper that carries most, and the shortest of those: what somebody who
+ * follows the copper from the one to the other would walk along. Null where it does not lead there.
+ * (What gets across by all ways together is `carried`; side by side they add up, and this is one of them.)
+ */
+export function bestWay(c: NetCopper, from: number[], to: number[]): Way | null {
+  const n = c.places.length, goal = new Set(to);
+  /** The places reached from the start through places good for at least `least`, each with the one it was reached from. */
+  const walk = (least: number): { end: number; back: Int32Array } | null => {
+    // Shortest first, by the length of track gone along, and by the number of pieces where that is the same.
+    const back = new Int32Array(n).fill(-1), cost = new Float64Array(n).fill(Infinity), done = new Uint8Array(n);
+    for (const i of from) if (c.places[i].amps >= least) cost[i] = 0;
+    for (;;) {
+      let i = -1;
+      for (let k = 0; k < n; k++) if (!done[k] && cost[k] < Infinity && (i < 0 || cost[k] < cost[i])) i = k;
+      if (i < 0) return null;
+      if (goal.has(i)) return { end: i, back };
+      done[i] = 1;
+      for (const k of c.places[i].next) {
+        if (done[k] || c.places[k].amps < least) continue;
+        const more = cost[i] + lengthOf(c.places[k]) + 1e-6;
+        if (more < cost[k]) {
+          cost[k] = more;
+          back[k] = i;
+        }
+      }
+    }
+  };
+  // The most that one way carries: the largest of the figures places are good for at which the copper still leads there.
+  const steps = [...new Set(c.places.map((p) => p.amps))].sort((a, b) => a - b);
+  let lo = 0, hi = steps.length - 1;
+  if (!walk(steps[0] ?? 0)) return null;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (walk(steps[mid])) lo = mid;
+    else hi = mid - 1;
+  }
+  const found = walk(steps[lo])!, places: number[] = [];
+  for (let i = found.end; i >= 0; i = found.back[i]) places.unshift(i);
+  return { places, amps: steps[lo], length: places.reduce((s, i) => s + lengthOf(c.places[i]), 0) };
+}
+
+/** How far a current goes along a place: the length of a track, and nothing for a pad, a via or a pour. */
+const lengthOf = (p: Place): number => (p.item?.kind === 'track' ? Math.hypot(p.item.prim.pts[2] - p.item.prim.pts[0], p.item.prim.pts[3] - p.item.prim.pts[1]) : 0);

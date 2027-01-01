@@ -6,7 +6,7 @@
 // A track or via is put down only where the rule check has nothing against it. What a person
 // may force with Shift an assistant may not: it gets told what is in the way instead.
 import type Anthropic from '@anthropic-ai/sdk';
-import type { Board, CopperLayer, Project, Track, Via } from '../core/types';
+import type { CopperLayer, Project, Track, Via } from '../core/types';
 import { analyzeConnectivity, boardPolygons, copperItems, type CopperItem } from '../core/board';
 import { DRIFT_CODES, runDrc } from '../core/drc';
 import { type BBox, bboxOverlap, pointInPoly, pointPolyEdgeDist, polyBBox } from '../core/geom';
@@ -18,7 +18,8 @@ import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { inTheWay, tooNear } from '../pcb/handRoute';
 import { isOnBoard } from '../pcb/autoplace';
-import { edit, type Handler, type Input, num, obj, pourLine, str, takeable, takeBack, ToolError } from './toolkit';
+import { edit, type Handler, type Input, num, obj, pourLine, projectGone, str, takeable, takeBack, ToolError } from './toolkit';
+import { boardStates, when } from './boardStates';
 
 const LAYER = { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'] };
 
@@ -78,12 +79,12 @@ export const ROUTE_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'save_board',
-    description: 'Remember the board as it is now (placement, tracks, vias, pours, outline, rules) under a name, so that restore_board can bring it back. Do it before trying something that may come out worse: another arrangement, routing again. States are kept until the page is reloaded or another project is opened; the project file does not hold them.',
+    description: 'Remember the board as it is now (placement, tracks, vias, pours, outline, rules) under a name, so that restore_board can bring it back. Do it before trying something that may come out worse: another arrangement, routing again. States are kept in the browser beside the project, the last 12 of them: they are still there after the page was reloaded or the program closed (get_board lists them). They are not in the project file or its backup copies.',
     input_schema: obj({ name: str('A name to find it by, e.g. "16 open". Default: numbered') }),
   },
   {
     name: 'restore_board',
-    description: 'Put the board back to a state remembered with save_board. The schematic is not touched. The person can undo this like any other change.',
+    description: 'Put the board back to a state remembered with save_board, also one from an earlier day (get_board lists what is kept). The schematic is not touched. The person can undo this like any other change.',
     input_schema: obj({ name: str('Name of the state. Default: the one saved last') }),
   },
 ];
@@ -95,7 +96,7 @@ const um = (v: number): number => Math.round(v * 1000) / 1000;
 const mm = (v: number): number => Math.round(v * 100) / 100;
 const strings = (v: unknown): string[] => (Array.isArray(v) ? (v as unknown[]).map((s) => String(s).trim()).filter(Boolean) : []);
 
-const openOf = (p: Project, net?: string): number => {
+export const openOf = (p: Project, net?: string): number => {
   const all = analyzeConnectivity(p).ratsnest;
   return net === undefined ? all.length : all.filter((r) => r.net === net).length;
 };
@@ -126,7 +127,7 @@ export function padsNamed(p: Project, items: CopperItem[], name: string): Copper
 const nearest = (cands: CopperItem[], x: number, y: number): CopperItem => cands.reduce((a, b) => (Math.hypot(b.x - x, b.y - y) < Math.hypot(a.x - x, a.y - y) ? b : a));
 
 /** What copper of the net a point of a new piece rests on, in words; null when on nothing. */
-function restsOn(items: CopperItem[], fills: Map<string, ZoneFill>, p: Project, net: string, layer: CopperLayer, x: number, y: number, r: number): string | null {
+export function restsOn(items: CopperItem[], fills: Map<string, ZoneFill>, p: Project, net: string, layer: CopperLayer, x: number, y: number, r: number): string | null {
   const here = { pts: [x, y], r };
   const hit = items.filter((it) => it.net === net && it.layers.includes(layer) && primGap(here, it.prim) <= 0.005);
   const pad = hit.find((it) => it.kind === 'pad');
@@ -147,18 +148,6 @@ function ruled(p: Project, tracks: Track[], vias: Via[]): { next: Project; warni
 }
 
 const at = (it: CopperItem): string => `(${um(it.x)}, ${um(it.y)})`;
-
-// ------------------------------------------------------------ board states
-
-interface Kept {
-  name: string;
-  board: Board;
-  generation: number;
-}
-const MOST_STATES = 12;
-let kept: Kept[] = [];
-let numbered = 0;
-const states = (): Kept[] => (kept = kept.filter((k) => k.generation === doc.generation));
 
 // ------------------------------------------------------------- the picture
 
@@ -417,16 +406,28 @@ export const routeHandlers: Record<string, Handler> = {
     };
   },
 
-  save_board(input) {
-    const p = doc.get();
-    const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : `state ${++numbered}`;
-    kept = [...states().filter((k) => k.name !== name), { name, board: p.board, generation: doc.generation }].slice(-MOST_STATES);
-    return { saved: name, ...figures(p), states_kept: kept.map((k) => k.name), note: 'Kept until the page is reloaded or another project is opened.' };
+  async save_board(input, ctx) {
+    const p = doc.get(), generation = doc.generation;
+    const have = (await boardStates.list(generation)).states;
+    // Numbered on from the highest number there is, so that no state is written over unasked.
+    const numbered = Math.max(0, ...have.map((k) => Number(/^state (\d+)$/.exec(k.name)?.[1] ?? 0)));
+    const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : `state ${numbered + 1}`;
+    const kept = await boardStates.save(generation, name, p.board, Date.now());
+    if (projectGone(ctx)) throw new ToolError('The person opened another project while this was running.');
+    return {
+      saved: name, ...figures(p), states_kept: kept.states.map((k) => k.name),
+      note: kept.stored
+        ? 'Kept in this browser beside the project: it is still there after the page is reloaded.'
+        : kept.problem
+          ? `Kept until the page is reloaded only: the browser's storage could not be used (${kept.problem}).`
+          : 'Kept until the page is reloaded only: this project has nothing in it that the browser keeps yet.',
+    };
   },
 
-  restore_board(input, ctx) {
-    const all = states();
-    if (!all.length) throw new ToolError('No board state has been saved for this project since the page was opened. save_board keeps one; undo takes back your last changes.');
+  async restore_board(input, ctx) {
+    const found = await boardStates.list(doc.generation);
+    const all = found.states;
+    if (!all.length) throw new ToolError(`No board state is kept for this project${found.problem ? ` that could be read: the browser's storage reported "${found.problem}"` : ''}. save_board keeps one; undo takes back your last changes.`);
     const wanted = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : all[all.length - 1].name;
     const state = all.find((k) => k.name === wanted);
     if (!state) throw new ToolError(`There is no saved state "${wanted}". Saved: ${all.map((k) => `"${k.name}"`).join(', ')}.`);
@@ -437,7 +438,7 @@ export const routeHandlers: Record<string, Handler> = {
     const now = doc.get();
     const behind = runDrc(now).filter((v) => DRIFT_CODES.has(v.code)).length;
     return {
-      restored: wanted, board_was: before, board_now: figures(now),
+      restored: wanted, saved_at: when(state.at), board_was: before, board_now: figures(now),
       ...(behind ? { note: 'The schematic has changed since this state was saved, so the board is behind it: run update_board.' } : {}),
     };
   },

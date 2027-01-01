@@ -104,8 +104,15 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   a track or via is put down only when `inTheWay` (the test the editor's hand routing uses) and then the whole rule
   check have nothing against it, and an assistant cannot force one as a person can with Shift. Everything a tool
   changes goes through `edit` in `toolkit.ts`, which also notes it for the `undo` tool (`takeBack`): a tool that
-  changed the design another way would be invisible to it. `save_board` / `restore_board` keep board states by
-  reference for the page's lifetime, never in the project.
+  changed the design another way would be invisible to it. The same holds for the tools of `copperTools.ts`
+  (`change_copper`, `move_copper`, `place_vias`), which refuse a change only for what it brings: errors of the rule
+  check that name a changed piece and were not there before (`newErrors`).
+- Board states an assistant saves (`save_board` / `restore_board`; `src/ai/boardStates.ts`, rules tested without a
+  browser; `browserStates.ts` is the browser side): kept in the browser beside the project, under the vault's project
+  id, in a database of their own (`circuit-studio-board-states`), as the conversations are; `core/browserRecords.ts`
+  is the storage both use. Never part of `Project`, of a saved file or of a backup copy. A project that has no
+  record yet, or storage that refuses, keeps them for as long as the project is on screen (`loose`), and the tool
+  says which it was.
 - Copper areas: a pour of any shape is a `Zone` like any other, and nothing marks it as an area; what tells a pour over
   the whole board from one is `coversBoard` (`src/ai/toolkit.ts`). A pour that nothing of its net touches has no
   copper (`zoneFills` leaves such pieces out, everywhere: checks, Gerber, 3D); where it would have copper is
@@ -188,8 +195,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1322 passing,
-`npm run test:ui`: 41 passing.
+Working and verified (unit tests + checked in the browser), as of 2026-12-31. `npm test`: 1385 passing,
+`npm run test:ui`: 42 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -412,7 +419,7 @@ KiCad import (2026-12-23, asked for by the user; `src/kicad`, File > Open file o
 
 MCP server (2026-12-23, asked for by the user: "to use it here too"):
 - `.mcp.json` registers `circuit-studio` for Claude Code sessions in this folder (the desktop app's Code tab reads
-  it too); tools show up as `mcp__circuit-studio__<name>`. 52 tools: the assistant's 48 and `app_status`,
+  it too); tools show up as `mcp__circuit-studio__<name>`. 57 tools: the assistant's 53 and `app_status`,
   `use_project`, `new_project`, `show_view`. The instructions it sends are `OUTSIDE_INSTRUCTIONS` (Claude Code shows
   the first 4096 characters; a test keeps them shorter).
 - It works on the project in an open tab, live, and stays in the tab it was first used in (the one used last at that
@@ -680,10 +687,9 @@ missed while finishing that board by hand, router, checker and tools, and said: 
   rule for vias set beside another afterwards (`viaCount.ts`) goes by the width of the track, not by a current (where
   a current is known the router counts them by it, see below); KiCad files carry neither the marks on pins, nor
   accepted warnings, nor the copper thickness; warnings of the schematic check cannot be accepted.
-- Of what the assistant listed, the router followed on 2026-12-30 (next section) and copper areas of any shape on
-  2026-12-31 (the section after it). Not started: the other tools (a path between two pins listed, a track changed
-  in place, several vias at once, export, saved states that outlive the page), and converters with separate
-  transistors with parts placed along the way of the current.
+- Of what the assistant listed, the router followed on 2026-12-30 (next section), and copper areas of any shape
+  and the other tools on 2026-12-31 (the two sections after it). Not started: converters with separate transistors
+  with parts placed along the way of the current.
 
 The router, taught where the current goes (2026-12-30; the second part of what the in-app assistant listed after
 finishing that board by hand; the user: "Start the router"):
@@ -833,6 +839,57 @@ board by hand; the user: "Start with copper areas"):
   middle is. The router's rule for arriving in a piece that waits goes by pads: a track of the net that passes
   over one is not counted. The editor has no tool of its own for these shapes: a person draws a pour corner by
   corner, as before.
+
+The other tools the assistant had asked for (2026-12-31; the user: "Start the tools"):
+- `copper_between` (`src/ai/copperTools.ts`): the copper from one pad to another pad of its net, as the check sees
+  it (`netCopper`). It walks the one way that carries most, and the shortest of those (`bestWay` in `flow.ts`), and
+  says it piece by piece: runs of track of one width with layer, length, ids and what they carry, vias with their
+  size, pads, and pieces of pours with how wide they are at their narrowest on the way (`narrowestBetween`, so an
+  area can be asked about at any time, not only when it is made). Then what that way carries, what all ways
+  together carry (`carried`: side by side they add up), the place that holds the current back with its ids
+  (`narrowPlace`, the check's own words) and what would clear it, and a sentence that holds all this against the
+  current stated for the net, or one given. Where the two are not joined it says what each is joined to. It
+  changes nothing.
+- `change_copper`: another width for pieces of track, several at once (`copper_between` gives the ids of a run),
+  another diameter or drill for vias. `move_copper`: a via, or one end of a piece of track, to another point; what
+  else of the net ends at the old point comes along (the tracks of every layer where a via sits there, those of the
+  piece's own layer otherwise), unless `alone`. `place_vias`: several at once, at points given or `beside` a solder
+  pad: then the places are found (`viaSpots` in `powerCopper.ts`, which the router's ground vias use too: in the
+  pad where it is a large one for heat, else beside it, nearest first) and each is joined to the pad by a short
+  track. All three put nothing down that the editor's hand-routing test (`inTheWay`) or the rule check refuses, and
+  say which piece and what is in the way. Of several vias, those that cannot be placed are named with the reason
+  and the others are placed.
+- Board states that survive the page: see Conventions. `save_board` says whether the state is in the browser's
+  storage or only held for the life of the page; `restore_board` finds states after a reload or on another day and
+  says when the one it put back was saved; `get_board` lists them with that and with their tracks and vias. The
+  last 12 are kept for a project, and they go with the project when it is deleted.
+- `export_files` (`src/ai/exportTools.ts`): "kicad" or "fabrication", made by the code of File > Export for KiCad
+  and of the Fabrication page and saved as they save (a download of the browser). The answer names the file and
+  lists what is in it. For the fabrication files it also says what the board check has against the board:
+  `ready_to_order` is false with an error, an open connection or a part that is still beside the board (which the
+  rule check itself says nothing about), and the note says not to order. The assistants are told to use it only
+  when the person asks for the files.
+- Checked: tests without a browser (`src/core/way.test.ts` for the best way on made-up copper,
+  `src/ai/copperTools.test.ts`, `boardStates.test.ts` with storage that can be told to refuse, `exportTools.test.ts`
+  with the zips read back), and through the real MCP server and page (`e2e/mcp.spec.ts`): a state saved, the page
+  loaded anew, the state listed and put back; the copper between two pads followed; both exports arriving as
+  downloads under the names the answers give. On a backup copy of the user's board of 267 parts, read only:
+  `copper_between` for ten supply nets answers in 2 to 12 ms once the fills are known (0.6 s for the first), and
+  `place_vias` beside a pad takes 1 s, which is the rule check. Deliberate mistakes: 178, five of them in the
+  browser side and run through the page; all noticed in the end, 7 only after tests were added (nothing had held a
+  via of a size of its own on a way, a via of another net at a corner that is moved, a via moved alone onto another
+  net, a via smaller than the net's tracks are wide, a part beside a board that is otherwise finished, storage read
+  before anything was saved, and the number 12 itself). Writing the list took out four conditions that could not
+  change anything.
+- Limits. `copper_between` goes from pad to pad, not from a via or a point; it walks one way and gives the figure
+  for all ways together, without listing the others; a pour of more than 20 000 corners is not measured. `move_copper`
+  does not route: what comes along is stretched to the new point in a straight line. `place_vias` with `beside`
+  looks no further than 1.2 mm from the pad, and only at solder pads. The states are the browser's: another browser
+  or computer does not have them, and a saved file does not carry them. `export_files` saves through the browser,
+  so where the zip lands is the browser's setting, and an assistant outside cannot read the files back.
+- Not checked: with the live assistant; a project with saved states being deleted in the browser (the rule is
+  tested, the hand-over from the project store is not); the states across a real restart of the program (the page
+  loaded anew in the click-through test reads the same storage).
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors

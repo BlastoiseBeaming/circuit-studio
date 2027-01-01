@@ -366,7 +366,7 @@ describe('a board state kept to come back to', () => {
     expect(again).toMatchObject({ states_kept: ['a'], tracks: 2 });
     doc.load(newProject('other'));
     ctx = newToolContext();
-    expect(await fails('restore_board')).toMatch(/No board state has been saved for this project/);
+    expect(await fails('restore_board')).toMatch(/No board state is kept for this project/);
     expect((await call<{ states_kept: string[] }>('save_board', { name: 'b' })).states_kept).toEqual(['b']);
   });
 

@@ -26,6 +26,7 @@ import { applyLayout } from '../pcb/autolayout';
 import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
 import { coversBoard, edit, type Handler, num, obj, pourLine, str, ToolError } from './toolkit';
 import { arrangeLoose } from './draw';
+import { boardStates, when } from './boardStates';
 
 export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
@@ -289,8 +290,9 @@ export const boardHandlers: Record<string, Handler> = {
     };
   },
 
-  get_board() {
+  async get_board() {
     const p = doc.get();
+    const saved = (await boardStates.list(doc.generation)).states;
     const b = p.board;
     const bb = outlineBBox(b.outline);
     const fills = zoneFills(p);
@@ -309,6 +311,7 @@ export const boardHandlers: Record<string, Handler> = {
       tracks: b.tracks.length,
       vias: b.vias.length,
       unrouted_connections: analyzeConnectivity(p).ratsnest.length,
+      ...(saved.length ? { saved_board_states: saved.map((k) => ({ name: k.name, saved_at: when(k.at), tracks: k.board.tracks.length, vias: k.board.vias.length })) } : {}),
       key: 'box is [x1, y1, x2, y2], the space the part needs, in mm; Y points down',
     };
   },

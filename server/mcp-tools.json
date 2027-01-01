@@ -1,5 +1,5 @@
 {
- "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports; a current warning that names a pin which only measures: set_pin_use. accept_warnings sets a harmless warning aside with the reason: say what you accepted. Connections left open: one marked \"left open\" had no room for copper that carries its current, so make room or give that net copper with add_copper_area, never a thin track; otherwise autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
+ "instructions": "Circuit Studio is a program on this computer for designing electronics: schematic, simulation, board layout, 3D view and fabrication files. These tools work on the project that is open in its browser tab. The person sees every change as you make it and can undo it there, so say what you are doing. The app has to be running with its tab open; if a tool says it is not, ask the person to start it (its desktop icon, or start.cmd in its folder).\n\nStart with app_status, then get_design, and reuse what is already there.\n\nSchematic\n- Connect parts by net name with connect. Pins are addressed as REF.PIN by pin NUMBER (U1.8), never by name. Every pin with the same net name is one net; names that differ are not connected, however alike they sound. GND, +3V3, +5V, VBUS and the like are supply rails and get power symbols.\n- For circuits covered by a ready-made block (list_blocks), use place_block: those are checked reference designs, and each comes with a frame that names it. Give sections you build part by part a frame too (add_frame).\n- Never take pin numbers from memory: read them with get_pins, or from what add_component returns.\n- A specific real part: search_parts, then add_component with its lcsc number, which brings its own symbol and footprint. Generic resistors, capacitors and LEDs come from the library; choose_parts finds real ones for all of them at the end.\n- Compute values with calculate. Every supply pin of every chip needs its supply and a 100 nF capacitor close by; mark pins left open on purpose with mark_no_connect.\n- State what each supply must deliver with set_net_current: heat and track widths are judged by it.\n- When you have finished changing the schematic: arrange_schematic (it places the new parts and draws the wires), then run_checks and fix what your changes caused, then simulate and read what it assumed. Correct a wrong assumption with its arguments.\n\nBoard, only when asked for one\n1. update_board, then set_board_outline. 2. place_part for what the use decides: connectors on their edges. 3. set_design_rules (clearance 0.15 and track 0.2 with a 0.4 mm pitch chip) and set_net_current for every supply. 4. add_copper_pour with GND on B.Cu. 5. auto_layout places the rest and routes; it can take a minute. 6. check_board, and fix what it reports; a current warning that names a pin which only measures: set_pin_use. accept_warnings sets a harmless warning aside with the reason: say what you accepted. Connections left open: one marked \"left open\" had no room for copper that carries its current, so make room or give that net copper with add_copper_area, never a thin track; otherwise autoroute with again and another seed keeps the better board; finish the last by hand with look_at_board, route_track and place_via, which refuse what breaks a rule and say why. copper_between two pads shows the copper between them and what holds a current back; change_copper, move_copper and place_vias mend it. save_board, restore_board and undo bring an earlier state back. Never present a board with open connections as finished. export_files only when the person asks for files.\n\nHonesty\n- What you build is a first draft for the person to check against the datasheets: pinout of the exact part, ratings, capacitor voltage, heat. Simulation figures are for typical parts.\n- Do not design circuitry connected directly to mains voltage: use a certified supply module for that side.\n- If a tool reports an error, read it and change course; do not say something was done when the tool said it was not.\n\nChanges you make without a pause of more than a few seconds are one undo step in the app. show_view brings the page you worked on to the front for the person.",
  "tools": [
   {
    "name": "app_status",
@@ -1445,7 +1445,7 @@
   },
   {
    "name": "save_board",
-   "description": "Remember the board as it is now (placement, tracks, vias, pours, outline, rules) under a name, so that restore_board can bring it back. Do it before trying something that may come out worse: another arrangement, routing again. States are kept until the page is reloaded or another project is opened; the project file does not hold them.",
+   "description": "Remember the board as it is now (placement, tracks, vias, pours, outline, rules) under a name, so that restore_board can bring it back. Do it before trying something that may come out worse: another arrangement, routing again. States are kept in the browser beside the project, the last 12 of them: they are still there after the page was reloaded or the program closed (get_board lists them). They are not in the project file or its backup copies.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1460,7 +1460,7 @@
   },
   {
    "name": "restore_board",
-   "description": "Put the board back to a state remembered with save_board. The schematic is not touched. The person can undo this like any other change.",
+   "description": "Put the board back to a state remembered with save_board, also one from an earlier day (get_board lists what is kept). The schematic is not touched. The person can undo this like any other change.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1545,6 +1545,162 @@
     },
     "required": [
      "net"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "copper_between",
+   "description": "Follow the copper from one pad to another pad of the same net and say what it is made of and what it carries: the way that carries most, piece by piece (tracks with layer, width, length and ids, vias, pads, and pours with how wide they are at their narrowest on the way), what that way carries by itself, what all ways together carry (ways side by side add up), and the place that holds the current back, with what would clear it. Use it when check_board says copper is too thin for its current, to see where; before and after widening something; and to ask about a copper area again. Where the two are not joined it says what each is joined to. It changes nothing.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "from": {
+      "type": "string",
+      "description": "Pad to start at, e.g. \"J1.1\""
+     },
+     "to": {
+      "type": "string",
+      "description": "Pad to end at, e.g. \"U3.8\""
+     },
+     "amps": {
+      "type": "number",
+      "description": "Current to hold the copper against, in A. Default: what is stated for the net (set_net_current)"
+     }
+    },
+    "required": [
+     "from",
+     "to"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "change_copper",
+   "description": "Change tracks and vias where they lie, without removing and drawing them again: the width of one or several pieces of track (copper_between gives the ids of a whole run), or the diameter and drill of vias. Nothing is changed if any of them would then touch another net, come nearer to it than the clearance, or break another rule: the answer says which piece and what is in the way.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Ids of the track pieces and vias to change"
+     },
+     "width": {
+      "type": "number",
+      "description": "New width in mm for the tracks among them"
+     },
+     "diameter": {
+      "type": "number",
+      "description": "New pad diameter in mm for the vias among them"
+     },
+     "drill": {
+      "type": "number",
+      "description": "New hole diameter in mm for the vias among them"
+     }
+    },
+    "required": [
+     "ids"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "move_copper",
+   "description": "Move a via, or one end of a piece of track, to another point. What else of the same net ends at the old point comes along (the pieces that meet in a corner, the tracks that end on a via), so the copper stays joined; with alone only the one thing moves. Nothing is moved if the copper would then touch another net, come too near it, or break another rule. A pad does not move: an end taken off a pad leaves that connection open, and the answer says so.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Id of the via or the piece of track"
+     },
+     "end": {
+      "type": "string",
+      "enum": [
+       "start",
+       "end"
+      ],
+      "description": "For a track: which of its ends, as look_at_board lists them (from is the start, to the end)"
+     },
+     "x": {
+      "type": "number",
+      "description": "X of the new point in mm"
+     },
+     "y": {
+      "type": "number",
+      "description": "Y of the new point in mm"
+     },
+     "alone": {
+      "type": "boolean",
+      "description": "Move only this, and leave what meets it where it is"
+     }
+    },
+    "required": [
+     "id",
+     "x",
+     "y"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "place_vias",
+   "description": "Put several vias down in one go. Either at points you give, or beside a solder pad: then the places are found for you, as near the pad as there is room (inside it where it is a large pad for heat), each joined to the pad by a short track, which is what a pad that carries amps into a pour or onto another layer needs. Each via is placed only where it keeps every rule; those that cannot be are named with what is in the way, and the others are placed all the same.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "points": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      },
+      "description": "Where the vias go, as a flat list x1, y1, x2, y2, ... in mm. Needs net"
+     },
+     "net": {
+      "type": "string",
+      "description": "Net of the vias. Not needed with beside"
+     },
+     "beside": {
+      "type": "string",
+      "description": "Instead of points: a solder pad to give vias of its own, e.g. \"Q1.2\""
+     },
+     "count": {
+      "type": "number",
+      "description": "With beside: how many. Default 2, at most 12"
+     },
+     "diameter": {
+      "type": "number",
+      "description": "Pad diameter in mm, for these vias only. Default: the board rule"
+     },
+     "drill": {
+      "type": "number",
+      "description": "Hole diameter in mm, for these vias only. Default: the board rule"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "export_files",
+   "description": "Save the design as files on the person's computer, as the File menu and the Fabrication page do. \"kicad\": the whole design as a KiCad project in one zip (schematic, symbols, footprints, design rules, and the board when it has parts). \"fabrication\": what a board house needs in one zip (Gerber layers, drill files, parts list, placement list). The browser puts the zip into its downloads folder. Use it only when the person asks for the files. The answer names the file and what is in it, and says what the checks still have against the design: files of an unfinished board can be made, and should not be ordered.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "what": {
+      "type": "string",
+      "enum": [
+       "kicad",
+       "fabrication"
+      ],
+      "description": "Which files"
+     }
+    },
+    "required": [
+     "what"
     ],
     "additionalProperties": false
    }
