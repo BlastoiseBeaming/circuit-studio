@@ -18,6 +18,7 @@ import { pointInFill, zoneFills } from '../core/zones';
 import { faradsOf, findSwitchers, powerNets, type Switcher } from '../core/switcher';
 import { findFootprint } from '../library';
 import type { AutorouteResult } from './autoroute';
+import { viaSites } from './room';
 
 /** Width the router gives the tracks that carry a regulator's current, mm. */
 export const POWER_WIDTH = 0.5;
@@ -256,19 +257,34 @@ export function groundVias(p: Project, wants: readonly GroundWant[], fits: Retur
     for (const { pad, below } of wanting(p, [want], items)) {
       let have = wanting(p, [want], [pad], made.map((m) => m.via))[0].have;
       const inside = heatPad(pad);
-      for (const q of viaSpots(pad, rules)) {
-        if (have >= count) break;
-        const via: Via = { id: `vpw${label}-${have}`, net, x: q.x, y: q.y, dia: rules.viaDia, drill: rules.viaDrill };
-        const hole: Prim = { pts: [q.x, q.y], r: via.drill / 2 };
-        if (holes.some((h) => primGap(h, hole) < rules.minHoleGap)) continue;
-        if (smd.some((i) => i !== pad && primPointGap(i.prim, q.x, q.y) < r + VIA_GAP)) continue;
-        if (!below.some((z) => pointInPoly(q.x, q.y, z.pts)) || !fits(viaPrim(via), net, all, items)) continue;
-        const ends = { x1: pad.x, y1: pad.y, x2: q.x, y2: q.y };
+      /** A via there, with its short track to the pad where it is not in it: if both have room. */
+      const put = (x: number, y: number): void => {
+        const via: Via = { id: `vpw${label}-${have}`, net, x, y, dia: rules.viaDia, drill: rules.viaDrill };
+        const hole: Prim = { pts: [x, y], r: via.drill / 2 };
+        if (holes.some((h) => primGap(h, hole) < rules.minHoleGap)) return;
+        if (!below.some((z) => pointInPoly(x, y, z.pts)) || !fits(viaPrim(via), net, all, items)) return;
+        const ends = { x1: pad.x, y1: pad.y, x2: x, y2: y };
         const width = inside ? 0 : [0.6, 0.5, 0.4, 0.3, 0.25].find((w) => w >= rules.minTrackWidth && fits(trackPrim({ ...ends, width: w }), net, pad.layers, items));
-        if (width === undefined) continue;
+        if (width === undefined) return;
         holes.push(hole);
         made.push({ label, net, pad, via, track: inside ? null : { id: `tpw${label}-${have}`, net, layer: pad.layers[0], width, ...ends } });
         have++;
+      };
+      for (const q of viaSpots(pad, rules)) {
+        if (have >= count) break;
+        // Off the solder of every other pad.
+        if (!smd.some((i) => i !== pad && primPointGap(i.prim, q.x, q.y) < r + VIA_GAP)) put(q.x, q.y);
+      }
+      // Where the places right beside the pad are taken: wherever else near it a via fits on every layer with its
+      // hole clear of the solder, a straight track from the pad reaches it, and it is near enough to count as the
+      // pad's own. Between the pads of one net in a row there is such room (the via lies on both, its hole between
+      // them), where beside any one of them there is none.
+      if (have < count && !inside) {
+        const reach = Math.hypot(pad.bbox.x2 - pad.bbox.x1, pad.bbox.y2 - pad.bbox.y1) / 2 + VIA_REACH;
+        for (const q of viaSites(p, items, net, pad.x, pad.y, reach, { dia: rules.viaDia, drill: rules.viaDrill }, 40).sites) {
+          if (have >= count) break;
+          if (!q.inPad && primPointGap(pad.prim, q.x, q.y) <= r + VIA_REACH) put(q.x, q.y);
+        }
       }
     }
   }

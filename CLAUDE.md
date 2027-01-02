@@ -201,6 +201,15 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   come round again with the pour as nowhere to arrive (`Fuss.noPour`: tracks all the way). What cannot be had so
   stays open with `failed[].why`: the router lays no copper for a known current that the check would call too thin. Router and check go by the same functions
   (`ampacity.ts`, `flow.ts`, `heat.ts`): change what the check says about copper and you change what the router lays.
+- A connection with no way, in a round of the router (`routeOnce` in `autoroute.ts`): it looks for the cheapest way
+  through what this run laid itself, takes those routes out, and is laid next, whatever its turn (`pending`); what
+  was taken out comes after it, in its own turn. What closes the two cells beside a slanted step is in the way like
+  what closes a cell on the way itself. Where the net has a pour and the fill joins the pad once the track is out,
+  nothing is laid, and the connection is asked about again when the track is back. Whatever is laid a second time
+  (it ended at other copper of its net than it was after, or it was taken out) starts from its other end (`back`).
+  What runs off the grid (the stub out of a narrow pad, the first piece on a pad) is asked of the board itself
+  (`onBoard`: `roomOn` with no copper, which knows the edge, the unplated holes and the areas without copper), and
+  so is every new piece before a route is kept: the router lays nothing that the rule check calls an error.
 - Accepted warnings (`src/core/accept.ts`): a warning of the board check that was looked into is kept in
   `board.accepted` by what it is about (its kind and the ids it names), and `runDrc` marks it (`Violation.accepted`)
   instead of leaving it out. Whoever counts or lists warnings has to set the marked ones apart; errors are never
@@ -248,7 +257,7 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2027-01-01. `npm test`: 1512 passing,
+Working and verified (unit tests + checked in the browser), as of 2027-01-01. `npm test`: 1527 passing,
 `npm run test:ui`: 43 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
@@ -289,6 +298,8 @@ Working and verified (unit tests + checked in the browser), as of 2027-01-01. `n
   (`tight`), what the rounds leave open is tried once more on a 0.05 mm grid round each connection (`closeUp`),
   and a wide track gets several vias where it changes layer (`viaCount.ts`). `seed` gives another order.
   Since 2026-12-30 it knows where a known current goes: see "The router, taught where the current goes" below.
+  Since 2027-01-01 a pin that its own copper shut in is laid before that copper comes back: see "A router that
+  frees the pins it shut in itself" below.
 - Auto-layout (`src/pcb/autolayout.ts`): the RP2040 board (USB-C, regulator, flash, crystal, buttons,
   SWD header; 32 parts, 51 x 34 mm, two layers, clearance 0.15) comes out placed and fully routed in
   about 7 s in the browser. Two arrangements in three are complete (11 of 16; it was 4 before
@@ -1241,10 +1252,100 @@ A second trial, and what it led to (2027-01-01; the user: "Start the second tria
   board, whose widths are all set (674 mm of 1.85 mm track stayed 673).
 - Not checked: a third trial with these fixes in; the assistant inside the app; the user's open project.
 - Limits. A branch is held to twice its pad by the widths the router has maps for: on a board whose widths are
-  thin, ordinary and wide it comes out at the ordinary width. The router's own ground vias do not use the new
-  places between pads (only `place_vias` does). A via is joined by a short piece only when moved by itself, no
+  thin, ordinary and wide it comes out at the ordinary width. (The router's own ground vias did not use the new
+  places between pads then, only `place_vias` did: they do since the next stage.) A via is joined by a short piece only when moved by itself, no
   further than 1.5 mm, and the piece is straight. `get_net` lists the first 80 pads of a net. The hot-loop
   warning is about where parts stand: with the parts fixed it can be left or accepted, as before.
+
+A router that frees the pins it shut in itself (2027-01-01; the user: "Start the router"):
+- Why: routed from nothing, the board of 267 parts came out with 9 connections open, 8 of them at pins that the
+  router's own tracks had shut in, and both trials closed such pins by one recipe: take out what is named, lay
+  the pin, lay the rest again.
+- What was wrong, read off the router's own record of that run (`trace`): it did just that already, and then laid
+  what it had taken out back first. A trunk goes before every signal, and a signal before every net with a pour:
+  so a supply track taken out for a pin was back in its place before the pin was tried again, six times (the most
+  one connection may ask for), and then the pin was left. "boxed in, ripping up +3V3" stood six times in a row
+  for each of those pins, and for a ground pin the same with the three signals round it.
+- Now (see Conventions):
+  1. The connection that routes were taken out for is laid next, whatever its turn.
+  2. Where taking a track out lets the pour in and the pour joins the pad, nothing is laid, and the connection is
+     asked about again once the track is back. (The first version tried it at once there too, found nothing to
+     lay and gave it up: two of sixteen arrangements of the RP2040 board got worse by it.)
+  3. What closes the two cells beside a slanted step is blamed like what closes a cell on the way. The search
+     takes no step between two closed cells; the look for what to take out went by the copper that stands fixed,
+     found such a way and nobody to blame on it ("ripping up nothing", three times in one round of that board).
+  4. Whatever is laid a second time starts from its other end. From a via in the ground plane towards a pad that
+     no pour reaches, the nearest ground is another piece of pour, by one more via, five times over, and then the
+     pad was left: with any order of the connections but the usual one, a pad a round. And a track that was taken
+     out because it shut another in does so again when it is laid the same way. Measured on 64 arrangements of
+     the RP2040 board (32 with no current stated, 32 with 1 A on two supplies): 62 complete with both kinds turned
+     round, 59 with neither, 59 with only what was taken out, 54 with only what ended elsewhere.
+  5. What runs off the grid is asked of the board. A stub out of a narrow pad was held against copper only: in
+     the first runs with the new order one ran 0.165 mm past a mounting hole of a USB connector, where the rule is
+     0.3 mm, a rule error of the router's own making. Every new piece of track is now held against the edge of the
+     board, its unplated holes and the areas without copper before a route is kept.
+  6. The router's own ground vias take the places between pads that `place_vias` has had since the second trial
+     (`groundVias` in `powerCopper.ts`): where nothing is free right beside a pad, wherever near it a via fits
+     with its hole clear of the solder and a straight track from the pad, no further off than counts as its own.
+- Two things were tried and taken out again. Pieces of the run's own copper being taken out in the last pass on
+  the fine grid (a window round one connection, each piece of track a route of its own): with the order right, no
+  board that was measured left it anything to do. And a fresh look at the pours before a connection that is laid
+  at once: they were looked at for it just before, and what was taken out since has only let them grow.
+- Measured on a backup copy of the board of 267 parts routed from nothing (447 connections; open at the end,
+  rounds and work, before / now). The usual order: 9 open after three rounds and the last pass, 133 000 / none open
+  after one round, 19 900 (45 s by itself where it took 210 s). With `seed` 1, 2 and 3: 4, 4 and 4 open, 116 000 to
+  126 000 / none open after two, three and three rounds, 41 000, 91 000 and 84 000. With the plane layers in use:
+  9 open, 155 000 / none open after one round, 21 700. No error in any of them, before or now. Warnings about a
+  current: none, 1, 1, 1 and none before; none, none, 1, 1 and none now (the power-ground pin of one converter,
+  see the limits). Vias on solder pads: 8, 7, 7, 1 and 7 before; 1, 1, 10, 8 and 2 now (a third round, on the
+  finer grid, is what brings them).
+- The RP2040 board, 32 arrangements by work alone, with no current stated and with 1 A on its two supplies
+  (complete, and the work for all of them; before / now): 32 of 32, 283 000 / 31 of 32, 211 000; and 28 of 32,
+  310 000 / 31 of 32, 234 000. The first sixteen, which are the ones the app tries, are all complete both ways (16
+  and 14 before). One arrangement that used to come out complete, number 25, now leaves a connection open either
+  way; four that did not now do. No error in any.
+- Checked: boards made up for each rule (`src/pcb/routeFree.test.ts`: a supply of 5 A that shuts a pin in at a
+  gate and gives way to it; the same with the pin on a net with a pour; two pockets that the pour comes back into;
+  a connection that is dropped after routes were taken out for it; a pin between two slanted supplies, on either
+  side of the board and with a net crossing on the other; a ground pad at the end of a corridor with five others
+  nearer; a narrow pad beside an unplated hole that is too near, one that is just far enough, one on the other
+  side, and with the other end of the pad shut; a pad too near a hole to be joined at all),
+  the ground vias (`routeCurrent.test.ts`: a row of narrow pads, a row of small square ones, copper under the pad,
+  a pad for the heat, a pour on one side only). Deliberate mistakes: of the first 52, 24 were not noticed. Eight
+  went through one test that did not do what it said: the stub past the hole never arose on its board (a cell
+  right at the end of the pad was free), so nothing about stubs was tried by it. Nine more got tests or sharper
+  ones (nothing had held two pads that the pour joins on the side a search starts from, a second connection of
+  the net still open when a track is taken out, a connection whose two ends are both pieces of track, a net on the
+  other side of the board under a corner, a connection dropped right after routes were taken out for it, a via
+  place too far off to be the pad's own, a pour that is not below the first places, small pads whose neighbours
+  are further off than they reach, and the count asked for itself). Four were in code that changed nothing and
+  went: the mark of a trunk kept beside the view it follows from, and a fresh look at the pours before a
+  connection that is laid at once (three of them). Of the eight, one went the same way: asking the board about
+  the piece that joins a stub to the grid, which lies between a stub that was asked about and a cell the grid
+  keeps clear. (Writing the list had already taken out two conditions that could not be false where they stood.) In the
+  end 48, all noticed but five that are left in as they are: a corner that is free being blamed too (nothing
+  is near enough to it to be blamed); corners being asked about at the first cell of a way, where there is no
+  step (the cells it then asks about lie at the rim of the board); no stub being taken as clear of the board
+  without asking (each is then asked, which costs time and nothing else: on a large board that time is why they
+  are not); a stub being asked about only as far as its pad reaches (what is asked about is wide enough by then
+  to see any hole a stub could pass); and the half micron of grace with which the board is asked (a stub that
+  keeps the rule to the hair comes out the same without it here; it is there for sums that come out a hair
+  short, as the rule check allows).
+- Not checked: the tools with the live assistant; the user's open project (a backup copy was read and routed,
+  never changed); a third trial, which would try this stage and the one before it together.
+- Limits. Only copper of the same run is taken out: tracks that were on the board before the router started are
+  never moved, as before. A connection may ask for routes to be taken out six times: two pins that shut each
+  other in can still go to and fro until that runs out, and the small RP2040 board has arrangements where they
+  do. That turning a connection round helps is a measurement on one board and a reason for one of the two kinds:
+  why turning only the connections that ended elsewhere does worse than turning none is not known. A ground pin
+  that 5 A come back through, in a row of pins of other nets, still gets one or two vias where it takes four:
+  there is no place between pads of other nets, and the router does not lead the pin out to where four fit; with
+  two of the five orders the check then warns of it, as it did before with three. A via between two pads counts
+  for each of them, as a via beside two close pads always did: three pads that were to have one each can end
+  up with one between them, which the check then judges. A pad whose middle is nearer than about 0.4 mm to an
+  unplated hole is not joined at all now, where it used to be joined by a track that broke the rule. The
+  allowance (`routeBudget`) was fitted to three rounds of the big board and is as it was: most of it is now
+  left over there.
 
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
@@ -1278,7 +1379,8 @@ or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
 - Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" and the
-  limits of "A trial by a fresh assistant" and "A second trial" above
+  limits of "A trial by a fresh assistant", "A second trial" and "A router that frees the pins it shut in itself"
+  above
 - The current check and the router's trunks: their limits under "The current check", "The router, taught where
   the current goes", "The current check, taught what a pour carries" and "The way back through ground" above;
   what is left of the assistant's second list is named at the end of the first

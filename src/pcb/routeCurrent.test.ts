@@ -62,6 +62,25 @@ const second = (lines: string[]): string[] => lines.filter((l) => l.includes('tr
 /** A pin with a hole: it is on every layer. */
 const PIN: FootprintDef = { id: 'PIN', name: 'PIN', graphics: [], smd: false, pads: [{ number: '1', type: 'thru', shape: 'circle', x: 0, y: 0, w: 1.6, h: 1.6, drill: 0.8 }] };
 
+/** A connector: five narrow pads in a row, the middle three on ground, and a large supply pad beside them. */
+const PLUG5: FootprintDef = {
+  id: 'PLUG5', name: 'PLUG5', graphics: [], smd: true,
+  pads: [
+    ...[-1.3, -0.65, 0, 0.65, 1.3].map((x, i) => ({ number: `${i + 1}`, type: 'smd' as const, shape: 'rect' as const, x, y: 0, w: 0.3, h: 1.2 })),
+    { number: '6', type: 'smd' as const, shape: 'rect' as const, x: 5, y: 0, w: 2, h: 2 },
+  ],
+};
+/** That connector with 3 A through it, a fuse, ground poured on the back, and tracks of other nets across both ends of its row. */
+const plugged = (): Project =>
+  board(30, 14, 2, (put, d) => {
+    d.footprints[PLUG5.id] = PLUG5;
+    d.board.components.push({ id: 'c-J1', ref: 'J1', value: '', footprintId: PLUG5.id, x: 8, y: 7, rot: 0, side: 'top', padNets: { 1: 'SIG', 2: 'GND', 3: 'GND', 4: 'GND', 5: 'SIG2', 6: 'VBUS' } });
+    put('F1', 24, 7, 'VBUS', { w: 2, h: 2 });
+    d.board.tracks.push(wall('above', 'F.Cu', 6, 5.95, 10, 5.95, 'SIG'), wall('below', 'F.Cu', 6, 8.05, 10, 8.05, 'SIG2'));
+    d.board.rules.netCurrents = { VBUS: 3 };
+    d.board.zones.push({ id: 'g', net: 'GND', layer: 'B.Cu', pts: whole(30, 14) });
+  });
+
 /** A connector and a fuse with 5 A between them, 20 mm apart on the front, and whatever else is put there. */
 const supply = (layers: 2 | 4, more: (put: Put, d: Project) => void = () => {}): Project =>
   board(30, 12, layers, (put, d) => {
@@ -650,6 +669,30 @@ describe('the ground pads of parts that carry a current', () => {
     expect(said(apply(p, r), 'via-in-pad')).toEqual([]);
   });
 
+  it('get them between the pads of a row where there is no place beside any one of them', () => {
+    // A connector with five narrow pads in a row, the middle three on ground, and tracks of other nets across both
+    // ends of the row: beside any one ground pad, clear of its neighbours' solder, there is nowhere to go. Between
+    // two of them there is: the via lies on both with its copper, and its hole between them.
+    const p = plugged();
+    const r = autoroute(p);
+    expect(r.failed).toEqual([]);
+    expect(r.ungrounded).toBeUndefined();
+    expect(r.groundVias).toBeGreaterThan(0);
+    // One: it lies within reach of all three pads, and each was to have one.
+    const mine = r.vias.filter((v) => v.net === 'GND');
+    expect(mine).toHaveLength(1);
+    expect(r.groundVias).toBe(1);
+    // Midway between two of the three, within the length of the pads.
+    for (const v of mine) {
+      expect(Math.min(Math.abs(v.x - 7.675), Math.abs(v.x - 8.325))).toBeLessThan(0.05);
+      expect(Math.abs(v.y - 7)).toBeLessThan(0.45);
+    }
+    const done = apply(p, r);
+    expect(errors(done)).toEqual([]);
+    expect(said(done, 'via-in-pad')).toEqual([]);
+    expect(joined(done, 'J1.2', 'J1.3') && joined(done, 'J1.3', 'J1.4')).toBe(true);
+  });
+
   it('share them among the ground pads of the part, and a chip that only may carry the current gets none', () => {
     const p = board(30, 14, 2, (put, d) => {
       put('J1', 5, 7, ['GND', 'VBUS', 'GND'], { w: 1, h: 1.5, pitch: 3, rot: 90 });
@@ -853,6 +896,83 @@ describe('vias for a pad that is named', () => {
     expect(groundShort(p, [{ label: 'C1.1', net: 'GND', count: 1, near: { x: 15, y: 6, reach: 15 } }])).toEqual(['C1.1']);
     // A pad without a pour of its net on another layer is asked for nothing.
     expect(groundShort(produce(p, (d) => { d.board.zones = []; }), [{ label: 'C1.1', net: 'GND', count: 1 }])).toEqual([]);
+  });
+
+  it('are set where there is a place for them and nowhere else, however many are asked for', () => {
+    const made = (p: Project, label: string, count: number) => {
+      const all = groundVias(p, [{ label, net: 'GND', count }], roomOn(p)).made;
+      const done = produce(p, (d) => {
+        for (const m of all) {
+          d.board.tracks.push(...m.tracks);
+          d.board.vias.push(...m.vias);
+        }
+      });
+      return { got: all.flatMap((m) => m.vias), done, pad: copperItems(p).find((i) => i.label === label)! };
+    };
+    // The row of five: one is asked for the middle pad and one is set; twelve are asked for, and there is room
+    // between it and its neighbours only.
+    expect(made(plugged(), 'J1.3', 1).got).toHaveLength(1);
+    const row = made(plugged(), 'J1.3', 12);
+    expect(row.got.length).toBeGreaterThan(1);
+    expect(row.got.length).toBeLessThan(12);
+    expect(errors(row.done)).toEqual([]);
+    expect(said(row.done, 'via-in-pad')).toEqual([]);
+    // A row of small square pads, 0.75 mm apart: the place between two of them is further from the middle of a
+    // pad than the pad reaches, and is found all the same.
+    const small: FootprintDef = {
+      id: 'ROW3', name: 'ROW3', graphics: [], smd: true,
+      pads: [-1.5, -0.75, 0, 0.75, 1.5].map((x, i) => ({ number: `${i + 1}`, type: 'smd' as const, shape: 'rect' as const, x, y: 0, w: 0.4, h: 0.4 })),
+    };
+    const squares = made(board(20, 14, 2, (_, d) => {
+      d.footprints[small.id] = small;
+      d.board.components.push({ id: 'c-J2', ref: 'J2', value: '', footprintId: small.id, x: 10, y: 7, rot: 0, side: 'top', padNets: { 1: 'SIG', 2: 'GND', 3: 'GND', 4: 'GND', 5: 'SIG2' } });
+      d.board.tracks.push(wall('above', 'F.Cu', 7.9, 6.35, 12.1, 6.35, 'SIG'), wall('below', 'F.Cu', 7.9, 7.65, 12.1, 7.65, 'SIG2'));
+      d.board.zones.push({ id: 'g', net: 'GND', layer: 'B.Cu', pts: whole(20, 14) });
+    }), 'J2.3', 2);
+    // (With its hole 0.05 mm into the pad it is for, which is what counts as touching its rim.)
+    expect(squares.got.map((v) => [Math.round(Math.abs(v.x - 10) * 100) / 100, v.y])).toEqual([[0.3, 7], [0.3, 7]]);
+    expect(new Set(squares.got.map((v) => Math.sign(v.x - 10))).size).toBe(2);
+    expect(errors(squares.done)).toEqual([]);
+    expect(said(squares.done, 'via-in-pad')).toEqual([]);
+    // A long narrow pad with other copper under it on the back, so that a via fits only 1.55 mm and more from its
+    // long sides: that is further from it than a via of its own may be (1.5 mm), and none is set.
+    const lone = made(board(20, 14, 2, (put, d) => {
+      put('C1', 10, 7, 'GND', { w: 0.3, h: 1.2 });
+      put('W', 18, 12, 'WALL');
+      d.board.tracks.push(wall('under', 'B.Cu', 10, 6.4, 10, 7.6, 'WALL', 2.38));
+      d.board.zones.push({ id: 'g', net: 'GND', layer: 'B.Cu', pts: whole(20, 14) });
+    }), 'C1.1', 4);
+    expect(lone.got).toEqual([]);
+    // With the other copper a little narrower there are places 1.45 mm from the pad, and they are taken.
+    const nearer = made(board(20, 14, 2, (put, d) => {
+      put('C1', 10, 7, 'GND', { w: 0.3, h: 1.2 });
+      put('W', 18, 12, 'WALL');
+      d.board.tracks.push(wall('under', 'B.Cu', 10, 6.4, 10, 7.6, 'WALL', 2.2));
+      d.board.zones.push({ id: 'g', net: 'GND', layer: 'B.Cu', pts: whole(20, 14) });
+    }), 'C1.1', 4);
+    expect(nearer.got.length).toBeGreaterThan(1);
+    expect(errors(nearer.done)).toEqual([]);
+    const off = nearer.got.map((v) => primPointGap(nearer.pad.prim, v.x, v.y));
+    expect(Math.min(...off)).toBeGreaterThan(1.4);
+    expect(Math.max(...off)).toBeLessThanOrEqual(0.3 + 1.2 + 1e-6);
+    // A pad that is there for the heat: every one of them inside it, and none beside it when it is full.
+    const hot = made(board(20, 14, 2, (put, d) => {
+      put('U1', 10, 7, 'GND', { w: 2.4, h: 2.4 });
+      d.board.zones.push({ id: 'g', net: 'GND', layer: 'B.Cu', pts: whole(20, 14) });
+    }), 'U1.1', 40);
+    expect(hot.got.length).toBeGreaterThan(3);
+    expect(hot.got.length).toBeLessThan(40);
+    expect(hot.got.every((v) => Math.abs(v.x - 10) <= 1.2 - v.dia / 2 + 1e-6 && Math.abs(v.y - 7) <= 1.2 - v.dia / 2 + 1e-6)).toBe(true);
+    expect(errors(hot.done)).toEqual([]);
+    expect(runDrc(hot.done).filter((v) => v.code === 'loose-via')).toEqual([]);
+    // A pour that lies to one side of the pad only: the vias go where it is, though the places on the other side come first.
+    const west = made(board(20, 14, 2, (put, d) => {
+      put('C1', 10, 7, 'GND', { w: 0.5, h: 0.5 });
+      d.board.zones.push({ id: 'g', net: 'GND', layer: 'B.Cu', pts: [0.5, 0.5, 9.6, 0.5, 9.6, 13.5, 0.5, 13.5] });
+    }), 'C1.1', 2);
+    expect(west.got).toHaveLength(2);
+    expect(west.got.every((v) => v.x < 9.6)).toBe(true);
+    expect(errors(west.done)).toEqual([]);
   });
 });
 

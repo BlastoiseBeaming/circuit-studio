@@ -10,8 +10,8 @@
 //
 // Connections are laid one after another, so an early track can box in a later
 // net. When that happens the router looks for the cheapest way through the
-// tracks it laid itself, rips those up, routes the boxed-in connection, and
-// puts the ripped ones back in the queue.
+// tracks it laid itself, rips those up, routes the boxed-in connection at once,
+// whatever its turn, and puts the ripped ones back in the queue.
 //
 // Pads too fine for the grid are left by an "escape": a short stub along the
 // pad's own centre line, as wide as its neighbours allow, that joins the grid
@@ -1018,6 +1018,22 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     if (has.size || ungrounded.length) opts.trace?.(`ground vias for ${[...has].join(', ') || 'none'}${ungrounded.length ? `; no room beside ${ungrounded.join(', ')}` : ''}`);
   };
 
+  // What runs off the grid has to be asked of the board itself: the grid is what knows where the board ends, where
+  // its unplated holes are and where no copper may be, and a stub along a pad's axis, or the piece from the middle
+  // of a pad to the first cell, is laid between its points.
+  const boardRoom = roomOn(project, 5e-4);
+  const onBoard = (prim: Prim): boolean => boardRoom(prim, '', [], []);
+  /** Whether nothing of the kind is near enough to a pad for any stub out of one end of it to run into: then none is asked about. */
+  const stubsFree = new Map<string, boolean>();
+  const freeOf = (pad: CopperItem, dir: number): boolean => {
+    const name = `${pad.key}|${dir}`, known = stubsFree.get(name);
+    if (known !== undefined) return known;
+    const { ux, uy, half, narrow } = padAxis(pad.prim), far = half + ESCAPE_REACH + g;
+    const free = onBoard(trackPrim({ x1: pad.x, y1: pad.y, x2: pad.x + dir * ux * far, y2: pad.y + dir * uy * far, width: Math.max(narrow, rules.trackWidth, 0.25) + 3 * g }));
+    stubsFree.set(name, free);
+    return free;
+  };
+
   interface Escape {
     /** Grid cell (with layer) where the stub joins the grid. */
     at: number;
@@ -1032,9 +1048,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const name = layers[layer];
     const far = ESCAPE_REACH + 3;
     const near = others.filter((o) => o.layers.includes(name) && o.bbox.x1 < pad.x + far && o.bbox.x2 > pad.x - far && o.bbox.y1 < pad.y + far && o.bbox.y2 > pad.y - far);
-    const clear = (seg: { x1: number; y1: number; x2: number; y2: number; width: number }): boolean => {
+    const clear = (seg: { x1: number; y1: number; x2: number; y2: number; width: number }, free: boolean): boolean => {
       const sp = trackPrim(seg);
-      return near.every((o) => primGap(sp, o.prim) >= rules.clearance - 4e-4);
+      return near.every((o) => primGap(sp, o.prim) >= rules.clearance - 4e-4) && (free || onBoard(sp));
     };
     const usable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
     const wide = maps.get(w)!, slim = maps.get(nw)!;
@@ -1043,10 +1059,11 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const stubs = [...new Set([Math.min(w, narrow), 0.25, 0.2, nw].filter((v) => v >= nw - 1e-9 && v <= Math.min(w, Math.max(narrow, nw)) + 1e-9))].sort((a, b) => b - a);
     const out: Omit<Escape, 'value'>[] = [];
     for (const dir of [1, -1]) {
+      const free = freeOf(pad, dir);
       let fallback: Omit<Escape, 'value'> | null = null, found: Omit<Escape, 'value'> | null = null;
       for (let d = Math.max(0, half - 0.1); d <= half + ESCAPE_REACH && !found; d += 0.1) {
         const ex = pad.x + dir * ux * d, ey = pad.y + dir * uy * d;
-        const width = stubs.find((v) => clear({ x1: pad.x, y1: pad.y, x2: ex, y2: ey, width: v }));
+        const width = stubs.find((v) => clear({ x1: pad.x, y1: pad.y, x2: ex, y2: ey, width: v }, free));
         if (width === undefined) break; // something is in the way, and stays in the way further out
         const i0 = Math.floor((ex - x0) / g), j0 = Math.floor((ey - y0) / g);
         const cells = [[i0, j0], [i0 + 1, j0], [i0, j0 + 1], [i0 + 1, j0 + 1]]
@@ -1059,7 +1076,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
           // Where the full width does not fit: the narrowest the connection allows at that very place.
           if (!roomy && (fallback || !usable(floor ? maps.get(floor(at))! : slim, at))) continue;
           const joint = { x1: ex, y1: ey, x2: cx(i), y2: cy(j), width };
-          if (off > 1e-6 && !clear(joint)) continue;
+          // (The joint lies between a stub that was asked of the board and a cell that the grid keeps clear of it.)
+          if (off > 1e-6 && !clear(joint, true)) continue;
           const way = { at, layer, length: d + off, segments: [{ x1: pad.x, y1: pad.y, x2: ex, y2: ey, width }, ...(off > 1e-6 ? [joint] : [])] };
           if (roomy) found = way;
           else fallback = way;
@@ -1086,6 +1104,16 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   };
 
   const heavyOrder = [...new Set(items.filter((it) => it.kind === 'pad' && (heavyNets.has(it.net) || (trunks.has(it.net) && early(it.net))) && isPowerPad(it.net, it.label)).map((it) => it.net))];
+  /** A connection in the queue. */
+  interface Job { r: RatLine; rank: number; key: string; len: number }
+  /**
+   * The connection that had routes taken out for it. It is laid next, whatever the turn of the ones that were
+   * taken out: a trunk goes before every signal and a signal before every net with a pour, so that a trunk taken
+   * out for a pin it shut in was back in its place before the pin was tried again, as often as the pin asked.
+   */
+  interface Pending { job: Job; view: (net: string) => ReturnType<typeof analyzeConnectivity> }
+  let pending: Pending | null = null;
+  const keyOf = (r: RatLine): string => `${r.net}|${r.x1.toFixed(3)},${r.y1.toFixed(3)}|${r.x2.toFixed(3)},${r.y2.toFixed(3)}`;
   const conn0 = analyzeConnectivity(unpouredBoard, items);
   const attempted = new Set<string>();
   const retaken = new Map<string, number>();
@@ -1135,9 +1163,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       const there = new Set(partsAt(q.to, q.x2, q.y2));
       return partsAt(q.from, q.x1, q.y1).some((part) => there.has(part));
     };
-    const queue = (ratsnest: RatLine[]) => ratsnest
+    const queue = (ratsnest: RatLine[]): Job[] => ratsnest
       .filter((r) => !opts.nets || opts.nets.includes(r.net))
-      .map((r) => ({ r, rank: sibling(r) ? 0 : rankOf(r), key: `${r.net}|${r.x1.toFixed(3)},${r.y1.toFixed(3)}|${r.x2.toFixed(3)},${r.y2.toFixed(3)}`, len: Math.hypot(r.x2 - r.x1, r.y2 - r.y1) * shuffle(r.net, r.from, r.to) }))
+      .map((r) => ({ r, rank: sibling(r) ? 0 : rankOf(r), key: keyOf(r), len: Math.hypot(r.x2 - r.x1, r.y2 - r.y1) * shuffle(r.net, r.from, r.to) }))
       .filter((t) => !attempted.has(t.key))
       // Nets that got boxed in go first, then those that failed in earlier rounds, then the currents of a regulator, then shortest first.
       .sort((a, b) => Number(urgent.has(b.r.net)) - Number(urgent.has(a.r.net)) || (failures.get(b.r.net) ?? 0) - (failures.get(a.r.net) ?? 0) || b.rank - a.rank || a.len - b.len);
@@ -1145,22 +1173,29 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     // find once the signals are in place, whereas an early via beside a pad can block its
     // neighbours' way out. It also means the pours, which take long to work out, need not be
     // refilled after every signal track: until their turn comes they are simply left out.
+    // Where the net has a pour, taking a track out can be all it took: the fill comes in where the track was and
+    // joins the two by itself. Then there is nothing to lay first, and the connection is asked about again when
+    // what was taken out is back.
     const wanted = (net: string): boolean => !opts.nets || opts.nets.includes(net);
-    let view = plainOf;
-    let todo = queue(netOrder.filter((n) => !poured.has(n) && wanted(n)).flatMap((n) => plainOf(n).ratsnest));
-    let trunkOnly = false;
-    if (todo.length && heavyOrder.length) {
+    const first: Pending | null = pending && pending.view(pending.job.r.net).ratsnest.some((q) => keyOf(q) === pending!.job.key) ? pending : null;
+    pending = null;
+    let view: Pending['view'] = plainOf;
+    let todo: Job[] = first ? [first.job] : queue(netOrder.filter((n) => !poured.has(n) && wanted(n)).flatMap((n) => plainOf(n).ratsnest));
+    /** Among the parts a current goes through only: the other pads of the net are left out of it. */
+    const trunkOnly = (): boolean => view === trunkOf || view === dropOf;
+    // (The pours are as they were looked at for it before: what was taken out since has only let them grow.)
+    if (first) view = first.view;
+    else if (todo.length && heavyOrder.length) {
       // The parts a current goes through are joined to each other first, as if nothing else were
       // on their nets: before the signals take the room, and so that the shortest way from coil to
       // connector does not lead over the pad of some resistor, and the whole current with it.
       const trunk = queue(heavyOrder.filter((n) => !poured.has(n) && wanted(n)).flatMap((n) => trunkOf(n).ratsnest.filter((q) => !sibling(q))));
       if (trunk.length) {
         todo = trunk;
-        trunkOnly = true;
         view = trunkOf;
       }
     }
-    if (!trunkOnly && !dropsOver) {
+    if (!trunkOnly() && !dropsOver) {
       // Then the same parts on nets that have a pour drop into it, each by vias enough for the current,
       // while there is still room beside their pads.
       const nets = heavyOrder.filter((n) => poured.has(n) && trunks.has(n) && wanted(n));
@@ -1170,13 +1205,12 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         const into = queue(nets.flatMap((n) => dropOf(n).ratsnest));
         if (into.length) {
           todo = into;
-          trunkOnly = true;
           view = dropOf;
         }
       }
-      dropsOver = !trunkOnly;
+      dropsOver = !trunkOnly();
     }
-    if (!trunkOnly && !grounded) {
+    if (!trunkOnly() && !grounded) {
       // The trunks stand: now the ground vias of the same parts, before the signals take the places beside their pads.
       grounded = true;
       ground(grounds.filter((w) => soon.has(w.label)));
@@ -1192,12 +1226,21 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       if (audit()) continue;
       break;
     }
-    const { r, key, rank } = todo[0];
+    const { key, rank } = todo[0];
+    // What is laid a second time starts from its other end, and the time after from this one again. A route ends
+    // at the first copper of its net that it meets, which need not be what this connection was after: from a via
+    // in the net's pour towards a pad the pour does not reach, that is another piece of the pour, time after time,
+    // each with a via of its own and the pad no nearer, where from the pad there is one thing to do. And a route
+    // that was taken out because it shut another in, laid again the same way, shuts it in again. (Measured on 64
+    // arrangements of the RP2040 board: 62 come out complete so, 59 with every connection laid from the same end
+    // each time, and no more with only the one or only the other kind turned round.)
+    const back = (retaken.get(key) ?? 0) % 2 === 1, there = todo[0].r;
+    const r: RatLine = back ? { ...there, from: there.to, to: there.from, x1: there.x2, y1: there.y2, x2: there.x1, y2: there.y1 } : there;
     const conn = view(r.net);
     effort += TRY_MS + ITEM_MS * items.length + CELL_MS * plane * L;
     attempted.add(key);
     const id = idOf(r.net);
-    const mine = items.filter((it) => it.net === r.net && !(trunkOnly && it.kind === 'pad' && !isPowerPad(it.net, it.label)));
+    const mine = items.filter((it) => it.net === r.net && !(trunkOnly() && it.kind === 'pad' && !isPowerPad(it.net, it.label)));
     const passable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
     const endOf = (label: string, x: number, y: number): CopperItem | undefined => mine.find((it) => it.label === label && Math.abs(it.x - x) < 1e-6 && Math.abs(it.y - y) < 1e-6) ?? mine.find((it) => it.label === label);
     const srcItem = endOf(r.from, r.x1, r.y1);
@@ -1669,6 +1712,16 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
             const q = c + dj * W + di;
             if (!viaOk(q) || !passable(tierOwners[linkTier], l * plane + q) || !passable(tierOwners[linkTier], prevLayer * plane + q)) blame(cx(q % W), cy((q / W) | 0), l, true);
           }
+          // A step across a corner passes between two cells, and the search takes it only where both are free:
+          // closed by what this run laid, they are as much in the way as a closed cell on the way itself.
+          if (prevLayer === l) {
+            const i = c % W, j = (c / W) | 0, pi = prevCell % W, pj = (prevCell / W) | 0;
+            for (const q of i !== pi && j !== pj ? [pj * W + i, j * W + pi] : []) {
+              if (open(l * plane + q)) continue;
+              contested[l * plane + q] += CONTEST_COST;
+              blame(cx(q % W), cy((q / W) | 0), l, false);
+            }
+          }
           prevLayer = l;
           prevCell = c;
           if (open(at) && !(viaHere && !viaOk(c))) continue;
@@ -1682,9 +1735,10 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
           for (const rt of victims) attempted.delete(rt.key);
           unlay([...victims]);
           poursStale = board.zones.length > 0;
-          // The copper this search was set up on has changed: come round again for the same connection.
+          // The copper this search was set up on has changed: come round again for the same connection, at once.
           attempted.delete(key);
           urgent.add(r.net);
+          pending = { job: todo[0], view };
           continue;
         }
       }
@@ -1820,14 +1874,15 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         const tp = trackPrim(t);
         const tb = primBBox(tp);
         const hit = others.find((it) => it.layers.includes(t.layer) && !(it.bbox.x1 > tb.x2 + rules.clearance || it.bbox.x2 < tb.x1 - rules.clearance || it.bbox.y1 > tb.y2 + rules.clearance || it.bbox.y2 < tb.y1 - rules.clearance) && primGap(tp, it.prim) < rules.clearance - tol);
-        if (!hit) {
+        // And off the edge of the board, its unplated holes and the areas without copper, as the grid keeps every piece that runs on it.
+        if (!hit && onBoard(tp)) {
           newTracks[k] = t;
           break;
         }
         const less = Math.hypot(t.x2 - t.x1, t.y2 - t.y1) <= SHORT ? [...tiers].reverse().find((v) => v < t.width - 1e-9) : undefined;
         if (less === undefined) {
           clean = false;
-          opts.trace?.(`${r.net} ${r.from} > ${r.to}: dropped, the track (${t.x1},${t.y1})-(${t.x2},${t.y2}) on ${t.layer} would be ${primGap(tp, hit.prim).toFixed(3)} mm from ${hit.label} (${hit.net || 'no net'})`);
+          opts.trace?.(`${r.net} ${r.from} > ${r.to}: dropped, the track (${t.x1},${t.y1})-(${t.x2},${t.y2}) on ${t.layer} would be ${hit ? `${primGap(tp, hit.prim).toFixed(3)} mm from ${hit.label} (${hit.net || 'no net'})` : 'too near the edge of the board, an unplated hole or an area without copper'}`);
           break;
         }
         t = { ...t, width: less };
