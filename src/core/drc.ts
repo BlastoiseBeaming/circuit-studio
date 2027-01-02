@@ -10,6 +10,7 @@ import { boardHeat } from './heat';
 import { keepoutAreas, reachesInto } from './keepout';
 import { placedGraphics } from './labels';
 import { strokeWidth, textStrokes } from './strokeFont';
+import { senseProblems } from './sense';
 import { switcherProblems } from './switcherCheck';
 import { planeLayers, pointInFill, zoneFills } from './zones';
 import { findFootprint } from '../library';
@@ -169,7 +170,7 @@ export function runDrc(project: Project): Violation[] {
     if (t.net && !padNets.has(t.net)) out.push({ severity: 'warning', code: 'stale-net', message: `Track belongs to net ${t.net}, which no longer has any pads`, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, layer: t.layer, ids: [t.id] });
   }
 
-  out.push(...holeProblems(project, items), ...looseCopper(project, items), ...silkProblems(project), ...switcherProblems(project, items), ...boardHeat(project, items), ...boardDrift(project));
+  out.push(...holeProblems(project, items), ...looseCopper(project, items), ...silkProblems(project), ...switcherProblems(project, items), ...boardHeat(project, items), ...senseProblems(project, items), ...boardDrift(project));
   return markAccepted(out, board.accepted);
 }
 

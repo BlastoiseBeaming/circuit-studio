@@ -7,10 +7,11 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import type { CopperLayer, Project, Zone } from '../core/types';
 import { analyzeConnectivity, copperItems, type CopperItem } from '../core/board';
+import { isGroundNetName } from '../core/build';
 import { outlineAlong, outlineAround } from '../core/areaShapes';
 import { widthOn } from '../core/ampacity';
 import { netCopper, throughPour, withPourWidths } from '../core/flow';
-import { amount, LEEWAY, thinTracks } from '../core/heat';
+import { amount, belowStated, LEEWAY, thinTracks } from '../core/heat';
 import { bboxOverlap, outlineBBox, pointInPoly, polyArea, polyBBox, selfCrossing } from '../core/geom';
 import { primGap, primOutline } from '../core/shapes';
 import { narrowestBetween, pointInFill, unfedFills, zoneFills, type ZoneFill } from '../core/zones';
@@ -264,15 +265,26 @@ export const areaHandlers: Record<string, Handler> = {
     const relief = (['none', 'through-hole', 'all'] as const).find((r) => r === input.relief) ?? 'none';
     const id = uid('z');
     const zone: Zone = { id, net, layer, pts: pts.map(um), ...(relief === 'through-hole' ? {} : { relief }) };
+    // What the copper of the net was short of its current by before, to be held against what it is short by now:
+    // an area is laid to mend that, and its answer has to say whether it did.
+    const stated = p.board.rules.netCurrents?.[net] ?? 0;
+    const was = stated > 0 || isGroundNetName(net) ? belowStated(p, copperItems(p), net).map((v) => v.message) : [];
     edit(ctx, (d) => {
       if (old) d.board.zones = d.board.zones.filter((o) => o.id !== old.id);
       d.board.zones.push(zone);
     });
     const now = doc.get();
+    const is = was.length ? belowStated(now, copperItems(now), net).map((v) => v.message) : [];
     return {
       id, net, layer, corners: pts.length / 2, extent: [mm(box.x1), mm(box.y1), mm(box.x2), mm(box.y2)],
       ...(old ? { took_away: `${old.net} on ${old.layer} (${old.id})` } : {}),
       ...areaReport(now, zone),
+      ...(was.length ? {
+        short_of_its_current_before: was.slice(0, 3),
+        short_of_its_current_now: is.length
+          ? is.join('|') === was.join('|') ? 'The same: this area changed nothing about it. The copper that holds the current back does not lie in it, or does not end in it (a piece of track counts from the pad it ends on to where it comes into the copper of the area).' : is.slice(0, 3)
+          : `Nothing: the copper of ${net} carries its current in full now.`,
+      } : {}),
     };
   },
 };

@@ -44,6 +44,10 @@ describe('checking the layout of a switching regulator', () => {
     expect(v).toHaveLength(1);
     expect(v[0].message).toMatch(/^C[12], the closest large capacitor on \+5V, is \d+\.\d mm from U1\.4 and its ground side \d+\.\d mm from U1\.2/);
     expect(v[0].severity).toBe('warning');
+    // It says how near is near enough: the two distances together, and what the check is content with.
+    const said = /is (\d+\.\d) mm from U1\.4 and its ground side (\d+\.\d) mm from U1\.2.*The two distances come to (\d+\.\d) mm together, and the check is content from 7 mm down$/.exec(v[0].message)!;
+    expect(Math.abs(Number(said[1]) + Number(said[2]) - Number(said[3]))).toBeLessThan(0.11);
+    expect(Number(said[3])).toBeGreaterThan(7);
     // Its supply pad alone at the pin does not do: the current comes back through ground.
     const x = u.x > 20 ? 3 : 37;
     const turned = produce(stepDownGood(), (d) => { Object.assign(d.board.components.find((c) => c.ref === 'D1')!, { x, y: 4 }); });

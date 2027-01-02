@@ -196,8 +196,13 @@ function wanting(p: Project, wants: readonly GroundWant[], items: readonly Coppe
   return out;
 }
 
-/** The pads among these that are short of their vias as the board stands. */
-export const groundShort = (p: Project, wants: readonly GroundWant[]): string[] => [...new Set(wanting(p, wants, copperItems(p)).filter((q) => q.have < q.want.count).map((q) => q.want.label))];
+/** The pads among these that are short of their vias as the board stands, each with how many it has and how many it was to have. */
+export function groundLack(p: Project, wants: readonly GroundWant[]): { label: string; have: number; count: number }[] {
+  const out = new Map<string, { label: string; have: number; count: number }>();
+  for (const q of wanting(p, wants, copperItems(p))) if (q.have < q.want.count && !out.has(q.want.label)) out.set(q.want.label, { label: q.want.label, have: q.have, count: q.want.count });
+  return [...out.values()];
+}
+export const groundShort = (p: Project, wants: readonly GroundWant[]): string[] => groundLack(p, wants).map((q) => q.label);
 
 /** A pad large enough both ways to be there for heat and current: its vias go into it. */
 export const heatPad = (pad: CopperItem): boolean => Math.min(pad.bbox.x2 - pad.bbox.x1, pad.bbox.y2 - pad.bbox.y1) >= HEAT_PAD;

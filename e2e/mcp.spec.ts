@@ -327,3 +327,66 @@ test('says when a strip of copper is too thin for its current, in the board chec
     mcp.close();
   }
 });
+
+test('says where a pin that measures a current is joined away from its resistor, in the board check and in the panel, and lists copper that is a little short of its current', async ({ app }, info) => {
+  const mcp = new Mcp();
+  try {
+    const name = `sense ${Date.now()}`;
+    await named(app, name);
+    await mcp.ask('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+    await expect.poll(async () => (await mcp.tool('use_project', { name })).text).toBe(JSON.stringify({ working_on: name }));
+    const ask = async <T>(tool: string, args: unknown = {}): Promise<T> => {
+      const r = await mcp.tool(tool, args);
+      expect(r.isError, r.text).toBe(false);
+      return JSON.parse(r.text) as T;
+    };
+    // 3 A come in at J1, go through a resistor of 10 milliohms and leave at J2; an amplifier measures across it.
+    for (const ref of ['J1', 'J2']) await ask('add_component', { device: 'Conn_01x02', ref });
+    await ask('add_component', { device: 'R', ref: 'R1', value: '10m', footprint: 'R_2512' });
+    await ask('add_component', { device: 'Opamp_SOT23-5', ref: 'U1' });
+    await ask('connect', { net: 'VIN', pins: ['J1.1', 'R1.1', 'U1.3'] });
+    await ask('connect', { net: 'VLOAD', pins: ['R1.2', 'J2.1', 'U1.4'] });
+    await ask('connect', { net: 'GND', pins: ['J1.2', 'J2.2', 'U1.2'] });
+    await ask('update_board');
+    await ask('set_board_outline', { shape: 'rectangle', width: 50, height: 24 });
+    await ask('place_part', { ref: 'J1', x: 6, y: 14 });
+    await ask('place_part', { ref: 'R1', x: 25, y: 14 });
+    await ask('place_part', { ref: 'J2', x: 44, y: 14 });
+    await ask('place_part', { ref: 'U1', x: 25, y: 6 });
+    await ask('set_net_current', { nets: ['VIN', 'VLOAD'], amps: 3 });
+    type Seen = { pads: { pad: string; at: [number, number] }[] };
+    const pads = (await Promise.all(['J1', 'R1', 'J2', 'U1'].map((at) => ask<Seen>('look_at_board', { at, radius: 6, picture: false })))).flatMap((q) => q.pads);
+    const at = (pad: string): [number, number] => pads.find((q) => q.pad === pad)!.at;
+    // The copper of the current: 0.6 mm where 3 A ask for 0.9, good for 2.8 A between two pads 16 mm apart, which
+    // the check lets pass; and 0.9 mm behind the resistor.
+    await ask('route_track', { from: 'J1.1', to: 'R1.1', width: 0.6 });
+    await ask('route_track', { from: 'R1.2', to: 'J2.1', width: 0.9 });
+    const first = await ask<{ warnings: string[]; short_of_the_stated_current?: string[]; short_means?: string }>('check_board');
+    expect(first.warnings.filter((w) => /^VIN|^VLOAD|measures/.test(w))).toEqual([]);
+    expect(first.short_of_the_stated_current).toHaveLength(1);
+    expect(first.short_of_the_stated_current![0]).toMatch(/^VIN: up to 3 A go through [JR]\d\.1, and the copper between it and [JR]\d\.1 is good for about 2\.8 A: a track only 0\.60 mm wide\. Make it about 0\.90 mm wide, or use a copper pour \(near [\d.]+, [\d.]+\)$/);
+    expect(first.short_means).toMatch(/^No warnings: /);
+
+    // Pin 3 of the amplifier, led onto that track 8 mm before the resistor: it measures those 8 mm too.
+    const [jx, jy] = at('J1.1'), [rx, ry] = at('R1.1'), back = 8 / Math.hypot(rx - jx, ry - jy);
+    const tap = [Math.round((rx + (jx - rx) * back) * 100) / 100, Math.round((ry + (jy - ry) * back) * 100) / 100];
+    const wrong = await ask<{ pieces: string[] }>('route_track', { from: 'U1.3', points: tap });
+    const said = (await ask<{ warnings: string[] }>('check_board')).warnings.filter((w) => w.includes('measures the current'));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(/^U1\.3 measures the current through R1 by the voltage across it, and its copper joins VIN about [67](\.\d)? mm of track before the pad of the resistor: about [56](\.\d)? mΩ of copper that the current goes through are measured with the 10 mΩ of R1, which reads up to [56]\d % too much\. Lead it to R1\.1 by a track of its own that joins nothing else of VIN on the way \(near [\d.]+, [\d.]+\) \[w[0-9a-z]{7}\]$/);
+    await tab(app, 'PCB');
+    await panel(app, 'Checks');
+    const row = app.locator('.check-row.warning', { hasText: 'U1.3 measures the current through R1' });
+    await expect(row).toHaveCount(1);
+    await app.screenshot({ path: info.outputPath('sense.png') });
+
+    // Taken away and led to the pad of the resistor itself: nothing is said any more.
+    await ask('remove_copper', { ids: wrong.pieces });
+    await ask('route_track', { from: 'U1.3', to: 'R1.1', width: 0.2 });
+    await ask('route_track', { from: 'U1.4', to: 'R1.2', width: 0.2 });
+    expect((await ask<{ warnings: string[] }>('check_board')).warnings.filter((w) => w.includes('measures the current'))).toEqual([]);
+    await expect(row).toHaveCount(0);
+  } finally {
+    mcp.close();
+  }
+});

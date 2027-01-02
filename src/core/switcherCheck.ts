@@ -97,7 +97,7 @@ function check(project: Project, s: Switcher, items: CopperItem[], pads: Map<str
       .sort((p, q) => p.a + p.b - (q.a + q.b))[0];
     if (!near || near.a + near.b <= LOOP_MAX) continue;
     const pin = (p: typeof h.at): string => `${p.ref}.${p.pads[0]}`;
-    warn('hot-loop', `${near.c.ref}, the closest large capacitor on ${h.net}, is ${mm(near.a)} from ${pin(h.at)} and its ground side ${mm(near.b)} from ${pin(h.ground)}. ${s.chip} switches the current in that loop on and off, so it makes noise by its size: put the capacitor right at both pins`,
+    warn('hot-loop', `${near.c.ref}, the closest large capacitor on ${h.net}, is ${mm(near.a)} from ${pin(h.at)} and its ground side ${mm(near.b)} from ${pin(h.ground)}. ${s.chip} switches the current in that loop on and off, so it makes noise by its size: put the capacitor right at both pins. The two distances come to ${mm(near.a + near.b)} together, and the check is content from ${LOOP_MAX} mm down`,
       supply[0], [near.c.ref, h.at.ref]);
   }
 

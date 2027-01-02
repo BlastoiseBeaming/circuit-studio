@@ -39,7 +39,7 @@ import { type Prim, copperLayers, padHole, primBBox, primGap, primPointGap, trac
 import { analyzeConnectivity, copperItems, courtyardBBox, type CopperItem, type RatLine } from '../core/board';
 import { boardHoles } from '../core/drc';
 import { planeLayers, pointInFill, unfedFills, zoneFills } from '../core/zones';
-import { currentParts, groundParts, idlePads, LEEWAY, thinTracks, trackWidthOf } from '../core/heat';
+import { currentParts, groundParts, idlePads, LEEWAY, sensing, thinTracks, trackWidthOf } from '../core/heat';
 import { copperOf, neckAmps, RISE, trackAmps, viaAmps, widthForCurrent, widthOn } from '../core/ampacity';
 import { pourGraph } from '../core/section';
 import { carried, netCopper, type Place, withPourWidths } from '../core/flow';
@@ -47,7 +47,7 @@ import { keepoutAreas } from '../core/keepout';
 import { findSwitchers, powerNets } from '../core/switcher';
 import { findFootprint } from '../library';
 import { trimLooseEnds } from './looseEnds';
-import { carriesPower, finishPower, groundShort, groundVias, powerPads, POWER_WIDTH, regulatorGrounds, roomOn, type GroundWant } from './powerCopper';
+import { carriesPower, finishPower, groundLack, groundVias, powerPads, POWER_WIDTH, regulatorGrounds, roomOn, type GroundWant } from './powerCopper';
 import { isGroundNetName } from '../core/build';
 import { moreVias } from './viaCount';
 
@@ -102,8 +102,10 @@ export interface AutorouteResult {
   power?: string[];
   /** Vias set for the ground pads of parts that carry a current, into the ground pour: they are among `vias`, and no connection was open for them. */
   groundVias?: number;
-  /** Such ground pads that got no via of their own: there was no room beside them. */
+  /** Such ground pads that got fewer vias of their own than they were to have: there was no room beside them for more. */
   ungrounded?: string[];
+  /** The same pads with how many vias each has and how many what comes back through it takes. */
+  groundLack?: { label: string; have: number; count: number }[];
 }
 
 const BLOCKED = -1;
@@ -137,6 +139,8 @@ const RIP_COST = 25;
 const MAX_RIPS = 250;
 /** Times one connection may rip others up in a round. */
 const RIPS_EACH = 6;
+/** And how often a pin that measures may, for its way to the pad of its resistor: after that it is joined where its net is nearest. */
+const SENSE_RIPS = 2;
 /**
  * Added to the cost of a cell each time two nets fight over it. Contested ground gets dearer
  * for everyone, so the nets that have another way round take it and leave it to the one that
@@ -504,6 +508,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   /** Pads that carry none of their net's current for certain, as `net|label`. */
   const idle = idlePads(project);
   /**
+   * The pins that measure a current across a resistor, as `net|label`, each with the pad of the resistor its copper
+   * belongs at: joined to the net anywhere else, it measures the copper between along with the resistor.
+   */
+  const measured = sensing(project, copperItems(project));
+  const senseAt = new Map(measured.points.map((q): [string, string] => [`${q.net}|${q.pin}`, q.pad]));
+  const senseNets = new Set([...senseAt.keys()].map((k) => k.slice(0, k.lastIndexOf('|'))));
+  /**
    * A trunk goes before the signals where it needs more room than one of them: more than one via, or more
    * than twice the ordinary width. A lighter one (an ampere on a small board) is laid by the same rules but
    * takes its turn by its length: put first, it stands in the way of the fine pins beside its own.
@@ -511,7 +522,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const heavy = (amps: number): boolean => amps > viaAmps(rules.viaDrill) || widthForCurrent(amps, RISE, cu.outer) > 2 * rules.trackWidth;
   const early = (net: string): boolean => heavy(trunks.get(net)?.amps ?? 0);
   const ofRegulator = powerPads(project, switchers);
-  const isPowerPad = (net: string, label: string): boolean => ofRegulator(net, label) || (isTerminal(net, label) && early(net));
+  // (A pin that measures across a resistor on a regulator's net is no part of its power copper, whatever its size.)
+  const isPowerPad = (net: string, label: string): boolean => !senseAt.has(`${net}|${label}`) && (ofRegulator(net, label) || (isTerminal(net, label) && early(net)));
   const isPower = carriesPower(isPowerPad);
   const powerWidth = Math.max(rules.trackWidth, POWER_WIDTH);
   /** The width of the copper a net's current goes through: what its current asks for, and a regulator's at least its own. A width set by the person always holds. */
@@ -708,13 +720,21 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   // What the router adds goes on top, and can be taken off again by starting from this copy.
   const fixedOwners = new Map<number, Int32Array>([...owners].map(([w, o]) => [w, o.slice()]));
   const fixedViaOwner = viaOwner.slice();
-  interface Route { key: string; net: string; heavy: boolean; tracks: Track[]; vias: Via[] }
+  interface Route {
+    key: string; net: string; heavy: boolean; tracks: Track[]; vias: Via[];
+    /** Where this is the way of a pin that measures to the pad of its resistor: the pin and what hung on it by then (pads by their keys, copper by its ids). */
+    sense?: string[];
+  }
   let routes: Route[] = [];
   let rips = 0;
   const ripsBy = new Map<string, number>();
   const contested = new Float32Array(plane * L);
   /** Power connections for which there was no room at the full width. */
   const slim = new Set<string>();
+  /** Pins that measure for which there was no way of their own to the pad of their resistor: they join their net where it is nearest. */
+  const tapped = new Set<string>();
+  /** Connections among the parts a current goes through that turned out to be a pin's that measures: they wait for the turn of all the pads. */
+  const later = new Set<string>();
   /** Nets that had routes ripped up for them: they go to the front of the queue. */
   const urgent = new Set<string>();
   const relay = () => {
@@ -864,6 +884,15 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
   const settled = new Uint8Array(plane * L); // popped once already: its distance is final
   const self = new Uint8Array(plane * L); // 1 = own copper in the source cluster, 2 = own copper elsewhere (a goal)
   const painted: number[] = []; // the cells of `self` that are set, so that they need not be looked for
+  /** Cells where this connection sets no via: one there would touch copper of its own net that it is to keep off, on some layer. */
+  const noVia = new Uint8Array(plane), barred: number[] = [];
+  /**
+   * The widest a track of this connection may be at a cell for the same reason, as one more than its place among
+   * the connection's widths; 0 where nothing narrows it. (Beside a pin it is to keep off, a wide track goes on
+   * narrower, as it does beside a pad of another net: kept off by its full width, it found no way past a pin at
+   * half a millimetre from the one it was after.)
+   */
+  const cap = new Uint8Array(plane * L), capped: number[] = [];
   const thru = new Uint8Array(plane); // own plated hole: change layer here without a new via
   const noise = new Float32Array(plane);
   // least[cell]: the narrowest a track of the connection in hand may be there, as a place in the list of
@@ -973,7 +1002,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     }
   }
   const fitsOn = grounds.length ? roomOn(project) : null;
-  let grounded = !soon.size, ungrounded: string[] = [];
+  let grounded = !soon.size, ungrounded: string[] = [], lacking: NonNullable<AutorouteResult['groundLack']> = [];
   /**
    * Sets those vias where there is room now. Like any route they can be ripped up, and come back at the end
    * of the round if the room is still there. A via goes through every layer, and a pour of another net that
@@ -1013,7 +1042,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         if (n && openElsewhere() > before) takeOut(n);
       }
     }
-    ungrounded = groundShort(work, grounds);
+    lacking = groundLack(work, grounds);
+    ungrounded = lacking.map((q) => q.label);
     const has = new Set(routes.filter((rt) => rt.key.startsWith('ground|')).map((rt) => rt.key.slice('ground|'.length)));
     if (has.size || ungrounded.length) opts.trace?.(`ground vias for ${[...has].join(', ') || 'none'}${ungrounded.length ? `; no room beside ${ungrounded.join(', ')}` : ''}`);
   };
@@ -1189,7 +1219,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       // The parts a current goes through are joined to each other first, as if nothing else were
       // on their nets: before the signals take the room, and so that the shortest way from coil to
       // connector does not lead over the pad of some resistor, and the whole current with it.
-      const trunk = queue(heavyOrder.filter((n) => !poured.has(n) && wanted(n)).flatMap((n) => trunkOf(n).ratsnest.filter((q) => !sibling(q))));
+      const trunk = queue(heavyOrder.filter((n) => !poured.has(n) && wanted(n)).flatMap((n) => trunkOf(n).ratsnest.filter((q) => !sibling(q) && !later.has(keyOf(q)))));
       if (trunk.length) {
         todo = trunk;
         view = trunkOf;
@@ -1202,7 +1232,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       if (nets.length) {
         if (poursStale) samplePours(work);
         poursStale = false;
-        const into = queue(nets.flatMap((n) => dropOf(n).ratsnest));
+        const into = queue(nets.flatMap((n) => dropOf(n).ratsnest.filter((q) => !later.has(keyOf(q)))));
         if (into.length) {
           todo = into;
           view = dropOf;
@@ -1235,14 +1265,80 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     // arrangements of the RP2040 board: 62 come out complete so, 59 with every connection laid from the same end
     // each time, and no more with only the one or only the other kind turned round.)
     const back = (retaken.get(key) ?? 0) % 2 === 1, there = todo[0].r;
-    const r: RatLine = back ? { ...there, from: there.to, to: there.from, x1: there.x2, y1: there.y2, x2: there.x1, y2: there.y1 } : there;
-    const conn = view(r.net);
+    const conn = view(there.net);
     effort += TRY_MS + ITEM_MS * items.length + CELL_MS * plane * L;
     attempted.add(key);
-    const id = idOf(r.net);
-    const mine = items.filter((it) => it.net === r.net && !(trunkOnly() && it.kind === 'pad' && !isPowerPad(it.net, it.label)));
-    const passable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
+    const id = idOf(there.net);
+    const mine = items.filter((it) => it.net === there.net && !(trunkOnly() && it.kind === 'pad' && !isPowerPad(it.net, it.label)));
+    // A pad that takes none of its net's current (a pin that measures, a boot capacitor, a test point), with
+    // nothing on it yet and nothing else to be joined through it: the copper to it needs no width, whatever the
+    // net's current asks for or was set for it. (Laid at the width of the supply, such links took the room under
+    // the chips they lead to.)
+    const lone = (label: string): boolean => {
+      if (!idle.has(`${there.net}|${label}`)) return false;
+      const pad = mine.find((q) => q.kind === 'pad' && q.label === label);
+      if (!pad) return false;
+      const k = conn.cluster.get(pad.key);
+      return mine.every((q) => q.label === label || conn.cluster.get(q.key) !== k) && conn.ratsnest.filter((q) => q.from === label || q.to === label).length <= 1;
+    };
     const endOf = (label: string, x: number, y: number): CopperItem | undefined => mine.find((it) => it.label === label && Math.abs(it.x - x) < 1e-6 && Math.abs(it.y - y) < 1e-6) ?? mine.find((it) => it.label === label);
+    // A pin that measures a current across a resistor goes to the pad of that resistor and to nothing else its
+    // net's current goes through: from the pin, and from what hangs on it by then and carries none of the current
+    // (a capacitor between the two lines, another pin that measures), the pad is the one place to arrive, and all
+    // other copper of the net is kept off, whichever pad the open connection names. Where there is no such way it
+    // is joined like any other pad, and the rule check says what is measured along with the resistor then.
+    // (What hangs together is asked of the net's copper as it lies, every pad counted: among the parts a current
+    // goes through only, such a pin is not looked at, and a connection to the copper that hangs on it is put off
+    // until the pin is.)
+    const joins = senseNets.has(there.net) ? plainOf(there.net) : null, whole = joins ? itemsOf.get(there.net) ?? [] : [];
+    const ends = [endOf(there.from, there.x1, there.y1), endOf(there.to, there.x2, there.y2)].map((it) => (it ? joins?.cluster.get(it.key) : undefined));
+    const heldBy = (k: number | undefined): CopperItem[] => (k === undefined ? [] : whole.filter((q) => joins!.cluster.get(q.key) === k));
+    // (What the current goes through or to, as the rule check has it for such a net: a chip that is fed from behind
+    // the resistor is among them though no current is stated there.)
+    const carries = (q: CopperItem): boolean => q.kind === 'pad' && (isTerminal(q.net, q.label) || !!measured.carrying.get(q.net)?.has(q.label));
+    /** What hangs together there holds such a pin and nothing the current goes through: the pin, and the pad it belongs at. */
+    const measuring = (k: number | undefined): { pin: CopperItem; pad: CopperItem } | undefined => {
+      const all = heldBy(k);
+      if (all.some(carries)) return undefined;
+      for (const pin of all) {
+        const label = pin.kind === 'pad' ? senseAt.get(`${pin.net}|${pin.label}`) : undefined, pad = label === undefined ? undefined : whole.find((q) => q.kind === 'pad' && q.label === label);
+        if (pad && joins!.cluster.get(pad.key) !== k) return { pin, pad };
+      }
+      return undefined;
+    };
+    const lines = ends.map(measuring), which = lines[0] && !lines[1] ? 0 : lines[1] && !lines[0] ? 1 : -1;
+    // Two such sides, or one and something else that carries nothing, are joined as they come: that is one side the more.
+    const sense = which < 0 || tapped.has(key) || !heldBy(ends[1 - which]).some((q) => q === lines[which]!.pad || carries(q)) ? undefined : lines[which];
+    if (sense && trunkOnly()) {
+      attempted.delete(key);
+      later.add(key);
+      continue;
+    }
+    const kelvin = sense?.pad;
+    const r: RatLine = sense
+      ? { ...there, from: sense.pin.label, to: sense.pad.label, x1: sense.pin.x, y1: sense.pin.y, x2: sense.pad.x, y2: sense.pad.y }
+      : back ? { ...there, from: there.to, to: there.from, x1: there.x2, y1: there.y2, x2: there.x1, y2: there.y1 } : there;
+    // The copper that is such a pin's own way to its resistor, with the pin and what hung on it: nothing else of the
+    // net starts at it, ends on it or touches it. What hung on it would have its current measured along with the resistor's.
+    const kept = new Set<string>(), ways = new Set<string>();
+    for (const rt of routes) {
+      if (rt.net !== r.net || !rt.sense) continue;
+      for (const q of rt.sense) kept.add(q);
+      for (const q of [...rt.tracks, ...rt.vias]) kept.add(q.id), ways.add(q.id);
+    }
+    // And such a pin that is yet to be joined, with what hangs on it, where this connection is none of theirs: a
+    // track of the net that ran over the pin's pad on the way to something else would have joined it there, for good.
+    const shy: CopperItem[] = [], looked = new Set<number>();
+    for (const q of whole) {
+      const label = q.kind === 'pad' ? senseAt.get(`${q.net}|${q.label}`) : undefined, k = joins!.cluster.get(q.key);
+      if (label === undefined || k === undefined || looked.has(k) || ends.includes(k)) continue;
+      looked.add(k);
+      const all = heldBy(k);
+      // Joined to its resistor or to what the current goes through already: there is nothing to keep clean there.
+      if (!all.some((m) => carries(m) || (m.kind === 'pad' && m.label === label))) shy.push(...all);
+    }
+    for (const q of shy) kept.add(q.kind === 'pad' ? q.key : q.id);
+    const passable = (arr: Int32Array, at: number) => arr[at] === 0 || arr[at] === id;
     const srcItem = endOf(r.from, r.x1, r.y1);
     if (!srcItem || id === BLOCKED) {
       result.failed.push({ net: r.net, from: r.from, to: r.to });
@@ -1304,18 +1400,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       result.failed.push({ net: r.net, from: r.from, to: r.to });
     };
 
-    // A pad that takes none of its net's current (a pin that measures, a boot capacitor, a test point), with
-    // nothing on it yet and nothing else to be joined through it: the copper to it needs no width, whatever the
-    // net's current asks for or was set for it. (Laid at the width of the supply, such links took the room under
-    // the chips they lead to.)
-    const lone = (label: string): boolean => {
-      if (!idle.has(`${r.net}|${label}`)) return false;
-      const pad = mine.find((q) => q.kind === 'pad' && q.label === label);
-      if (!pad) return false;
-      const k = conn.cluster.get(pad.key);
-      return mine.every((q) => q.label === label || conn.cluster.get(q.key) !== k) && conn.ratsnest.filter((q) => q.from === label || q.to === label).length <= 1;
-    };
-    const thin = !need && (lone(r.from) || lone(r.to));
+    const thin = !need && (!!kelvin || lone(r.from) || lone(r.to));
     // A width set by the person always holds where current goes.
     const heavy = !need && !thin && rank > 0 && heavyNets.has(r.net) && rules.netWidths?.[r.net] === undefined && !slim.has(key);
     // Where the way of the net's current is known, what branches off it is no wider than twice the pad it ends
@@ -1348,6 +1433,10 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     // Paint this net's own copper: where the search may start, and where it may finish.
     for (const at of painted) self[at] = 0;
     painted.length = 0;
+    for (const c of barred) noVia[c] = 0;
+    barred.length = 0;
+    for (const at of capped) cap[at] = 0;
+    capped.length = 0;
     thru.fill(0);
     const paint = (prim: Prim, layerIdx: number[], value: number, hole: number) => {
       const b = primBBox(prim);
@@ -1421,21 +1510,48 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     /** What a piece of the net's own copper is to this connection: 1 a start, 2 a place to arrive, 3 not to be touched, 0 nothing. */
     const roleOf = (it: CopperItem): number => {
       const k = conn.cluster.get(it.key), inSource = k === srcCluster;
+      if (kelvin) return inSource ? 1 : it === kelvin ? 2 : 3;
+      if (kept.has(it.kind === 'pad' ? it.key : it.id)) return 3;
       // A trunk goes from copper its current can reach on the one side to such copper on the other.
       if (need) return fuss!.avoid.has(it.key) || !grade!.has(it.key) ? 0 : inSource ? 1 : 2;
       if (aside && !inSource && live(k)) return 3;
       return inSource ? 1 : 2;
     };
-    if (aside) {
-      // Two parts the current goes through are joined by a trunk or not at all: whatever else starts at one keeps off the others.
-      const reach = w / 2 + g;
-      for (const it of mine) {
-        if (roleOf(it) !== 3) continue;
-        const b = it.bbox, li = layersOf(it);
-        const i0 = Math.max(0, Math.floor((b.x1 - reach - x0) / g)), i1 = Math.min(W - 1, Math.ceil((b.x2 + reach - x0) / g));
-        const j0 = Math.max(0, Math.floor((b.y1 - reach - y0) / g)), j1 = Math.min(H - 1, Math.ceil((b.y2 + reach - y0) / g));
-        for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (primPointGap(it.prim, cx(i), cy(j)) <= reach) for (const l of li) own(l * plane + j * W + i, 3);
+    /** Closes the cells a track of this connection would touch a piece of the net's own copper from, but for those that are spared. */
+    const keepOff = (it: CopperItem, spared: (x: number, y: number, l: number) => boolean): void => {
+      // A via is on every layer, and wider than a track: where one would touch the piece on any layer, none is set.
+      const reach = w / 2 + g, far = Math.max(reach, rules.viaDia / 2 + g), b = it.bbox, li = layersOf(it);
+      const i0 = Math.max(0, Math.floor((b.x1 - far - x0) / g)), i1 = Math.min(W - 1, Math.ceil((b.x2 + far - x0) / g));
+      const j0 = Math.max(0, Math.floor((b.y1 - far - y0) / g)), j1 = Math.min(H - 1, Math.ceil((b.y2 + far - y0) / g));
+      for (let j = j0; j <= j1; j++) {
+        for (let i = i0; i <= i1; i++) {
+          const gap = primPointGap(it.prim, cx(i), cy(j));
+          if (gap > far) continue;
+          if (!noVia[j * W + i]) barred.push(j * W + i);
+          noVia[j * W + i] = 1;
+          if (gap > reach) continue;
+          // The widest of the connection's widths that stays clear of the piece from here; none, and the cell is closed.
+          let k = top;
+          while (k >= 0 && tiers[k] / 2 + g > gap) k--;
+          for (const l of li) {
+            const at = l * plane + j * W + i;
+            if (spared(cx(i), cy(j), l)) continue;
+            if (k < 0) own(at, 3);
+            else if (k < top && (!cap[at] || cap[at] > k + 1)) {
+              if (!cap[at]) capped.push(at);
+              cap[at] = k + 1;
+            }
+          }
+        }
       }
+    };
+    if (aside || kelvin) {
+      // Two parts the current goes through are joined by a trunk or not at all: whatever else starts at one keeps off the others.
+      // And a pin that measures keeps off everything of its net but the pad of its resistor. Right at that pad its
+      // track may touch what else ends there: that is the pad, and the end of a track that lies on it is no part
+      // of the current's way.
+      const reach = w / 2 + g, onto = kelvin ? layersOf(kelvin) : [];
+      for (const it of mine) if (roleOf(it) === 3) keepOff(it, (x, y, l) => !!kelvin && onto.includes(l) && primPointGap(kelvin.prim, x, y) <= reach);
     }
     if (need) for (const it of mine) if (it.kind === 'pad') coolZone(it, layersOf(it));
     for (const it of mine) {
@@ -1463,6 +1579,16 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         }
       }
     }
+    if (!kelvin && kept.size) {
+      // As everything keeps off the way of a pin that measures: nothing starts beside it or ends beside it either,
+      // though the copper there be the net's own. On a pad of the net (the resistor's) they may meet: that is the pad.
+      const pads = mine.filter((q) => q.kind === 'pad' && !kept.has(q.key));
+      // (Every pad of the net is asked: such a pin is none of the parts a current goes through, and is kept off by them all the same.)
+      // The copper of the current comes before the pins that measure it: a trunk keeps off such a pin and not off
+      // its track (kept off that, a wide track found no way to the pad the two share, or one through the other
+      // side of the board), and once the trunk stands the track is taken out and laid again, round it.
+      for (const it of whole) if (kept.has(it.kind === 'pad' ? it.key : it.id) && !(need && ways.has(it.id))) keepOff(it, (x, y, l) => pads.some((q) => q.layers.includes(layers[l]) && primPointGap(q.prim, x, y) <= 0));
+    }
     // Pours of this net: an island the source cluster already sits in is a start, any other island a goal.
     const sourceIslands = new Set<number>();
     for (const { z, zi, fill } of zones) {
@@ -1471,6 +1597,18 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         if (conn.cluster.get(it.key) !== srcCluster || !it.layers.includes(z.layer)) continue;
         const ri = pointInFill(fill, it.x, it.y);
         if (ri >= 0) sourceIslands.add(zi * 4096 + ri + 1);
+      }
+    }
+    // In a pour of its net a pin that measures would be joined to all of it: its way keeps out of the pour's
+    // outline, whether the pour has copper there yet or waits for some (the end of a track in it is what it waits for).
+    if (kelvin) {
+      for (const z of board.zones) {
+        const l = layers.indexOf(z.layer);
+        if (z.keepout || z.net !== r.net || l < 0) continue;
+        const b = polyBBox(z.pts);
+        const i0 = Math.max(0, Math.ceil((b.x1 - x0) / g)), i1 = Math.min(W - 1, Math.floor((b.x2 - x0) / g));
+        const j0 = Math.max(0, Math.ceil((b.y1 - y0) / g)), j1 = Math.min(H - 1, Math.floor((b.y2 - y0) / g));
+        for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (!self[l * plane + j * W + i] && pointInPoly(cx(i), cy(j), z.pts)) own(l * plane + j * W + i, 3);
       }
     }
     if (poured.has(r.net) && !fuss?.noPour) {
@@ -1503,13 +1641,15 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     const fixedOwner = fixedOwners.get(w)!;
     /** A layer no track of this connection goes on: a plane of another net, or copper too thin for a trunk's current at its width. */
     const shut = layers.map((name, l) => (planeOf[l] !== 0 && planeOf[l] !== id) || (need > 0 && trackAmps(rules, name, w) * LEEWAY < need * (1 - 1e-9)));
+    /** Not narrowed below what it has to be there: see `cap`. */
+    const wideEnough = (at: number): boolean => !cap[at] || least[at] < cap[at];
     const open = (at: number): boolean => {
       const s = self[at];
-      return s === 1 || s === 2 || (s === 0 && !shut[(at / plane) | 0] && passable(tierOwners[least[at]], at));
+      return s === 1 || s === 2 || (s === 0 && !shut[(at / plane) | 0] && wideEnough(at) && passable(tierOwners[least[at]], at));
     };
     const openFixed = (at: number): boolean => {
       const s = self[at];
-      return s === 1 || s === 2 || (s === 0 && !shut[(at / plane) | 0] && passable(tierFixed[least[at]], at));
+      return s === 1 || s === 2 || (s === 0 && !shut[(at / plane) | 0] && wideEnough(at) && passable(tierFixed[least[at]], at));
     };
     const viaOk = (c: number) => (viaOwner[c] === 0 || viaOwner[c] === id) && holeNear[c] === 0;
     // Only other nets are ripped up, so a hole of the same net in the way counts as fixed.
@@ -1582,7 +1722,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
           const against = l % 2 === 0 ? dj !== 0 && di === 0 : di !== 0 && dj === 0;
           let step = base * (against ? 1.3 : 1);
           if (self[nat] === 0 && zoneNet[nat] !== 0 && zoneNet[nat] !== id) step += toll[nat];
-          if (self[nat] === 0 && !passable(rip ? fixedOwner : owner, nat)) step += NECK_COST;
+          if (self[nat] === 0 && (cap[nat] !== 0 || !passable(rip ? fixedOwner : owner, nat))) step += NECK_COST;
           step += contested[nat];
           if (quiet) step += noise[nj * W + ni];
           if (rip && !open(nat)) step += RIP_COST;
@@ -1596,7 +1736,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
         // Change layer: free through one of the net's own plated holes, otherwise by a new via. A trunk does
         // not go through a single via that happens to be there, and takes a place where its whole group fits.
         const free = thru[c] === 1 || (thru[c] === 2 && nVias === 1);
-        if (free || ((rip ? viaOkFixed(c) : viaOk(c)) && !fuss?.noVia.has(c))) {
+        if (free || ((rip ? viaOkFixed(c) : viaOk(c)) && !fuss?.noVia.has(c) && !noVia[c])) {
           for (let nl = 0; nl < L; nl++) {
             if (nl === l) continue;
             const nat = nl * plane + c;
@@ -1670,7 +1810,8 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       attempted.delete(key);
       continue;
     }
-    if (goal < 0 && routes.length && rips < MAX_RIPS && (ripsBy.get(key) ?? 0) < RIPS_EACH) {
+    // (A pin that measures asks twice for routes to be taken out of its way to its resistor, and is then joined like any other pad.)
+    if (goal < 0 && routes.length && rips < MAX_RIPS && (ripsBy.get(key) ?? 0) < (kelvin ? SENSE_RIPS : RIPS_EACH)) {
       // Boxed in. Find the cheapest way through what the router laid itself and take those routes out.
       ripsBy.set(key, (ripsBy.get(key) ?? 0) + 1);
       const through = search(true);
@@ -1744,7 +1885,12 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       }
     }
     if (goal < 0) {
-      if (need) giveUp();
+      if (kelvin) {
+        opts.trace?.(`${r.net} ${r.from} > ${r.to}: no way of its own to the pad of the resistor it measures across, joining the net where it is nearest`);
+        tapped.add(key);
+        ripsBy.delete(key);
+        attempted.delete(key);
+      } else if (need) giveUp();
       else {
         opts.trace?.(`${r.net} ${r.from} > ${r.to}: no way through`);
         result.failed.push({ net: r.net, from: r.from, to: r.to });
@@ -1768,8 +1914,9 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     };
     /** Width a track may have at a cell: the widest there is room for, and on the net's own copper whatever fits. */
     const widthAt = (at: number): number => {
-      for (let k = top, lo = self[at] ? 0 : least[at]; k >= lo; k--) if (passable(tierOwners[k], at)) return tiers[k];
-      return w;
+      const most = cap[at] ? Math.min(top, cap[at] - 1) : top;
+      for (let k = most, lo = self[at] ? 0 : least[at]; k >= lo; k--) if (passable(tierOwners[k], at)) return tiers[k];
+      return tiers[most];
     };
     const tol = 5e-4;
     /** Whether a new piece keeps the clearance from every other net on these layers. */
@@ -1907,7 +2054,10 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       }
     }
     if (!clean || (!newTracks.length && !newVias.length)) {
-      result.failed.push({ net: r.net, from: r.from, to: r.to });
+      if (kelvin) {
+        tapped.add(key);
+        attempted.delete(key);
+      } else result.failed.push({ net: r.net, from: r.from, to: r.to });
       continue;
     }
 
@@ -1988,7 +2138,7 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
       retaken.set(key, (retaken.get(key) ?? 0) + 1);
       attempted.delete(key);
     }
-    routes.push({ key, net: r.net, heavy: rank > 0 && rules.netWidths?.[r.net] === undefined, tracks: newTracks, vias: newVias });
+    routes.push({ key, net: r.net, heavy: rank > 0 && rules.netWidths?.[r.net] === undefined, tracks: newTracks, vias: newVias, ...(kelvin ? { sense: heldBy(srcCluster).map((q) => (q.kind === 'pad' ? q.key : q.id)) } : {}) });
     urgent.delete(r.net);
     opts.trace?.(`${r.net} ${r.from} > ${r.to}: routed with ${newTracks.length} segments and ${newVias.length} vias`);
     work = nextWork;
@@ -2001,6 +2151,13 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     }
     for (const q of [...newTracks, ...newVias]) laid.add(q.id);
     poursStale = board.zones.length > 0;
+    if (need && ways.size) {
+      const lines = routes.filter((rt) => rt.net === r.net && rt.sense);
+      opts.trace?.(`${r.net}: the ${lines.length === 1 ? 'track' : 'tracks'} of the ${lines.length === 1 ? 'pin that measures' : 'pins that measure'} there taken out, to be laid again round the copper of the current`);
+      routes = routes.filter((rt) => !lines.includes(rt));
+      for (const rt of lines) attempted.delete(rt.key);
+      unlay(lines);
+    }
   }
   // However the round ended, nothing too thin for its current is handed back.
   audits = Math.max(audits, AUDITS);
@@ -2026,6 +2183,6 @@ function routeOnce(project: Project, opts: AutorouteOptions, failures: ReadonlyM
     return !!it && holds.has(end.cluster.get(it.key)!);
   };
   result.failed = left.map((r) => ({ net: r.net, from: r.from, to: r.to, ...(whyOpen.has(r.net) && (sideOf(r.net, r.from, r.x1, r.y1) || sideOf(r.net, r.to, r.x2, r.y2)) ? { why: whyOpen.get(r.net) } : {}) }));
-  if (ungrounded.length) result.ungrounded = ungrounded;
+  if (ungrounded.length) [result.ungrounded, result.groundLack] = [ungrounded, lacking];
   return result;
 }

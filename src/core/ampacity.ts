@@ -48,6 +48,15 @@ export const trackAmps = (rules: Pick<DesignRules, 'copperOz' | 'innerCopperOz'>
   return ampsForWidth(width, rise, inner ? cu.inner : cu.outer, inner);
 };
 
+/** What a piece of track resists a current with, in ohms: its length over its cross-section. */
+export const trackOhms = (rules: Pick<DesignRules, 'copperOz' | 'innerCopperOz'>, layer: CopperLayer, width: number, length: number): number => {
+  const cu = copperOf(rules);
+  return (RESISTS * length * 1e-3) / (width * (isInner(layer) ? cu.inner : cu.outer) * OUNCE * MIL * 1e-6);
+};
+
+/** And a via through a board so thick, mm: the wall of its hole is all the copper there is. */
+export const viaOhms = (drill: number, thickness: number): number => (RESISTS * thickness * 1e-3) / (Math.PI * drill * PLATING * 1e-6);
+
 /** And the width a current needs there, mm. */
 export const widthOn = (rules: Pick<DesignRules, 'copperOz' | 'innerCopperOz'>, layer: CopperLayer, amps: number, rise = RISE): number => {
   const cu = copperOf(rules), inner = isInner(layer);

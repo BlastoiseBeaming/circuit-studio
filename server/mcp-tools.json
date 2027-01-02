@@ -1195,7 +1195,7 @@
   },
   {
    "name": "tidy_labels",
-   "description": "Move the printed part references (R1, C3...) clear of pads, parts, vias and each other, reading upright. auto_place and auto_layout already do this; run it again after moving parts by hand or routing. Returns any label there was no room for, which is then not printed.",
+   "description": "Move the printed part references (R1, C3...) clear of pads, parts, vias and each other, reading upright. auto_place and auto_layout already do this; run it again after moving parts by hand or routing. Says how many labels there are, how many of them it moved this time and of which parts (none when all stood well already), and any label there was no room for, which is then not printed.",
    "input_schema": {
     "type": "object",
     "properties": {},
@@ -1250,7 +1250,7 @@
   },
   {
    "name": "check_board",
-   "description": "Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings. ground_judged_for names the parts whose way back through ground was held to their current, so that no warning about a ground pin can be told from a ground pin that was never looked at.",
+   "description": "Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings. short_of_the_stated_current lists the copper that carries less than the current stated for its net and that the check still lets pass, each place with what would bring it to the full current: no need to ask copper_between pair by pair for that. ground_judged_for names the parts whose way back through ground was held to their current, so that no warning about a ground pin can be told from a ground pin that was never looked at.",
    "input_schema": {
     "type": "object",
     "properties": {},
@@ -1288,7 +1288,7 @@
   },
   {
    "name": "look_at_board",
-   "description": "Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters. Of an open connection that ends there it says when that end is boxed in: no track gets away from it, and what shuts it in (boxed_in). Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via; via_room finds where a via fits on all layers. Coordinates are mm with Y down.",
+   "description": "Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters (lists: false gives the picture without the lists). Of an open connection that ends there it says when that end is boxed in: no track gets away from it, and what shuts it in (boxed_in). Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via; via_room finds where a via fits on all layers. Coordinates are mm with Y down.",
    "input_schema": {
     "type": "object",
     "properties": {
@@ -1328,6 +1328,10 @@
      "picture": {
       "type": "boolean",
       "description": "false leaves the picture out and gives the lists only"
+     },
+     "lists": {
+      "type": "boolean",
+      "description": "false leaves the lists of pads, tracks, vias and pours out and gives the picture, the open connections and what boxes them in: enough to see where there is room"
      }
     },
     "required": [],
@@ -1712,7 +1716,7 @@
   },
   {
    "name": "via_room",
-   "description": "Find where a via fits near a pad or a point, on every layer at once: a via needs room on all of them, and look_at_board shows one. Answers with the places there are, the nearest first, each with how much room it has to spare and, asked at a pad, whether a straight track from the pad reaches it; places whose hole would be in a solder pad come last and are marked. Where none fits it says where one comes nearest to fitting, by how much it falls short, and what is in the way on which layer, with its id. Asked about a point, it also says what stands in the way at that very point. To move a via that is there (off a solder pad, say) give its id as moving: it is then not in its own way, and move_copper takes it to the place named. Use it before route_track with via_at_end, place_via and move_copper instead of trying places one by one, and when autoroute or look_at_board says an end is boxed in. It changes nothing.",
+   "description": "Find where a via fits near a pad or a point, on every layer at once: a via needs room on all of them, and look_at_board shows one. Answers with the places there are, the nearest first, each with how much room it has to spare and, asked at a pad, whether a straight track from the pad reaches it; places whose hole would be in a solder pad come last and are marked. Where none fits it says where one comes nearest to fitting, by how much it falls short, and what is in the way on which layer, with its id. Asked about a point, it also says what stands in the way at that very point. To move a via that is there (off a solder pad, say) give its id as moving: it is then not in its own way, and each place says how move_copper gets the via there: with what ends on it coming along, by a short piece from where it stands, or not at all (then the tracks have to be laid anew from there). Use it before route_track with via_at_end, place_via and move_copper instead of trying places one by one, and when autoroute or look_at_board says an end is boxed in. It changes nothing.",
    "input_schema": {
     "type": "object",
     "properties": {

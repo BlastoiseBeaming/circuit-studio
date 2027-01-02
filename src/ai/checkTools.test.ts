@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { produce } from 'immer';
 import type { Project, SymbolDef, Track } from '../core/types';
+import { RISE, widthForCurrent } from '../core/ampacity';
 import { copperItems, syncBoard } from '../core/board';
 import { addComponent, connectPinToNet } from '../core/build';
 import { warningName } from '../core/accept';
@@ -187,6 +188,50 @@ describe('what the check held the ground to', () => {
     const r = await call<Judged>('check_board');
     expect(r.ground_judged_for).toBeUndefined();
     expect(r.ground_judged_means).toBeUndefined();
+  });
+});
+
+describe('copper that is short of its current and passes', () => {
+  interface Short { ready: boolean; warnings: string[]; short_of_the_stated_current?: string[]; short_means?: string }
+  /** The board with nothing but the supply, and the track between the two connectors so wide. */
+  const wide = (mm: number): Project => produce(design(true), (d) => { d.board.tracks.find((t) => t.id === 'thin')!.width = mm; });
+
+  it('is listed with the answer, apart from the warnings, with what would bring it to the full current', async () => {
+    // 0.8 mm carries 2.76 A of the 3 stated: more than the 2.21 from which the check is content, less than all of it.
+    open(wide(0.8));
+    const r = await call<Short>('check_board');
+    expect(r.warnings).toEqual([]);
+    expect(r.ready).toBe(true);
+    expect(r.short_of_the_stated_current).toEqual(['RAIL: up to 3 A go through J2.1, and the copper between it and J1.1 is good for about 2.8 A: a track only 0.80 mm wide. Make it about 0.90 mm wide, or use a copper pour (near 35, 18.73)']);
+    expect(r.short_means).toMatch(/^No warnings: /);
+  });
+
+  it('is not what the check warns of already, nor what carries its current in full', async () => {
+    // At 0.2 mm the check warns of that track: it is not said a second time.
+    open(wide(0.2));
+    const thin = await call<Short>('check_board');
+    expect(thin.warnings.filter((w) => w.startsWith('RAIL'))).toHaveLength(1);
+    expect(thin.short_of_the_stated_current).toBeUndefined();
+    expect(thin.short_means).toBeUndefined();
+    // 0.9 mm is what 3 A asks for (0.897), and 1.2 mm more than that: neither is short of anything.
+    for (const mm of [0.9, 1.2]) {
+      open(wide(mm));
+      expect((await call<Short>('check_board')).short_of_the_stated_current, `${mm} mm`).toBeUndefined();
+    }
+    // Nor is a track that is short by a hair: one laid out for 2.99 A is as good as one for 3, one for 2.97 A is listed.
+    open(wide(widthForCurrent(2.99, RISE)));
+    expect((await call<Short>('check_board')).short_of_the_stated_current).toBeUndefined();
+    open(wide(widthForCurrent(2.97, RISE)));
+    expect((await call<Short>('check_board')).short_of_the_stated_current).toHaveLength(1);
+  });
+
+  it('is said beside a warning about another place of the same net', async () => {
+    // The track to the chip is said to carry the current now, at 0.2 mm; the one between the connectors is 0.8 mm.
+    open(wide(0.8));
+    await call('set_pin_use', { pins: ['U1.5'], use: 'power' });
+    const r = await call<Short>('check_board');
+    expect(r.warnings.filter((w) => w.startsWith('RAIL'))).toEqual([expect.stringMatching(/U1/)]);
+    expect(r.short_of_the_stated_current).toEqual([expect.stringMatching(/good for about 2\.8 A/)]);
   });
 });
 

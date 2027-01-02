@@ -33,6 +33,7 @@ interface Answer {
   in_pieces?: { copper_mm2: number; joins: string[]; joins_by_a_track?: string[]; vias_in_it?: number; tracks_in_it?: number }[]; pieces_note?: string;
   not_reached?: string[]; pads_over_it_on_another_layer?: string[]; flows_round?: string[]; gives_way_to?: string[]; keeps_its_place_in?: string[];
   tracks_in_it?: number; check_board_on_this_net?: string | string[];
+  short_of_its_current_before?: string[]; short_of_its_current_now?: string | string[];
   narrowest_between_what_it_joins_mm?: number | string; narrow_on_the_way_to?: string[]; for_its_current?: string;
   waits_for?: string; no_copper?: string; unrouted_connections: number; open_on_this_net?: number;
 }
@@ -411,6 +412,35 @@ describe('what came of an area', () => {
     expect(outer.narrow_on_the_way_to).toEqual(['via at (25, 10)']);
     // Either side of the pad, and short: more than enough.
     expect(outer.for_its_current).toMatch(/^5 A asks for 1\.85 mm of copper on B\.Cu\. This narrows to about 1\.25 mm on the way to via at \(25, 10\), but the narrow place is short or has ways round it: the copper there is good for about \d\d A, as the board check reckons it\.$/);
+  });
+
+  it('says what the copper of the net was short of its current by before, and what it is short by now', async () => {
+    // Wide at both ends and 0.5 mm between: good for 2 A of the 5.
+    track('w1', 'VBUS', 5, 10, 7, 10, 'F.Cu', 1.85);
+    track('w2', 'VBUS', 7, 10, 23, 10, 'F.Cu', 0.5);
+    track('w3', 'VBUS', 23, 10, 25, 10, 'F.Cu', 1.85);
+    const before = 'VBUS: up to 5 A go through J1.1, and the copper between it and F1.1 is good for about 2 A: a track only 0.50 mm wide. Make it about 1.85 mm wide, or use a copper pour';
+    // An area that has nothing to do with the thin piece: the same as before, and it is said so.
+    const aside = await area({ net: 'VBUS', layer: 'F.Cu', box: [3, 14, 7, 18] });
+    expect(aside.short_of_its_current_before).toEqual([before]);
+    expect(aside.short_of_its_current_now).toMatch(/^The same: this area changed nothing about it\./);
+    // A strip of 0.5 mm over it: the check is content with the two together, and they are still short of the 5 A.
+    const along = [6.5, 10, 23.5, 10];
+    const some = await area({ net: 'VBUS', layer: 'F.Cu', along, width: 0.5, instead_of: aside.id });
+    expect(some.check_board_on_this_net).toBe('Nothing against the copper of VBUS for its 5 A as the board stands now.');
+    expect(some.short_of_its_current_before).toEqual([before]);
+    expect(some.short_of_its_current_now).toEqual([expect.stringMatching(/^VBUS: up to 5 A go through J1\.1, and the copper between it and F1\.1 is good for about [34]\.\d A: the VBUS pour on F\.Cu, which has only 0\.50 mm of copper across there/)]);
+    // Wide enough, nothing is short any more. (What it is put in place of was short: that is the "before".)
+    const full = await area({ net: 'VBUS', layer: 'F.Cu', along, width: 2.2, instead_of: some.id });
+    expect(full.short_of_its_current_before).toEqual(some.short_of_its_current_now);
+    expect(full.short_of_its_current_now).toBe('Nothing: the copper of VBUS carries its current in full now.');
+    // And where nothing was short, nothing is said of it: another area on top.
+    const more = await area({ net: 'VBUS', layer: 'F.Cu', box: [3, 14, 7, 18] });
+    expect('short_of_its_current_before' in more).toBe(false);
+    expect('short_of_its_current_now' in more).toBe(false);
+    // A net with no current stated is not asked about.
+    track('s1', 'SIG', 5, 3, 12, 3);
+    expect('short_of_its_current_before' in (await area({ net: 'SIG', layer: 'F.Cu', along: [4, 3, 13, 3], width: 1 }))).toBe(false);
   });
 
   it('counts the tracks it lies over as joined, and says what the board check makes of the net with it', async () => {

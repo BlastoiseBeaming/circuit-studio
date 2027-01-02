@@ -129,7 +129,14 @@ const SERIES = /^(FB|F|L|D)\d/i;
 const CLAMP = /zener|tvs|suppress|\bBZ[TXVDG]\d|\bMM[SB]Z\d|\b1N(47|52|53|59)\d\d|\bSM[ABCDF]J\d|\bP[46]KE\d|\bP?ESD/i;
 const CATHODE = /^(K|C|CATHODE|KATHODE|-)$/i;
 
-function read(project: Project): Circuit {
+/**
+ * What was read of a design, kept for as long as the design is the same object: a project is never changed where
+ * it lies (every edit makes a new one), and one board check asks for this three times over.
+ */
+const circuits = new WeakMap<Project, Circuit>();
+const read = (project: Project): Circuit => circuits.get(project) ?? circuits.set(project, readCircuit(project)).get(project)!;
+
+function readCircuit(project: Project): Circuit {
   const { netlist } = buildNetlist(project);
   const parts = netlist.components.map((c) => ({ ref: c.ref, value: c.value, footprintId: c.footprintId, padNets: {} as Record<string, string> }));
   const byRef = new Map(parts.map((p) => [p.ref, p]));
@@ -440,6 +447,14 @@ export function boardHeat(project: Project, items: CopperItem[]): Violation[] {
 
 /** Where the copper is too thin for a current that goes through it: the warnings of the board check about that, by themselves. */
 export const thinTracks = (project: Project, items: CopperItem[], only?: string): Violation[] => thinCopper(project, items, read(project), only);
+
+/**
+ * The same asked without the leeway the check gives: every place where the copper carries less than the current
+ * stated, at the warming a track is laid out for (by more than a hair: a track laid out for just that current is
+ * none). Those the check warns of are among them; the others it lets pass.
+ */
+export const belowStated = (project: Project, items: CopperItem[], only?: string): Violation[] => thinCopper(project, items, read(project), only, HAIR);
+const HAIR = 1.005;
 
 // ------------------------------------------------- copper for the current
 //
@@ -766,6 +781,71 @@ export function idlePads(project: Project, items: CopperItem[] = copperItems(pro
   return out;
 }
 
+/** A pin that measures a current by the voltage across a resistor, and the pad of that resistor its copper belongs at. */
+export interface SensePoint {
+  net: string;
+  /** The pin that measures, "U3.4". */
+  pin: string;
+  resistor: string;
+  /** The resistor's pad on the pin's net, "R7.1". */
+  pad: string;
+  ohms: number;
+}
+
+/**
+ * The pins that measure a current across a resistor of next to nothing in the way of a supply: those of a chip that
+ * has a pin that measures on either side of the resistor, or on its one side where the other is ground. What such
+ * a pin sees is the voltage between the two places its copper is joined at: joined to the supply's copper somewhere
+ * else than at the resistor's own pad, it measures the copper between as well. (A link of no ohms at all is no
+ * measuring resistor, and neither is a small resistor between two signals.)
+ */
+export const sensePoints = (project: Project, items: CopperItem[] = copperItems(project)): SensePoint[] => sensing(project, items).points;
+
+/**
+ * The same, and for the net of each such pin the pads its current goes through or to (as the check has them,
+ * `REF.PIN`): what the copper of a pin that measures must not be joined to before the pad of its resistor.
+ */
+export function sensing(project: Project, items: CopperItem[]): { points: SensePoint[]; carrying: Map<string, Set<string>> } {
+  // Most boards have no such resistor, or no current stated: then the circuit need not be read at all.
+  const small = new Map(project.board.components.flatMap((k): [string, number][] => {
+    const ohms = /^R\d/i.test(k.ref) ? ohmsOf(k.value) : null;
+    return ohms !== null && ohms > 0 && ohms <= SHUNT ? [[k.ref, ohms]] : [];
+  }));
+  const carrying = new Map<string, Set<string>>();
+  if (!small.size || !Object.values(project.board.rules.netCurrents ?? {}).some((v) => v >= LEAST)) return { points: [], carrying };
+  const c = read(project), out: SensePoint[] = [];
+  const padsOf = new Map<string, CopperItem[]>();
+  for (const i of items) {
+    if (i.kind !== 'pad' || !i.net) continue;
+    const ref = i.label.slice(0, i.label.lastIndexOf('.'));
+    padsOf.set(ref, [...(padsOf.get(ref) ?? []), i]);
+  }
+  const measures = (ref: string, i: CopperItem): boolean => {
+    const pin = i.label.slice(ref.length + 1), use = c.pinUse(ref, pin);
+    return use !== 'power' && (use === 'sense' || MEASURES.test(c.pinName(ref, pin)) || SIGNAL.has(c.pinType(ref, pin)));
+  };
+  for (const [resistor, ohms] of small) {
+    const mine = padsOf.get(resistor) ?? [], nets = [...new Set(mine.map((i) => i.net))];
+    if (nets.length !== 2 || !nets.some((n) => !isGroundNetName(n) && (c.amps(n) ?? 0) >= LEAST)) continue;
+    for (const [ref, pads] of padsOf) {
+      if (!/^(U|IC)\d/i.test(ref)) continue;
+      const on = nets.map((n) => pads.filter((i) => i.net === n && measures(ref, i)));
+      nets.forEach((net, k) => {
+        if (!on[k].length || isGroundNetName(net) || (!on[1 - k].length && !isGroundNetName(nets[1 - k]))) return;
+        const at = mine.filter((i) => i.net === net);
+        for (const pin of on[k]) {
+          const pad = at.reduce((a, b) => (Math.hypot(b.x - pin.x, b.y - pin.y) < Math.hypot(a.x - pin.x, a.y - pin.y) ? b : a));
+          out.push({ net, pin: pin.label, resistor, pad: pad.label, ohms });
+        }
+        // What goes through the resistor is on both its nets, whichever of them it was stated for.
+        const amps = Math.max(c.amps(net) ?? 0, c.amps(nets[1 - k]) ?? 0);
+        if (!carrying.has(net)) carrying.set(net, new Set(terminalsOf(project, c, net, amps, items).flatMap((t) => t.pads.map((q) => q.label))));
+      });
+    }
+  }
+  return { points: out, carrying };
+}
+
 /**
  * For every ground net: the parts whose current comes back through it for certain, with the pins it does so by
  * and how much. Several chips that share what one part brings are one entry, their references joined by "+".
@@ -791,7 +871,7 @@ export function groundParts(project: Project, items: CopperItem[] = copperItems(
  * Where the copper of a net is too thin for the current that has to go through it, or to come back through it.
  * With `only`, that net alone is judged: for whoever has just changed its copper and asks what came of it.
  */
-function thinCopper(project: Project, items: CopperItem[], c: Circuit, only?: string): Violation[] {
+function thinCopper(project: Project, items: CopperItem[], c: Circuit, only?: string, leeway = LEEWAY): Violation[] {
   const out: Violation[] = [];
   const natural = (a: string, b: string): number => a.localeCompare(b, undefined, { numeric: true });
   /**
@@ -805,17 +885,17 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit, only?: st
     const whole = withPourWidths(project, netCopper(project, net, items), amps, all.flatMap((t) => t.pads));
     // No more than the net's current is ever asked about: copper that carries that much is as good as any, and
     // all of it that hangs together is one place. What is left is the few places that can hold a current back.
-    const { copper: g, back } = drawnTogether(whole, amps / LEEWAY);
+    const { copper: g, back } = drawnTogether(whole, amps / leeway);
     const places = (list: Terminal[]): number[] => list.flatMap((t) => t.pads.map((p) => g.at.get(p)!));
     /** Says so when less than `need` got from one lot of parts to the other. Nothing getting there is an open connection, which is said elsewhere. */
     const say = (got: Carried, need: number, named: Terminal[], text: (good: string) => string): void => {
-      if (got.amps <= 0 || got.amps * LEEWAY >= need) return;
+      if (got.amps <= 0 || got.amps * leeway >= need) return;
       const thin = narrowPlace(project, whole, got.narrow.map((k) => back[k]), need);
       // What is to be said of the figure of a part that is named: that it is the most it can be, and why.
       const notes = [...new Set(named.flatMap((t) => (t.note ? [t.note] : [])))].map((n) => `. ${n}`).join('');
       if (thin) out.push({ severity: 'warning', code: 'track-current', x: thin.x, y: thin.y, layer: thin.layer, ids: thin.ids, message: `${text(amount(got.amps))}: ${thin.what}. ${thin.fix}${notes}` });
     };
-    const across = (from: Terminal[], to: Terminal[], need: number): Carried => carried(g, places(from), places(to), need / LEEWAY);
+    const across = (from: Terminal[], to: Terminal[], need: number): Carried => carried(g, places(from), places(to), need / leeway);
     const sum = (list: Terminal[]): number => list.reduce((a, t) => a + t.amps, 0);
 
     if (sure.length >= 2) {
@@ -823,7 +903,7 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit, only?: st
       // there is, best first: where a lot joins another by less than the whole current, what has to get between the
       // two is what the parts of either take together, and no more than the net carries. Too little, and the lot
       // that takes less is said to be cut off. So a thin piece is named once, with all that hangs behind it.
-      const enough = amps / LEEWAY;
+      const enough = amps / leeway;
       // First the lots the whole current gets between. If it gets from a to b and from b to c it gets from a to c,
       // so each part is held against one part of every lot there is, not against every other part.
       const lots: Terminal[][] = [];
@@ -860,7 +940,7 @@ function thinCopper(project: Project, items: CopperItem[], c: Circuit, only?: st
       for (const t of loose.slice(0, TRIED)) {
         const got = across([t], loose.filter((o) => o !== t), amps);
         if (!best || got.amps > best.got.amps) best = { t, got };
-        if (got.amps * LEEWAY >= amps) break;
+        if (got.amps * leeway >= amps) break;
       }
       const from = best!.t;
       say(best!.got, amps, [], (good) => `${net} carries up to ${amount(amps)}, and the best copper there is from one chip on it to the rest, from ${said(from)}, is good for about ${good}`);

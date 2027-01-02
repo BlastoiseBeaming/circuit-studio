@@ -175,6 +175,43 @@ describe('the copper between two pads', () => {
     expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toEqual([]);
   });
 
+  it('says why the check is silent about two pads that fall short, each time as it is', async () => {
+    interface Said { says: string }
+    const said = async (from: string, to: string): Promise<string> => (await call<Said>('copper_between', { from, to })).says;
+    const lead = /^5 A are stated for VBUS, and the copper between the two is good for about [\d.]+ A: too thin for that\. check_board warns about VBUS, but of another place, and says nothing of this one: /;
+    // A connector on the net by two pins 10 mm apart: the wide track comes to its pin 2, and a thin one goes on to pin 1.
+    doc.update((d) => {
+      const fp = row(2, 2, 2, 10);
+      d.footprints[fp.id] = fp;
+      d.board.components.push({ id: 'c-J9', ref: 'J9', value: '', footprintId: fp.id, x: 30, y: 24, rot: 0, side: 'top', padNets: { 1: 'VBUS', 2: 'VBUS' } });
+    });
+    lay({ id: 'w9', width: 1.85, x1: 35, y1: 10, x2: 35, y2: 24 });
+    lay({ id: 'n9', width: 0.25, x1: 35, y1: 24, x2: 25, y2: 24 });
+    // The check warns about the net (the vias between J1 and F1), and not of this: the two pins share the current.
+    expect(runDrc(doc.get()).filter((v) => v.code === 'track-current').map((v) => v.ids)).toEqual([[expect.stringMatching(/^v[12]$/)]]);
+    const shared = await said('F1.1', 'J9.1');
+    expect(shared).toMatch(lead);
+    expect(shared.replace(lead, '')).toBe('J9 is on VBUS by 2 pins (J9.1, J9.2), which share the 5 A that go through it. The check holds the copper to all of them together to that, and other copper carries the rest to the other; to one pin alone that is about 2.5 A.');
+    // From one pin of that connector to the other: nothing is asked of that copper at all.
+    expect((await said('J9.1', 'J9.2')).replace(lead, '')).toBe('the two are pins of J9, which share what goes through it, and the check holds the copper from one pin of a part to another to nothing.');
+    // A pad the current does not go through for certain: as before.
+    lay({ id: 'c9', width: 0.25, x1: 25, y1: 24, x2: 19, y2: 20 });
+    expect((await said('F1.1', 'C1.1')).replace(lead, '')).toMatch(/^it judges the copper between the pads a current goes through for certain, and does not count both of these among them\./);
+    // A fuse that passes 1 A of the net's 5 on to a net of its own, on a thin track: for its 1 A that is enough.
+    doc.update((d) => {
+      const fp = row(1, 1, 2, 2);
+      d.footprints[fp.id] = fp;
+      d.board.components.push({ id: 'c-F2', ref: 'F2', value: '', footprintId: fp.id, x: 12, y: 26, rot: 0, side: 'top', padNets: { 1: 'OUT1', 2: 'VBUS' } });
+      d.board.rules.netCurrents = { VBUS: 5, OUT1: 1 };
+    });
+    lay({ id: 'f9', width: 0.25, x1: 25, y1: 24, x2: 13, y2: 26 });
+    expect((await said('F1.1', 'F2.2')).replace(lead, '')).toBe("what goes through F2 is 1 A of the net's 5, which is what the check holds the copper between these two to, and for that it is enough.");
+    // And where the check has nothing against the net at all, it is said so.
+    doc.update((d) => { d.board.tracks = d.board.tracks.map((t) => (t.id === 't2' || t.id === 't3' ? { ...t, layer: 'F.Cu' as const, width: 1.85 } : t)); });
+    expect(runDrc(doc.get()).filter((v) => v.code === 'track-current')).toEqual([]);
+    expect(await said('J9.1', 'J9.2')).toMatch(/too thin for that\. check_board has no warning about VBUS: the two are pins of J9/);
+  });
+
   it('is held against a current that is given, or against none', async () => {
     const via = two(viaAmps(0.3));
     const easy = await between('J1.1', 'F1.1', { amps: 1 });
@@ -639,7 +676,7 @@ describe('a point of the copper moved', () => {
   it('moves nothing where the copper would then touch another net, have no length, or break a rule', async () => {
     expect(await fails('move_copper', { id: 'v1', x: 19.2, y: 6 })).toMatch(/^Not moved, nothing was changed: .* would (touch|be 0\.\d+ mm from) pad R1\.1 of SIG/);
     // A via by itself, with nothing of a track to be refused before it.
-    expect(await fails('move_copper', { id: 'v1', x: 19.2, y: 5.7, alone: true })).toMatch(/^Not moved, nothing was changed: the via at \(19\.2, 5\.7\) would touch pad R1\.1 of SIG, which is nearest at \(19, 5\) on F\.Cu\. look_at_board there shows what room there is; via_room with moving finds where the via fits\.$/);
+    expect(await fails('move_copper', { id: 'v1', x: 19.2, y: 5.7, alone: true })).toMatch(/^Not moved, nothing was changed: the via at \(19\.2, 5\.7\) would touch pad R1\.1 of SIG, which is nearest at \(19\.2, 5\.5\) on F\.Cu\. look_at_board there shows what room there is; via_room with moving finds where the via fits\.$/);
     expect(await fails('move_copper', { id: 't2', end: 'end', x: 15, y: 10 })).toMatch(/^Not moved, nothing was changed: the piece t2 would have no length left/);
     expect(await fails('move_copper', { id: 'v1', x: 15, y: 10 })).toBe('It is there already.');
     expect(await fails('move_copper', { id: 't2', x: 20, y: 12 })).toMatch(/For a track say which end: "start" or "end"/);
@@ -897,7 +934,7 @@ describe('vias beside a pad that has no room right beside it', () => {
 describe('room for a via', () => {
   interface Room {
     net: string; around: string | number[]; radius_mm: number; via: string;
-    fits: { at: [number, number]; from_there_mm: number; to_spare_mm: number; in_pad?: string; straight_from_the_pad?: string }[];
+    fits: { at: [number, number]; from_there_mm: number; to_spare_mm: number; in_pad?: string; straight_from_the_pad?: string; move_copper_gets_it_there?: string }[];
     in_pad_means?: string; none?: { nearest_to_fitting: number[]; from_there_mm: number; short_by_mm: number; in_the_way: string } | string; says?: string;
     moving?: string; at_the_point?: string | { short_by_mm: number; in_the_way: string };
   }
@@ -974,6 +1011,30 @@ describe('room for a via', () => {
     expect(r.fits.filter((q) => q.in_pad).length).toBeGreaterThan(0);
   });
 
+  it('says of a via that is to be moved how move_copper gets it to each place', async () => {
+    // A track of 10 mm ends on the via m. A track of another net stands beside the middle of it and on down the
+    // board: the long track cannot swing downwards past it, and upwards it can.
+    lay({ id: 'long', x1: 2, y1: 22, x2: 12, y2: 22 });
+    drill({ id: 'm', x: 12, y: 22 });
+    lay({ id: 'o', net: 'SIG', width: 0.2, x1: 7, y1: 22.55, x2: 7, y2: 24.5 });
+    expect(errors()).toEqual([]);
+    const how = async (x: number, y: number): Promise<string> => {
+      const r = await room({ moving: 'm', x, y, radius: 0.2 });
+      expect(r.fits[0].at).toEqual([x, y]);
+      return r.fits[0].move_copper_gets_it_there!;
+    };
+    expect(await how(12, 21)).toBe('what ends on it comes along');
+    // A millimetre down, the track would cross the other net; a short piece from where the via stands does not.
+    expect(await how(12, 23)).toBe('by a short piece on F.Cu from where it stands');
+    // 2.2 mm down is further than a short piece goes.
+    expect(await how(12, 24.2)).toBe('no: what ends on it would run into something on the way there, and it is more than 1.5 mm off, too far for a short piece from where it stands. Take the via there alone and lay its tracks anew');
+    // And where the short piece would run into something too: a via of the other net right below.
+    drill({ id: 'b', net: 'SIG', x: 12, y: 22.7 });
+    expect(await how(12, 23.5)).toBe('no: what ends on it would run into something on the way there, and so would a short piece from where it stands. Take the via there alone and lay its tracks anew');
+    // What it says is what move_copper then does.
+    expect((await call<{ moved: { track_ends?: string[] } }>('move_copper', { id: 'm', x: 12, y: 21 })).moved.track_ends).toEqual(['long']);
+  });
+
   it('leaves a via that is to be moved out of its own way, and says what stands at the very point asked about', async () => {
     // (Another via of the net stands close by all the while: its copper is in nobody's way, and its hole stays in
     // the way of any other hole.)
@@ -990,7 +1051,9 @@ describe('room for a via', () => {
     // Asked where that very via may go, the places are those of the board without it, for a via of its size.
     const moving = await room({ at: 'C1.1', moving: 'p' });
     expect(moving.moving).toBe('p');
-    expect(moving.fits).toEqual(clear.fits);
+    // (Each with how move_copper would get it there: nothing ends on this one.)
+    expect(moving.fits.map(({ move_copper_gets_it_there: how, ...q }) => [q, how])).toEqual(clear.fits.map((q) => [q, 'nothing ends on it: it moves by itself']));
+    expect(clear.fits.some((q) => 'move_copper_gets_it_there' in q)).toBe(false);
     expect(moving.via).toBe('0.55/0.25');
     expect(moving.at_the_point).toBeUndefined();
     // A size that is given counts before its own.

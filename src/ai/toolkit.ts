@@ -1,7 +1,7 @@
 // What the assistant's schematic tools (tools.ts) and board tools
 // (boardTools.ts) share.
 import type Anthropic from '@anthropic-ai/sdk';
-import type { Project, Zone } from '../core/types';
+import type { Project, Violation, Zone } from '../core/types';
 import { outlineToPoly, pointInPoly, pointPolyEdgeDist, polyBBox } from '../core/geom';
 import { unfedFills, zoneFills, type ZoneFill } from '../core/zones';
 import { doc, ui } from '../core/store';
@@ -55,6 +55,9 @@ export function pourLine(p: Project, z: Zone, fills: Map<string, ZoneFill> = zon
 
 /** A problem the model can act on. Its message is passed on as it is. */
 export class ToolError extends Error {}
+
+/** What the board check says, with where on the board it says it of: pieces put down several at once are told apart by that. */
+export const withPlace = (v: Violation): string => (v.x === undefined ? v.message : `${v.message} (near ${Math.round(v.x * 100) / 100}, ${Math.round((v.y ?? 0) * 100) / 100})`);
 
 /** The person opened another project since the turn began: nothing more may be written. */
 export const projectGone = (ctx: ToolContext): boolean => doc.generation !== ctx.project;

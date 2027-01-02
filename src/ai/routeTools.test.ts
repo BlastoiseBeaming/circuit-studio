@@ -116,6 +116,10 @@ describe('a look at one region of the board', () => {
     const loose = (await call<{ picture: typeof p }>('look_at_board', { at: 'R4.2', radius: 1 })).picture;
     expect(loose.rows.join('')).toContain('*');
     expect((await call<{ picture?: unknown }>('look_at_board', { at: 'R4.2', picture: false })).picture).toBeUndefined();
+    // And the picture without the lists: where it is centred, the picture, and what is open there.
+    const bare = await call<Record<string, unknown>>('look_at_board', { at: 'R4.2', radius: 1, lists: false });
+    expect(Object.keys(bare).sort()).toEqual(['centre', 'centred_on', 'open_connections', 'picture', 'window']);
+    expect(bare.picture).toEqual(loose);
     // Centred on a pad on the back, it is the back that is drawn.
     expect((await call<{ picture: typeof p }>('look_at_board', { at: 'R3.1', radius: 1 })).picture.layer).toBe('B.Cu');
   });
@@ -176,7 +180,7 @@ describe('an end of an open connection that is boxed in', () => {
     if (lid) d.board.tracks.push({ id: 'lid', net: 'C', layer: 'B.Cu', width: 3, x1: 8, y1: 10, x2: 14, y2: 10 });
   });
   interface Look { open_connections: string[]; boxed_in?: string[] }
-  interface Routed { routed_connections: number; open_connections: number; still_unrouted: string[]; boxed_in?: string[]; boxed_in_means?: string; vias_on_solder_pads?: string[]; vias_on_solder_pads_means?: string }
+  interface Routed { tracks_added: number; open_connections: number; still_unrouted: string[]; boxed_in?: string[]; boxed_in_means?: string; vias_on_solder_pads?: string[]; vias_on_solder_pads_means?: string }
 
   it('is said by the look at the board, with what shuts it in on which layer', async () => {
     // Open, and free to go where it likes: nothing is said of it.
@@ -275,7 +279,8 @@ describe('a track drawn by hand', () => {
     const loose = await call<{ starts_on: string; ends_on: string; warnings: string[] }>('route_track', { from: 'R1.2', points: [12, 10, 12, 14] });
     expect(loose.starts_on).toBe('pad R1.2');
     expect(loose.ends_on).toMatch(/nothing: this end is loose/);
-    expect(loose.warnings.join('\n')).toMatch(/ends without reaching anything/);
+    // With where on the board it is said of: of several pieces laid in one go, which one is meant.
+    expect(loose.warnings.join('\n')).toMatch(/ends without reaching anything \(near 12, 14\)/);
     // Going on from that end: now it starts on a track.
     const on = await call<{ starts_on: string; ends_on: string }>('route_track', { net: 'A', layer: 'F.Cu', points: [12, 14, 12, 16], via_at_end: true });
     expect(on.starts_on).toBe('a track');
@@ -349,7 +354,7 @@ describe('a via put down by hand', () => {
     // Where copper of two nets lies above each other (a track on the front over a pad on the back) it does not guess.
     await call('route_track', { net: 'A', layer: 'F.Cu', points: [r3.x - 1.5, r3.y, r3.x + 1.5, r3.y] });
     expect(await fails('place_via', { x: r3.x, y: r3.y })).toMatch(/Copper of (A and GND|GND and A) lies at that point: give the net/);
-    expect(lone.warnings.join('\n')).toMatch(/connected to nothing/);
+    expect(lone.warnings.join('\n')).toMatch(/connected to nothing \(near 5, 5\)/);
   });
 });
 

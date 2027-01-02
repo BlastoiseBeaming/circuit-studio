@@ -791,6 +791,10 @@ describe('the ground pads of parts that carry a current', () => {
     expect(near(p, r, 'J1.2', 0.05).map((v) => [v.x, v.y])).toEqual([[5, 5]]);
     expect(r.groundVias).toBe(1);
     expect(r.ungrounded).toEqual(['J1.2']);
+    // It is said with how many the pad has of how many it was to have: one of several is not none.
+    expect(r.groundLack).toHaveLength(1);
+    expect(r.groundLack![0]).toMatchObject({ label: 'J1.2', have: 1 });
+    expect(r.groundLack![0].count).toBeGreaterThan(1);
   });
 
   // A board so large that setting a round up uses more than the least work a round is given: nothing gets routed.
@@ -860,6 +864,8 @@ describe('the ground pads of parts that carry a current', () => {
     const r = autoroute(p, { nets: ['VBUS', 'GND'] });
     expect(near(p, r, 'J1.2', 1.3)).toEqual([]);
     expect(r.ungrounded).toEqual(['J1.2']);
+    expect(r.groundLack).toHaveLength(1);
+    expect(r.groundLack![0]).toMatchObject({ label: 'J1.2', have: 0 });
   });
 
   it('none where no current is known, and none for a part that carries little', () => {

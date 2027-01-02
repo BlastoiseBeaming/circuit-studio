@@ -19,7 +19,7 @@ import { uid } from '../core/ids';
 import { inTheWay, tooNear } from '../pcb/handRoute';
 import { whyOpen } from '../pcb/room';
 import { isOnBoard } from '../pcb/autoplace';
-import { edit, type Handler, type Input, num, obj, pourLine, projectGone, str, takeable, takeBack, ToolError } from './toolkit';
+import { edit, type Handler, type Input, num, obj, pourLine, projectGone, str, takeable, takeBack, ToolError, withPlace } from './toolkit';
 import { boardStates, when } from './boardStates';
 
 const LAYER = { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'] };
@@ -27,7 +27,7 @@ const LAYER = { type: 'string', enum: ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'] };
 export const ROUTE_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: 'look_at_board',
-    description: 'Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters. Of an open connection that ends there it says when that end is boxed in: no track gets away from it, and what shuts it in (boxed_in). Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via; via_room finds where a via fits on all layers. Coordinates are mm with Y down.',
+    description: 'Look closely at one region of the board: every pad there with its net, position and size, every piece of track and via with its id, the pours, the connections still open, and a small picture of one layer in letters (lists: false gives the picture without the lists). Of an open connection that ends there it says when that end is boxed in: no track gets away from it, and what shuts it in (boxed_in). Use it to see what blocks a connection the router left open, and to find the coordinates for route_track and place_via; via_room finds where a via fits on all layers. Coordinates are mm with Y down.',
     input_schema: obj({
       at: str('What to centre on: a part ("U3") or one of its pads ("U3.14")'),
       x: num('Instead of at: X of the centre in mm'),
@@ -36,6 +36,7 @@ export const ROUTE_TOOLS: Anthropic.Beta.BetaTool[] = [
       layer: { ...LAYER, description: 'Layer of the picture. Default: the layer of the pad named in at, else F.Cu' },
       nets: { type: 'array', items: { type: 'string' }, description: 'List only the pads, tracks and vias of these nets. The picture shows everything all the same' },
       picture: { type: 'boolean', description: 'false leaves the picture out and gives the lists only' },
+      lists: { type: 'boolean', description: 'false leaves the lists of pads, tracks, vias and pours out and gives the picture, the open connections and what boxes them in: enough to see where there is room' },
     }),
   },
   {
@@ -146,7 +147,7 @@ function ruled(p: Project, tracks: Track[], vias: Via[]): { next: Project; warni
   const found = runDrc(next).filter((v) => v.code !== 'unrouted' && v.ids?.some((id) => ids.has(id)));
   const errors = [...new Set(found.filter((v) => v.severity === 'error').map((v) => v.message))];
   if (errors.length) throw new ToolError(`Not placed, nothing was changed: ${errors.slice(0, 4).join('; ')}.`);
-  return { next, warnings: [...new Set(found.map((v) => v.message))].slice(0, 6) };
+  return { next, warnings: [...new Set(found.map(withPlace))].slice(0, 6) };
 }
 
 // ------------------------------------------------------------- the picture
@@ -255,8 +256,15 @@ export const routeHandlers: Record<string, Handler> = {
     const openHere = open.filter((r) => inWin(r.x1, r.y1) || inWin(r.x2, r.y2));
     const conn = openHere.length ? analyzeConnectivity(p, items) : null;
     const boxed = conn ? [...new Set(openHere.slice(0, 8).flatMap((r) => whyOpen(p, items, r, { cluster: conn.cluster })))] : [];
+    const head = { centre: [um(cx), um(cy)], centred_on: centre, window: [um(win.x1), um(win.y1), um(win.x2), um(win.y2)] };
+    const ends = {
+      open_connections: openHere.map((r) => `${r.net}: ${r.from} at (${um(r.x1)}, ${um(r.y1)}) to ${r.to} at (${um(r.x2)}, ${um(r.y2)})`),
+      ...(boxed.length ? { boxed_in: boxed } : {}),
+    };
+    // The picture by itself: the lists of a crowded region are long, and whoever only wants to see where there is room has no use for them.
+    if (input.lists === false) return { ...head, ...ends, picture: picture(p, near, fills, layer, win) };
     return {
-      centre: [um(cx), um(cy)], centred_on: centre, window: [um(win.x1), um(win.y1), um(win.x2), um(win.y2)],
+      ...head,
       rules: { clearance: b.rules.clearance, track_width: b.rules.trackWidth, via: `${b.rules.viaDia}/${b.rules.viaDrill}`, edge_clearance: b.rules.edgeClearance },
       pads: pads.slice(0, MOST).map((it) => ({
         pad: it.label, net: it.net || '(not connected)', at: [um(it.x), um(it.y)], size: [mm(it.bbox.x2 - it.bbox.x1), mm(it.bbox.y2 - it.bbox.y1)],
@@ -272,8 +280,7 @@ export const routeHandlers: Record<string, Handler> = {
       }),
       pours: b.zones.filter((z) => !z.keepout).map((z) => ({ ...pourLine(p, z, fills), copper_at_centre: pointInFill(fills.get(z.id) ?? [], cx, cy) >= 0 })),
       copper_free_areas: keepoutAreas(p).map((a) => polyBBox(a.pts)).filter((k) => bboxOverlap(k, win, 0)).map((k) => [um(k.x1), um(k.y1), um(k.x2), um(k.y2)]),
-      open_connections: openHere.map((r) => `${r.net}: ${r.from} at (${um(r.x1)}, ${um(r.y1)}) to ${r.to} at (${um(r.x2)}, ${um(r.y2)})`),
-      ...(boxed.length ? { boxed_in: boxed } : {}),
+      ...ends,
       ...(only.length ? { listed_nets: only } : {}),
       ...(cut ? { note: `Only the ${MOST} nearest of each kind are listed: look at a smaller region for the rest${only.length ? '' : ', or give nets to list those of some nets only'}.` } : {}),
       ...(input.picture === false ? {} : { picture: picture(p, near, fills, layer, win) }),

@@ -13,6 +13,7 @@ import { rectOutline } from './geom';
 import { boardHeat, LEEWAY } from './heat';
 import { newProject } from './project';
 import { sectionWork } from './section';
+import { pointInFill, zoneFills } from './zones';
 
 /** What copper of one ounce lets through a neck one width long, A: 33.1. A neck of n widths carries an n-th of it. */
 const K = neckAmps(1, 1);
@@ -271,6 +272,50 @@ describe('ways round', () => {
     expect(said[0].message).toMatch(/^RAIL: up to 5 A go through J1\.1, and the copper between it and F1\.1 is good for about 2\.\d A: the RAIL pour on F\.Cu, which has only 0\.50 mm of copper across there for about 30 mm, beside a track or via\. It takes about 0\.9\d mm across in all: widen the copper there, move what cuts into it, or lay a track or vias beside it$/);
     expect(said[0].ids![0]).toBe('z');
     expect(['a', 'b', 'c']).toContain(said[0].ids![1]);
+  });
+});
+
+describe('a thin piece of track out of a pad, with a pour of its net laid over it', () => {
+  // A pin of 0.3 x 1 mm (its neighbours keep the pour off it), a track of 0.15 mm that leaves it to the right for
+  // 3 mm, and from there a wide track to F1. 5 A.
+  const PIN3: FootprintDef = { id: 'FINE', name: 'FINE', graphics: [], smd: true, pads: [{ number: '1', type: 'smd', shape: 'rect', x: 0, y: 0, w: 0.3, h: 1 }] };
+  const neck = (zones: Zone[]): Project => board(
+    [{ ref: 'U1', x: 10, y: 10, fp: PIN3 }, { ref: 'F1', x: 30, y: 10 }],
+    { tracks: [line('thin', 'RAIL', 10, 10, 13, 10, 0.15), line('wide', 'RAIL', 13, 10, 30, 10, 2)], zones },
+  );
+  const carries = (p: Project): number => flow(p).between('U1.1', 'F1.1').amps;
+  /** What the thin piece itself is taken to carry. */
+  const piece = (p: Project): number => {
+    const items = copperItems(p), g = netCopper(p, 'RAIL', items);
+    return g.places[g.at.get(items.find((i) => i.id === 'thin')!)!].amps;
+  };
+
+  it('is a neck as long as it is clear of the pad, by itself', () => {
+    // 3 mm less the 0.15 on the pad, sampled at 17 points: 16 of them off the pad, 2.82 mm, 18.8 widths.
+    const bare = neck([]);
+    expect(piece(bare)).toBeCloseTo(K / ((3 * 16) / 17 / 0.15), 6);
+    expect(carries(bare)).toBeCloseTo(piece(bare), 6);
+    expect(piece(bare)).toBeLessThan(5 / LEEWAY);
+    expect(texts(bare)).toHaveLength(1);
+  });
+
+  it('is a neck only as far as the pour, where the pour begins short of the pad: the current is in the pour from there', () => {
+    // The pour begins 0.45 mm from the pin's middle and takes in the rest of the thin piece and the wide track's
+    // end. Of the 17 points along the piece the first three (at 0, 0.18 and 0.35 mm) lie before the pour, and the
+    // first of them on the pad: two count, 0.35 mm, 2.35 widths. The piece carries 14 A so, and the whole what
+    // the wide track does.
+    const p = neck([box('z', 10.45, 9, 14, 11)]);
+    expect(piece(p)).toBeCloseTo(K / ((3 * 2) / 17 / 0.15), 6);
+    expect(carries(p)).toBeGreaterThan(5);
+    expect(carries(p)).toBeLessThan(piece(p));
+    expect(texts(p)).toEqual([]);
+    // A pour that the piece does not come into changes nothing about it.
+    expect(piece(neck([box('z', 13.5, 11.2, 20, 13)]))).toBeCloseTo(piece(neck([])), 6);
+    // Nor does one on the other side of the board (with a via of the net in it, so that it has copper), or one of another net under it.
+    const under = produce(neck([box('z', 10.45, 9, 24, 11, { layer: 'B.Cu' })]), (d) => { d.board.vias = [{ id: 'v', net: 'RAIL', x: 20, y: 10, dia: 0.6, drill: 0.3 }]; });
+    expect(pointInFill(zoneFills(under).get('z') ?? [], 12, 10)).toBeGreaterThanOrEqual(0);
+    expect(piece(under)).toBeCloseTo(piece(neck([])), 6);
+    expect(piece(neck([box('z', 10.45, 9, 14, 11, { net: 'OTHER' })]))).toBeCloseTo(piece(neck([])), 6);
   });
 });
 

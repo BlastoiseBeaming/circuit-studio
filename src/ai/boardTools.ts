@@ -15,8 +15,8 @@ import { doc } from '../core/store';
 import { uid } from '../core/ids';
 import { findFootprint, findSymbol } from '../library';
 import { isGroundNetName } from '../core/build';
-import { amount, currentParts, groundParts, idlePads, schematicHeat, trackWidthOf } from '../core/heat';
-import { acceptWarnings, bringBack, warningName } from '../core/accept';
+import { amount, belowStated, currentParts, groundParts, idlePads, schematicHeat, trackWidthOf } from '../core/heat';
+import { acceptWarnings, bringBack, warningKey, warningName } from '../core/accept';
 import { copperOf } from '../core/ampacity';
 import { keepoutAreas } from '../core/keepout';
 import { moveOfPart, moveWithTracks } from '../pcb/follow';
@@ -25,7 +25,7 @@ import { FINE_PITCH_RULES, routeBudget, tooFineForRules, type AutorouteResult } 
 import { applyLayout } from '../pcb/autolayout';
 import { whyOpen } from '../pcb/room';
 import { layoutInBackground, placeInBackground, routeInBackground } from '../pcb/background';
-import { coversBoard, edit, type Handler, num, obj, pourLine, str, ToolError } from './toolkit';
+import { coversBoard, edit, type Handler, num, obj, pourLine, str, ToolError, withPlace } from './toolkit';
 import { arrangeLoose } from './draw';
 import { boardStates, when } from './boardStates';
 
@@ -168,7 +168,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'tidy_labels',
-    description: 'Move the printed part references (R1, C3...) clear of pads, parts, vias and each other, reading upright. auto_place and auto_layout already do this; run it again after moving parts by hand or routing. Returns any label there was no room for, which is then not printed.',
+    description: 'Move the printed part references (R1, C3...) clear of pads, parts, vias and each other, reading upright. auto_place and auto_layout already do this; run it again after moving parts by hand or routing. Says how many labels there are, how many of them it moved this time and of which parts (none when all stood well already), and any label there was no room for, which is then not printed.',
     input_schema: obj({}),
   },
   {
@@ -186,7 +186,7 @@ export const BOARD_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'check_board',
-    description: 'Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings. ground_judged_for names the parts whose way back through ground was held to their current, so that no warning about a ground pin can be told from a ground pin that was never looked at.',
+    description: 'Run the design rule check on the board and list what is left to do: shorts, clearance and edge problems, overlapping parts, unrouted connections, and schematic parts that are missing from the board or still parked beside it. Run it after laying out the board and fix what it reports. Every warning ends with a name in brackets, for accept_warnings. short_of_the_stated_current lists the copper that carries less than the current stated for its net and that the check still lets pass, each place with what would bring it to the full current: no need to ask copper_between pair by pair for that. ground_judged_for names the parts whose way back through ground was held to their current, so that no warning about a ground pin can be told from a ground pin that was never looked at.',
     input_schema: obj({}),
   },
   {
@@ -271,11 +271,17 @@ const wholeBoard = (b: BBox): number[] => [b.x1 - 1, b.y1 - 1, b.x2 + 1, b.y1 - 
 
 /** One open connection, with the reason where the router left it open on purpose. */
 const openLine = (f: AutorouteResult['failed'][number]): string => `${f.net}: ${f.from} to ${f.to}${f.why ? ` (left open: ${f.why})` : ''}`;
-/** What the router has to say about currents: connections it would not make too thin, and power parts without a ground via of their own. */
+/** The ground pads that got fewer vias of their own than what comes back through them takes, each with how many it has of how many. */
+const shortOfVias = (r: AutorouteResult): string => {
+  const list = (r.groundLack ?? r.ungrounded!.map((label) => ({ label, have: 0, count: 0 }))).slice(0, 12), one = list.length === 1;
+  const each = list.map((q) => (q.count ? `${q.label} (${q.have || 'none'} of ${q.count})` : q.label)).join(', ');
+  return `${each}: ${one ? 'this ground pad of a part that carries a current has' : 'these ground pads of parts that carry a current have'} fewer vias of ${one ? 'its' : 'their'} own into the ground pour than what comes back through ${one ? 'it' : 'them'} takes (in brackets: how many ${one ? 'it has' : 'each has'}, of how many): there was no room beside ${one ? 'it' : 'them'} for more. via_room says where a via fits near a pad and place_vias puts it there; check_board says whether the copper falls short as it stands.`;
+};
+/** What the router has to say about currents: connections it would not make too thin, and power parts short of ground vias of their own. */
 const forCurrent = (r: AutorouteResult): Record<string, string | number> => ({
   ...(r.groundVias ? { ground_vias_added: r.groundVias, ground_vias_are: 'Vias from the ground pads of parts that carry a current into the ground pour, beside each pad: what comes in through such a part goes back that way. They are counted in the vias, and are no connection that was open.' } : {}),
   ...(r.failed.some((f) => f.why) ? { left_open_for_current: 'Where a current is stated, the router joins the parts it goes through by copper that carries it, or not at all: a thin track there would look finished and overheat. Make room (move the parts closer together or other parts out of the way), give the net a copper area that takes in the pads to be joined (add_copper_area; on another layer where theirs is full, and autoroute brings them down into it), or route it by hand; check_board judges what you lay.' } : {}),
-  ...(r.ungrounded?.length ? { no_ground_via: `${r.ungrounded.slice(0, 12).join(', ')}: ${r.ungrounded.length === 1 ? 'this ground pad of a part that carries a current has' : 'these ground pads of parts that carry a current have'} no via of ${r.ungrounded.length === 1 ? 'its' : 'their'} own into the ground pour, there was no room beside ${r.ungrounded.length === 1 ? 'it' : 'them'}. look_at_board there and place_via by hand where it fits.` } : {}),
+  ...(r.ungrounded?.length ? { short_of_ground_vias: shortOfVias(r) } : {}),
 });
 
 export const boardHandlers: Record<string, Handler> = {
@@ -546,7 +552,7 @@ export const boardHandlers: Record<string, Handler> = {
     return {
       placed: r.place.placed.map((m) => ({ ref: m.ref, x: mm(m.x), y: mm(m.y), rotation: m.rot })),
       ...(r.place.unplaced.length ? { did_not_fit: r.place.unplaced, hint: `About ${size.width} x ${size.height} mm would hold everything; set_board_outline changes the size.` } : {}),
-      routed_connections: r.route.routed, vias: r.route.vias.length,
+      tracks_added: r.route.tracks.length, vias: r.route.vias.length,
       still_unrouted: r.route.failed.slice(0, 40).map(openLine),
       ...forCurrent(r.route),
       ...(fine.length ? { rules_too_coarse: `${fine.join(', ')} has pads at 0.4 mm pitch or finer. set_design_rules { clearance: ${FINE_PITCH_RULES.clearance}, track_width: ${FINE_PITCH_RULES.trackWidth} } and run this again.` } : {}),
@@ -740,7 +746,8 @@ export const boardHandlers: Record<string, Handler> = {
     // Vias the router could only put on a solder pad: the check warns of each, and one routing is better than another by them.
     const made = new Set(r.vias.map((v) => v.id)), onPads = [...new Set(viasInPads(after.items).filter((q) => made.has(q.via.id)).map((q) => q.pad.label))];
     return {
-      routed_connections: r.routed, vias_added: r.vias.length,
+      // Pieces of copper, not connections: one connection can take several ways, and the ground vias are none.
+      tracks_added: r.tracks.length, vias_added: r.vias.length,
       ...(again ? { kept: 'the new routing' } : {}),
       // Both of the whole board, whichever nets were asked for: what was laid need not be what the count fell by.
       open_connections_before: was, open_connections: open,
@@ -773,8 +780,11 @@ export const boardHandlers: Record<string, Handler> = {
   tidy_labels(_input, ctx) {
     needParts(doc.get());
     const r = tidyLabels(doc.get());
+    // How many labels were looked at says nothing of what was done: how many stand elsewhere now does.
+    const before = new Map(doc.get().board.components.map((c) => [c.id, JSON.stringify(c.label ?? null)]));
     edit(ctx, (d) => applyLabels(d, r));
-    return { tidied: r.labels.size - r.hidden.length, ...(r.hidden.length ? { not_printed_for_lack_of_room: r.hidden } : {}) };
+    const moved = doc.get().board.components.filter((c) => JSON.stringify(c.label ?? null) !== before.get(c.id)).map((c) => c.ref);
+    return { labels: r.labels.size, moved: moved.length, ...(moved.length ? { moved_labels_of: moved.slice(0, 40) } : {}), ...(r.hidden.length ? { not_printed_for_lack_of_room: r.hidden } : {}) };
   },
 
   add_board_text(input, ctx) {
@@ -825,12 +835,16 @@ export const boardHandlers: Record<string, Handler> = {
     const real = v.filter((x) => x.code !== 'unrouted' && x.code !== 'not-on-board' && (DRIFT_CODES.has(x.code) || !x.ids?.some((id) => ids.has(id))));
     const facing = p.board.components.filter((c) => opensOntoBoard(p, c)).map((c) => inward(p, c.ref));
     const unrouted = v.filter((x) => x.code === 'unrouted').map((x) => x.message.replace(/^Unrouted: /, ''));
-    const at = (x: (typeof v)[number]): string => (x.x === undefined ? x.message : `${x.message} (near ${mm(x.x)}, ${mm(x.y ?? 0)})`);
+    const at = withPlace;
     // Warnings that were accepted are set aside: they neither count nor stand among the rest.
     const set = real.filter((x) => x.accepted), open = real.filter((x) => !x.accepted);
     // Whose way back through ground was judged: without this, no warning about a ground pin reads the same
     // whether its copper was found good or was never looked at.
     const back = groundParts(p).flatMap((g) => g.parts.map((q) => `${q.ref.replace(/\+/g, ', ')}: ${amount(q.amps)}${q.atMost ? ' at most' : ''}`));
+    // Copper that carries less than the current stated for it and still as much as the check lets pass: no warning,
+    // but where the board is nearest to one, and nobody should have to ask pair by pair to find it.
+    const warned = new Set(v.filter((x) => x.code === 'track-current').map(warningKey));
+    const short = belowStated(p, copperItems(p)).filter((x) => !warned.has(warningKey(x)));
     return {
       ready: !open.length && !facing.length && !unrouted.length && !parked.length && !missing.length,
       errors: open.filter((x) => x.severity === 'error').slice(0, 40).map(at),
@@ -840,6 +854,7 @@ export const boardHandlers: Record<string, Handler> = {
       ...(unrouted.length > 40 ? { unrouted_total: unrouted.length } : {}),
       ...(parked.length ? { parked_off_board: parked } : {}),
       ...(missing.length ? { missing_from_board: missing } : {}),
+      ...(short.length ? { short_of_the_stated_current: short.slice(0, 30).map(at), short_means: 'No warnings: the check speaks up only where copper carries less than about three quarters of its current (it then runs twice as warm as a track is laid out for), and a board with these is ready. They are the places nearest to a warning, each with what would bring it to the full current: worth doing where there is room.' } : {}),
       ...(back.length ? { ground_judged_for: back.slice(0, 30), ground_judged_means: 'The copper between the ground pads of these parts was held to what comes back through them. The ground pins of other parts were not judged: nothing certain is known of their current (set_pin_use on a supply pin says that a chip carries it).' } : {}),
     };
   },

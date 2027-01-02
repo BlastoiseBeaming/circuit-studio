@@ -73,8 +73,10 @@ describe('routing again', () => {
 
   it('takes the new routing when it leaves fewer open, and the old tracks go', async () => {
     found.route = () => routed([join('n1', 'A', 'R1.2', 'R2.1'), join('n2', 'A', 'R2.1', 'R3.1')]);
-    const r = await call<{ kept: string; open_connections_before: number; open_connections: number; routed_connections: number }>('autoroute', { again: true });
-    expect(r).toMatchObject({ kept: 'the new routing', open_connections_before: 2, open_connections: 1, routed_connections: 2 });
+    const r = await call<Record<string, unknown>>('autoroute', { again: true });
+    expect(r).toMatchObject({ kept: 'the new routing', open_connections_before: 2, open_connections: 1, tracks_added: 2, vias_added: 0 });
+    // What the router calls routed is ways laid, which can be more than there were connections open: it is not passed on as a count of those.
+    expect('routed_connections' in r).toBe(false);
     expect(doc.get().board.tracks.map((t) => t.id)).toEqual(['n1', 'n2']);
     expect(open()).toBe(1);
   });
@@ -133,7 +135,7 @@ describe('laying out again', () => {
 
   it('takes a layout that is as good or better, and a worse one when told to', async () => {
     found.layout = () => laidOut([join('n1', 'A', 'R2.1', 'R3.1')], 2);
-    const same = await call<{ kept?: string; routed_connections: number }>('auto_layout');
+    const same = await call<{ kept?: string; tracks_added: number }>('auto_layout');
     expect(same.kept).toBeUndefined();
     expect(doc.get().board.tracks.map((t) => t.id)).toEqual(['n1']);
     found.layout = () => laidOut([], 3);
@@ -146,16 +148,17 @@ describe('laying out again', () => {
 describe('what the router says about a current', () => {
   const why = 'no room for copper good for the 5 A of A';
 
-  it('is passed on: a connection it would not make too thin, and a ground pad without a via of its own', async () => {
-    found.route = () => routed([join('n1', 'B', 'R2.2', 'R3.2')], { failed: [{ net: 'A', from: 'R2.1', to: 'R3.1', why }, { net: 'IN', from: 'R1.1', to: 'R9.1' }], ungrounded: ['U1.5', 'J1.4'] });
-    const r = await call<{ still_unrouted: string[]; left_open_for_current?: string; no_ground_via?: string }>('autoroute');
+  it('is passed on: a connection it would not make too thin, and a ground pad short of vias of its own', async () => {
+    found.route = () => routed([join('n1', 'B', 'R2.2', 'R3.2')], { failed: [{ net: 'A', from: 'R2.1', to: 'R3.1', why }, { net: 'IN', from: 'R1.1', to: 'R9.1' }], ungrounded: ['U1.5', 'J1.4'], groundLack: [{ label: 'U1.5', have: 2, count: 4 }, { label: 'J1.4', have: 0, count: 1 }] });
+    const r = await call<{ still_unrouted: string[]; left_open_for_current?: string; short_of_ground_vias?: string }>('autoroute');
     expect(r.still_unrouted).toEqual([`A: R2.1 to R3.1 (left open: ${why})`, 'IN: R1.1 to R9.1']);
     expect(r.left_open_for_current).toMatch(/copper that carries it, or not at all/);
     expect(r.left_open_for_current).toMatch(/add_copper_area/);
-    expect(r.no_ground_via).toMatch(/^U1\.5, J1\.4: these ground pads of parts that carry a current have no via of their own/);
+    // How many each has, of how many: a pad with two of its four vias is not one without any.
+    expect(r.short_of_ground_vias).toMatch(/^U1\.5 \(2 of 4\), J1\.4 \(none of 1\): these ground pads of parts that carry a current have fewer vias of their own into the ground pour than what comes back through them takes \(in brackets: how many each has, of how many\): there was no room beside them for more\./);
     // One pad is spoken of as one.
-    found.route = () => routed([], { ungrounded: ['U1.5'] });
-    expect((await call<{ no_ground_via: string }>('autoroute')).no_ground_via).toMatch(/^U1\.5: this ground pad of a part that carries a current has no via of its own into the ground pour, there was no room beside it\./);
+    found.route = () => routed([], { ungrounded: ['U1.5'], groundLack: [{ label: 'U1.5', have: 1, count: 3 }] });
+    expect((await call<{ short_of_ground_vias: string }>('autoroute')).short_of_ground_vias).toMatch(/^U1\.5 \(1 of 3\): this ground pad of a part that carries a current has fewer vias of its own into the ground pour than what comes back through it takes \(in brackets: how many it has, of how many\): there was no room beside it for more\./);
   });
 
   it('says how many of the vias are ground vias for such parts, and what those are', async () => {
@@ -171,15 +174,15 @@ describe('what the router says about a current', () => {
     const r = await call<Record<string, unknown>>('autoroute');
     expect(r.still_unrouted).toEqual(['A: R2.1 to R3.1']);
     expect('left_open_for_current' in r).toBe(false);
-    expect('no_ground_via' in r).toBe(false);
+    expect('short_of_ground_vias' in r).toBe(false);
     expect('ground_vias_added' in r).toBe(false);
   });
 
   it('comes with a layout as well', async () => {
     found.layout = () => ({ ...laidOut([join('n1', 'A', 'R2.1', 'R3.1')], 0), route: routed([join('n1', 'A', 'R2.1', 'R3.1')], { failed: [{ net: 'A', from: 'R1.2', to: 'R3.1', why }], ungrounded: ['U1.5'] }) });
-    const r = await call<{ still_unrouted: string[]; left_open_for_current?: string; no_ground_via?: string }>('auto_layout');
+    const r = await call<{ still_unrouted: string[]; left_open_for_current?: string; short_of_ground_vias?: string }>('auto_layout');
     expect(r.still_unrouted).toEqual([`A: R1.2 to R3.1 (left open: ${why})`]);
     expect(r.left_open_for_current).toBeDefined();
-    expect(r.no_ground_via).toMatch(/^U1\.5: /);
+    expect(r.short_of_ground_vias).toMatch(/^U1\.5: /);
   });
 });

@@ -192,6 +192,24 @@ describe('board tools', () => {
     }
   });
 
+  it('tidy the labels, and say how many there are and how many were moved', async () => {
+    await smallCircuit();
+    await call('update_board');
+    await call('set_board_outline', { shape: 'rectangle', width: 30, height: 20 });
+    await call('auto_place');
+    interface Tidied { labels: number; moved: number; moved_labels_of?: string[] }
+    const first = await call<Tidied>('tidy_labels');
+    expect(first.labels).toBeGreaterThan(0);
+    expect(first.labels).toBeLessThanOrEqual(doc.get().board.components.length);
+    expect(first.moved_labels_of ?? []).toHaveLength(first.moved);
+    // Asked a second time, all of them are looked at again and none is moved.
+    expect(await call<Tidied>('tidy_labels')).toEqual({ labels: first.labels, moved: 0 });
+    // One that is then put on top of its own part is moved off again, and the answer says whose it was.
+    doc.update((d) => { const c = d.board.components.find((q) => q.ref === 'R1')!; c.label = { ...c.label, x: 0, y: 0 }; });
+    expect(await call<Tidied>('tidy_labels')).toEqual({ labels: first.labels, moved: 1, moved_labels_of: ['R1'] });
+    expect((await call<Tidied>('tidy_labels')).moved).toBe(0);
+  });
+
   it('read the board back: parked parts, boxes, missing footprints', async () => {
     await smallCircuit();
     await call('add_component', { device: 'L', value: '10u' });

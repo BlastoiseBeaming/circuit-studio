@@ -7,7 +7,7 @@ import type { CopperLayer, Project, Track, Via } from '../core/types';
 import { analyzeConnectivity, copperItems, type CopperItem } from '../core/board';
 import { boardHoles, runDrc, viasInPads } from '../core/drc';
 import { BIG_PIECE, bestWay, carried, netCopper, type NetCopper, throughPour, withPourWidths } from '../core/flow';
-import { groundParts, LEEWAY, narrowPlace, thinTracks, trackWidthOf } from '../core/heat';
+import { currentParts, groundParts, LEEWAY, narrowPlace, thinTracks, trackWidthOf } from '../core/heat';
 import { isGroundNetName } from '../core/build';
 import { trackAmps, viaAmps, widthOn } from '../core/ampacity';
 import { copperLayers, type Prim, primGap, trackPrim, viaPrim } from '../core/shapes';
@@ -17,7 +17,7 @@ import { uid } from '../core/ids';
 import { inTheWay, tooNear } from '../pcb/handRoute';
 import { viaSites } from '../pcb/room';
 import { heatPad, roomOn, VIA_GAP, viaSpots } from '../pcb/powerCopper';
-import { edit, type Handler, type Input, num, obj, str, ToolError } from './toolkit';
+import { edit, type Handler, type Input, num, obj, str, ToolError, withPlace } from './toolkit';
 import { knownNet, openOf, padsNamed, restsOn } from './routeTools';
 
 /** Names or ids in a list of an answer, at most. */
@@ -78,7 +78,7 @@ export const COPPER_TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'via_room',
-    description: 'Find where a via fits near a pad or a point, on every layer at once: a via needs room on all of them, and look_at_board shows one. Answers with the places there are, the nearest first, each with how much room it has to spare and, asked at a pad, whether a straight track from the pad reaches it; places whose hole would be in a solder pad come last and are marked. Where none fits it says where one comes nearest to fitting, by how much it falls short, and what is in the way on which layer, with its id. Asked about a point, it also says what stands in the way at that very point. To move a via that is there (off a solder pad, say) give its id as moving: it is then not in its own way, and move_copper takes it to the place named. Use it before route_track with via_at_end, place_via and move_copper instead of trying places one by one, and when autoroute or look_at_board says an end is boxed in. It changes nothing.',
+    description: 'Find where a via fits near a pad or a point, on every layer at once: a via needs room on all of them, and look_at_board shows one. Answers with the places there are, the nearest first, each with how much room it has to spare and, asked at a pad, whether a straight track from the pad reaches it; places whose hole would be in a solder pad come last and are marked. Where none fits it says where one comes nearest to fitting, by how much it falls short, and what is in the way on which layer, with its id. Asked about a point, it also says what stands in the way at that very point. To move a via that is there (off a solder pad, say) give its id as moving: it is then not in its own way, and each place says how move_copper gets the via there: with what ends on it coming along, by a short piece from where it stands, or not at all (then the tracks have to be laid anew from there). Use it before route_track with via_at_end, place_via and move_copper instead of trying places one by one, and when autoroute or look_at_board says an end is boxed in. It changes nothing.',
     input_schema: obj({
       at: str('A pad to look round, e.g. "U3.14": the via is of its net'),
       x: num('Instead of at: X of the point in mm. Needs net'),
@@ -116,7 +116,7 @@ function newErrors(before: Project | null, next: Project, ids: Set<string>): { e
   const named = (p: Project) => runDrc(p).filter((v) => v.code !== 'unrouted' && v.ids?.some((id) => ids.has(id)));
   const was = new Set(before ? named(before).map((v) => v.message) : []);
   const found = named(next).filter((v) => !was.has(v.message));
-  return { errors: unique(found.filter((v) => v.severity === 'error').map((v) => v.message)), warnings: unique(found.filter((v) => v.severity === 'warning' && !v.accepted).map((v) => v.message)).slice(0, 6) };
+  return { errors: unique(found.filter((v) => v.severity === 'error').map((v) => v.message)), warnings: unique(found.filter((v) => v.severity === 'warning' && !v.accepted).map(withPlace)).slice(0, 6) };
 }
 
 /** The size of new vias: the board's rule, or what was asked for where that can be made. */
@@ -249,6 +249,29 @@ export const copperHandlers: Record<string, Handler> = {
     // What one way carries is its thinnest place: never more than all ways together, which go through the same places.
     const alone = chain;
     const thin = free ? null : narrowPlace(p, fine, all.narrow, asked ?? all.amps);
+    /**
+     * Why the check says nothing of these two where the copper between them falls short of the net's current: said
+     * as it is. `none` is what the check does say: nothing about the net, or something about another place of it.
+     */
+    const silent = (want: number, none: string): string => {
+      // The parts the check holds the copper of this net to, each with its pads on the net and what goes through it.
+      const parts = isGroundNetName(net)
+        ? (groundParts(p, items).find((q) => q.net === net)?.parts ?? []).map((q) => ({ ref: q.ref.replace(/\+/g, ', '), pads: q.pins, amps: q.amps }))
+        : (currentParts(p, items).find((q) => q.net === net)?.parts ?? []).map((q) => ({ ref: q.ref, pads: q.pins.map((n) => `${q.ref}.${n}`), amps: q.amps }));
+      const of = (list: CopperItem[]) => parts.find((q) => list.some((it) => q.pads.includes(it.label)));
+      const A = of(from), B = of(to);
+      if (!A || !B) return `${none}: it judges the copper between the pads a current goes through for certain, and does not count both of these among them. If the current does go this way, mend it all the same; set_pin_use says of a pin that it carries the current.`;
+      if (A === B) return `${none}: the two are pins of ${A.ref}, which share what goes through it, and the check holds the copper from one pin of a part to another to nothing.`;
+      // Several pins of a part share its current: the check holds the copper to all of them together to it.
+      const q = [A, B].find((t) => new Set(t.pads).size > 1);
+      if (q) {
+        const pins = [...new Set(q.pads)];
+        return `${none}: ${q.ref} is on ${net} by ${pins.length} pins (${pins.slice(0, 6).join(', ')}), which share the ${amps(q.amps)} A that go through it. The check holds the copper to all of them together to that, and other copper carries the rest to the other${pins.length > 2 ? 's' : ''}; to one pin alone that is about ${amps(q.amps / pins.length)} A.`;
+      }
+      const need = Math.min(want, A.amps, B.amps);
+      if (need < want) return `${none}: what goes through ${A.amps <= B.amps ? A.ref : B.ref} is ${amps(need)} A of the net's ${amps(want)}, which is what the check holds the copper between these two to, and for that it is enough.`;
+      return `${none}: it counts every way the current has between all the parts it goes through, and other copper than what lies between these two carries what is missing here.`;
+    };
     const says = ((): string | undefined => {
       if (!asked) return steps.some((q) => 'pour' in q) ? `No current is stated for ${net}, so its pours were taken to carry anything. Give amps to have them looked into.` : undefined;
       const what = returning.length
@@ -260,10 +283,13 @@ export const copperHandlers: Record<string, Handler> = {
       // Whether the check says so too: it holds the copper to a current between the pads that current goes through
       // for certain, which these two need not be. What is said here is said of these two whatever the check does.
       // (It used to say "and check_board says so" of ground pads that the check never looked at.)
-      const warned = thinTracks(p, items, net).length > 0;
-      return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: too thin for that. ${warned
+      // And where it warns about the net, whether of copper between these two or of another place: its warnings name
+      // the narrow place (one of them, where several in a row are as narrow).
+      const between = new Set([...(thin?.ids ?? []), ...way.places.flatMap((i) => fine.places[i].item?.id ?? fine.places[i].pour?.zone ?? [])]);
+      const warnings = thinTracks(p, items, net), here = warnings.some((v) => v.ids?.some((id) => between.has(id)));
+      return `${what}, and the copper between the two is good for about ${amps(all.amps)} A: too thin for that. ${here
         ? `check_board warns about ${net} too.`
-        : `check_board has no warning about ${net}: it judges the copper between the pads a current goes through for certain, and does not count both of these among them. If the current does go this way, mend it all the same; set_pin_use says of a pin that it carries the current.`}`;
+        : silent(asked, warnings.length ? `check_board warns about ${net}, but of another place, and says nothing of this one` : `check_board has no warning about ${net}`)}`;
     })();
     return {
       net, from: fromName, to: toName, joined: true,
@@ -486,7 +512,7 @@ export const copperHandlers: Record<string, Handler> = {
       const fresh = new Set([...vias, ...tracks].map((q) => q.id));
       const found = runDrc(next).filter((v) => v.code !== 'unrouted' && v.ids?.some((id) => fresh.has(id)));
       const errors = found.filter((v) => v.severity === 'error');
-      warnings = unique(found.filter((v) => v.severity === 'warning' && !v.accepted).map((v) => v.message)).slice(0, 6);
+      warnings = unique(found.filter((v) => v.severity === 'warning' && !v.accepted).map(withPlace)).slice(0, 6);
       if (!errors.length) break;
       for (const e of errors) {
         for (const v of vias.filter((q) => e.ids!.includes(q.id) || tracks.some((t) => e.ids!.includes(t.id) && t.x2 === q.x && t.y2 === q.y))) {
@@ -564,6 +590,19 @@ export const copperHandlers: Record<string, Handler> = {
       }
       return `no: at ${mm(widths[widths.length - 1])} mm it ${tooNear(last!, rules.clearance)}`;
     };
+    // For a via that is to be moved: how move_copper would get it to a place, by the test it makes first (the rule check has the last word there).
+    const carried = (q: { x: number; y: number }): string => {
+      const v = moving!, here = (px: number, py: number): boolean => Math.hypot(px - v.x, py - v.y) <= JOINED;
+      const along = p.board.tracks.filter((t) => t.net === net && (here(t.x1, t.y1) || here(t.x2, t.y2)));
+      if (!along.length) return 'nothing ends on it: it moves by itself';
+      const clear = (t: Pick<Track, 'layer' | 'width' | 'x1' | 'y1' | 'x2' | 'y2'>): boolean => !inTheWay(items, net, [{ prim: trackPrim(t), layers: [t.layer] }], rules.clearance);
+      const stretched = along.map((t) => ({ ...t, ...(here(t.x1, t.y1) ? { x1: q.x, y1: q.y } : {}), ...(here(t.x2, t.y2) ? { x2: q.x, y2: q.y } : {}) }));
+      if (stretched.every((t) => Math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 1e-6 && clear(t))) return 'what ends on it comes along';
+      const on = unique(along.map((t) => t.layer));
+      const short = Math.hypot(q.x - v.x, q.y - v.y) <= BRIDGED + 1e-9;
+      if (short && on.every((layer) => clear({ layer, width: Math.min(v.dia, ...along.filter((t) => t.layer === layer).map((t) => t.width)), x1: v.x, y1: v.y, x2: q.x, y2: q.y }))) return `by a short piece on ${on.join(' and ')} from where it stands`;
+      return `no: what ends on it would run into something on the way there, and ${short ? 'so would a short piece from where it stands' : `it is more than ${BRIDGED} mm off, too far for a short piece from where it stands`}. Take the via there alone and lay its tracks anew`;
+    };
     const placed = (o: { what: string; layer: string; id?: string; x: number; y: number }): string => `${o.what}${o.layer === 'all layers' ? '' : ` on ${o.layer}`}${o.id && /^a (track|via)/.test(o.what) ? ` (${o.id})` : ''}, nearest at (${um(o.x)}, ${um(o.y)})`;
     return {
       net, around: pad ? pad.label : [um(cx), um(cy)], radius_mm: radius, via: `${size.dia}/${size.drill}`,
@@ -575,6 +614,7 @@ export const copperHandlers: Record<string, Handler> = {
         at: [um(q.x), um(q.y)], from_there_mm: mm(q.far), to_spare_mm: um(Math.floor(q.spare * 1000 + 1e-9) / 1000),
         ...(q.inPad ? { in_pad: q.inPad } : {}),
         ...(pad && !(q.inPad === pad.label) ? { straight_from_the_pad: straight(q) } : {}),
+        ...(moving ? { move_copper_gets_it_there: carried(q) } : {}),
       })),
       ...(sites.some((q) => q.inPad) ? { in_pad_means: 'The hole would be in that solder pad: allowed, and check_board warns of it. Take such a place only where there is no other.' } : {}),
       ...(!sites.length ? {

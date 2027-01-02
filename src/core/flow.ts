@@ -116,6 +116,9 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
     if (sharesLayer(a, b) && primGap(a.prim, b.prim) <= 0.005) join(at.get(a)!, at.get(b)!);
   });
 
+  const pours = board.zones.filter((z) => !z.keepout && z.net === net), fills = pours.length ? zoneFills(project) : null;
+  /** Whether a point on a layer lies in the copper of a pour of the net: what of a track lies there is the pour's copper. */
+  const poured = (n: CopperItem, x: number, y: number): boolean => pours.some((z) => z.layer === n.layers[0] && pointInFill(fills!.get(z.id) ?? [], x, y) >= 0);
   const cu = copperOf(rules);
   const ozOf = (n: CopperItem): number => (isInner(n.layers[0]) ? cu.inner : cu.outer);
   // Where it ends on a pad, a short piece carries more than its width says: the pad takes its heat. A neck is
@@ -132,9 +135,16 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
     const onPad = (x: number, y: number): boolean => pads.some((p) => primPointGap(p.prim, x, y) <= 0);
     const at = [onPad(x1, y1), onPad(x2, y2)], ends = Number(at[0]) + Number(at[1]);
     if (ends) {
+      // How long it is clear of the pad, and of the pours of its net: where a pour is laid over a thin piece that
+      // comes out of a pad, the current is in the pour from where the piece comes into it, and the piece is a
+      // neck only for what sticks out between the two. (An area over the 3 mm of thin track from a pin between
+      // close neighbours, where its copper stops short of the pin, used to change nothing.)
       const STEPS = 16;
       let free = 0;
-      for (let s = 0; s <= STEPS; s++) if (!onPad(x1 + ((x2 - x1) * s) / STEPS, y1 + ((y2 - y1) * s) / STEPS)) free++;
+      for (let s = 0; s <= STEPS; s++) {
+        const x = x1 + ((x2 - x1) * s) / STEPS, y = y1 + ((y2 - y1) * s) / STEPS;
+        if (!onPad(x, y) && !(pours.length && poured(n, x, y))) free++;
+      }
       const clear = (Math.hypot(x2 - x1, y2 - y1) * free) / (STEPS + 1);
       // Between two pads it cools at both ends, and nothing goes on from it.
       if (ends === 2) amps = Math.max(amps, neckAmps(width, clear, RISE, ozOf(n), 2));
@@ -166,9 +176,7 @@ export function netCopper(project: Project, net: string, items: CopperItem[]): N
     }
   }
 
-  const pours = board.zones.filter((z) => !z.keepout && z.net === net);
-  if (pours.length) {
-    const fills = zoneFills(project);
+  if (fills) {
     for (const z of pours) {
       const fill = fills.get(z.id) ?? [], pieces = new Map<number, number>();
       own.forEach((n, i) => {

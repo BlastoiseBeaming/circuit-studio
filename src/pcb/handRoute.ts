@@ -3,7 +3,7 @@
 // puts it there anyway, for whoever knows better. (The rule check reported such a track only
 // afterwards, among everything else it reports.)
 import type { CopperItem } from '../core/board';
-import { nearestOn, type Prim, primBBox, primGap } from '../core/shapes';
+import { nearestOn, nearestTo, type Prim, primBBox, primGap, primPointGap } from '../core/shapes';
 import type { CopperLayer } from '../core/types';
 
 /** Copper about to be put down: its shape, and the layers it is on (a via is on all of them). */
@@ -19,33 +19,6 @@ export interface InTheWay {
   /** Where it comes nearest to the new copper: the place to look at, which on a long track is not its middle. */
   x: number;
   y: number;
-}
-
-/**
- * The point of a track that is nearest to new copper, a via or a straight piece: where the two cross if they do,
- * else the nearest of the points that an end of the one has nearest on the other.
- */
-function nearestTo(of: Prim, to: Prim): [number, number] {
-  const [ax, ay, bx, by] = of.pts, p = to.pts;
-  if (p.length === 4) {
-    const rx = bx - ax, ry = by - ay, sx = p[2] - p[0], sy = p[3] - p[1], cross = rx * sy - ry * sx;
-    if (Math.abs(cross) > 1e-12) {
-      const t = ((p[0] - ax) * sy - (p[1] - ay) * sx) / cross, u = ((p[0] - ax) * ry - (p[1] - ay) * rx) / cross;
-      if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return [ax + t * rx, ay + t * ry];
-    }
-  }
-  let best: [number, number] = [ax, ay], least = Infinity;
-  const tried = (q: [number, number], x: number, y: number): void => {
-    const d = Math.hypot(q[0] - x, q[1] - y);
-    if (d < least) [best, least] = [q, d];
-  };
-  // The ends of the new copper against the track, and the ends of the track against the new copper.
-  for (let i = 0; i < p.length; i += 2) tried(nearestOn(of, p[i], p[i + 1]), p[i], p[i + 1]);
-  for (const [x, y] of [[ax, ay], [bx, by]] as const) {
-    const [qx, qy] = nearestOn(to, x, y);
-    tried([x, y], qx, qy);
-  }
-  return best;
 }
 
 /**
@@ -66,9 +39,24 @@ export function inTheWay(items: CopperItem[], net: string, copper: NewCopper[], 
     }
   }
   if (!worst) return null;
-  // A pad or a via is a small thing with a middle; a track may be long, and is named where it comes nearest.
-  const [x, y] = worst.item.kind === 'track' ? nearestTo(worst.item.prim, worst.by) : [worst.item.x, worst.item.y];
+  // Named where it comes nearest: a track may be long, and the middle of a large pad can be further off than a
+  // look at the place would take in, while its rim is what is in the way.
+  const [x, y] = worst.item.kind === 'track' ? nearestTo(worst.item.prim, worst.by) : rimTowards(worst.item.prim, worst.by);
   return { item: worst.item, gap: worst.gap, x, y };
+}
+
+/** The point on the rim of a pad or via that is nearest to new copper. */
+function rimTowards(of: Prim, to: Prim): [number, number] {
+  const mid = [0, 0];
+  for (let i = 0; i < of.pts.length; i += 2) [mid[0], mid[1]] = [mid[0] + (of.pts[i] * 2) / of.pts.length, mid[1] + (of.pts[i + 1] * 2) / of.pts.length];
+  // The point of the new copper's middle line that is nearest the middle of the pad, and from the pad's own
+  // middle line (its middle, or the outline it is rounded off from) out towards that by as much as it is rounded.
+  const [qx, qy] = nearestOn(to, mid[0], mid[1]);
+  // The new copper's middle line on the pad itself: there.
+  if (primPointGap(of, qx, qy) <= 0) return [qx, qy];
+  const [px, py] = nearestOn(of, qx, qy), far = Math.hypot(qx - px, qy - py);
+  const out = far > 0 ? Math.min(of.r, far) / far : 0;
+  return [px + (qx - px) * out, py + (qy - py) * out];
 }
 
 /** In words: how the new copper would stand to what is in its way. */

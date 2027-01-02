@@ -114,7 +114,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   changed the design another way would be invisible to it. The same holds for the tools of `copperTools.ts`
   (`change_copper`, `move_copper`, `place_vias`), which refuse a change only for what it brings: errors of the rule
   check that name a changed piece and were not there before (`newErrors`). A refusal names what is in the way where
-  it is nearest (`InTheWay.x`, `y`), not at the middle of a long track.
+  it is nearest (`InTheWay.x`, `y`), not at the middle of a long track, and a pad or via at its rim towards the
+  new copper. A warning a tool passes on carries its place (`withPlace` in `toolkit.ts`).
 - Room for copper that is not there yet (`src/pcb/room.ts`): where a via of a net fits near a point, on every layer at
   once (`viaRoomIn`, `viaSites`: the tests the rule check makes of finished copper, asked of a point), and whether a
   track gets away from the end of an open connection at all (`wayOut`, `whyOpen`: spread out over every place a track
@@ -147,7 +148,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   another net there unless told to (`usePlanes`), and the rule check warns of tracks that are there (`plane-cut`).
 - Current through copper: `src/core/ampacity.ts` says what a piece carries (a track by width, layer and the copper
   the board is ordered with, a via by the wall of its hole, a short piece that ends on a pad by the heat the pad
-  takes; a neck of several pieces counts as one, each piece adding its length over its width from the pad on), in
+  takes; a neck of several pieces counts as one, each piece adding its length over its width from the pad on, and
+  only for what lies on no pad and in no pour of its net on its layer: under an area the track is the area), in
   amperes, so that pieces side by side add up; `flow.ts` is the copper of one net and how much gets across
   it by all ways at once (`netCopper`, `carried`, which also names the narrow place); `terminalsOf` in `heat.ts` says
   which parts a net's current goes through and how much through each. A new kind of part that carries current is
@@ -155,7 +157,25 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
   one ounce for granted. What a person says about a pin (`SchComponent.pinUse`: `sense`, `power`) overrules what is
   worked out. `idlePads` (`heat.ts`) is the other side of it: the pads that carry none of their net's current for
   certain (a pin that measures, a resistor of 100 ohms and more, a test point, a converter's boot capacitor), which
-  the router joins by thin links.
+  the router joins by thin links. The check warns only from twice the rise that is aimed at (`LEEWAY`); what is
+  short of its stated current within that is `belowStated` (`thinCopper` with next to no leeway), which
+  `check_board` lists by itself. What is read of a design for all this (`read` in `heat.ts`) is remembered by the
+  project object: a changed project is a new object, so it is never stale.
+- A pin that measures a current (`sensePoints`, `sensing` in `heat.ts`): a pin of a chip that measures (by name, by
+  kind, or because somebody said so) on one side of a resistor of an ohm or less that stands in the way of a supply
+  with a stated current, where the chip has such a pin on the other side too, or the other side is ground. It
+  belongs at the resistor's own pad, by copper that shares nothing with the current's. How much is shared is
+  `senseJoints` in `src/core/sense.ts`: three ways of least resistance, from the pin to the pad, from the pin to a
+  part the current comes from, and from that part to the pad; the first and the last less the second are twice
+  what the two ways to the pad have in common (`spread` works the ways out: a track by what of it lies on no pad
+  and in no via, a via by its hole where the way changes layer in it, a pour for nothing but flagged, a track in a
+  pour only as far as it lies in it). The check warns from 2 % of the resistor on (`sense-point`, `SHARED`). Never
+  ask where the pin's own copper ends: see "A third trial" below for what that got wrong. The router
+  (`autoroute.ts`) leads such a pin to that pad and to nothing else (`kelvin`): its way keeps off all other copper
+  of the net but right at the pad, what is laid after it keeps off it and off the pin (`Route.sense`, `kept`,
+  `shy`), the copper of the current comes first whenever it is laid (the pin's track is taken out and laid again
+  round it), and a pin with no way of its own is joined like any other (`tapped`), which the check then says.
+  Both go by `sensing`: teach it, not each of them.
 - Current through a pour: in `netCopper` a piece of a pour is one place that carries anything. Whoever judges a
   current asks `withPourWidths(project, copper, amps)` (`flow.ts`) first, which takes each piece apart into its wide
   parts and the narrow places between them (`pourGraph` in `section.ts`: the piece cut into triangles with every
@@ -257,8 +277,8 @@ supplier parts search and an AI assistant. Vite + React 19 + TypeScript, no back
 
 ## Status (update this when a stage lands; it is what a resumed session reads first)
 
-Working and verified (unit tests + checked in the browser), as of 2027-01-01. `npm test`: 1527 passing,
-`npm run test:ui`: 43 passing.
+Working and verified (unit tests + checked in the browser), as of 2027-01-01. `npm test`: 1583 passing,
+`npm run test:ui`: 44 passing.
 - Core model, netlist + ERC, board sync, ratsnest, DRC with 0.5 um tolerance (`src/core`)
 - DRC also covers (2026-12-16): board against schematic (`boardDrift`: the board keeps its own copy of
   every connection, so a schematic edit used to leave a stale board that passed every check), hole to
@@ -299,7 +319,8 @@ Working and verified (unit tests + checked in the browser), as of 2027-01-01. `n
   and a wide track gets several vias where it changes layer (`viaCount.ts`). `seed` gives another order.
   Since 2026-12-30 it knows where a known current goes: see "The router, taught where the current goes" below.
   Since 2027-01-01 a pin that its own copper shut in is laid before that copper comes back: see "A router that
-  frees the pins it shut in itself" below.
+  frees the pins it shut in itself" below; and a pin that measures a current is led to the pad of its resistor,
+  which the board check holds it to (`sense-point`): see "A third trial, and what it led to" below.
 - Auto-layout (`src/pcb/autolayout.ts`): the RP2040 board (USB-C, regulator, flash, crystal, buttons,
   SWD header; 32 parts, 51 x 34 mm, two layers, clearance 0.15) comes out placed and fully routed in
   about 7 s in the browser. Two arrangements in three are complete (11 of 16; it was 4 before
@@ -1347,6 +1368,127 @@ A router that frees the pins it shut in itself (2027-01-01; the user: "Start the
   allowance (`routeBudget`) was fitted to three rounds of the big board and is as it was: most of it is now
   left over there.
 
+A third trial, and what it led to (2027-01-01; the user: "Start the third trial", then "Start the fixes"):
+- How: the same board and the same brief, the rig as it is in the repository, a third fresh assistant. 447 open
+  connections to none with one call to the router (25 s in the browser); 22 minutes and 178 calls in all (the
+  first: an hour and 106, the second: 41 minutes and 89), nothing closed by hand. The calls went into asking about
+  the copper of every net with a stated current, pair of pads by pair of pads. No error and no warning left; two
+  accepted, about capacitors too far from their converter, which only a moved part clears. Four of its points were
+  checked against the rig's record.
+- What got in its way, most important first, and what was done about each:
+  1. Pins that measure a current were joined to the nearest copper of their net, not at their resistor: with a
+     resistor of 10 milliohms the copper between is part of what is read. It laid two such lines again by hand and
+     left two. Now the check says so (`sense-point`: which pin, how many mm and milliohms of copper are measured
+     along with the resistor, how much too much that reads, and to lead the pin to the resistor's pad by a track
+     of its own), and the router lays such a pin that way: see Conventions.
+  2. There was no list of copper that is short of its current and yet passes the check: about 73 calls went into
+     asking pair by pair, which found three places good for 2.9 to 4.1 A of 5. Now `check_board` lists them
+     (`short_of_the_stated_current`, and `short_means`: no warnings, a board is ready with them).
+  3. An area laid over a thin track did not help until the track was cut short, and the area's answer gave no
+     sign of it. A piece of track out of a pad was a neck for all its length, pour or no pour: now only for what
+     lies in no pour of its net. And `add_copper_area` says what the net was short of before and what it is short
+     of now ("The same: this area changed nothing about it").
+  4. `copper_between`, asked about two supply pins of one chip, said the check does not count both among the
+     parts the current goes through. It now says which it is: not among them, two pins of one part that share its
+     current, a part that takes less than the net, or other copper; and where the check does warn about the net
+     but names copper that is not on this way, that it warns of another place.
+  5. The router said of three ground pads that they "have no via of their own" when two of them had one or two:
+     `short_of_ground_vias` now, with how many each has of how many it takes ("U1.5 (2 of 4)"; `groundLack`).
+  6. A warning can only be accepted or left open: nothing between, for what is left to the owner. Not done.
+  Small: a warning a tool passes on says where it is; a refusal names a pad or via at its rim towards the new
+  copper (it had named a point 1.3 mm off as nearest); `autoroute` and `auto_layout` give `tracks_added`, no
+  longer the number of routes as "connections routed" (475 beside 447 that were open); `tidy_labels` says how many
+  labels it moved and of which parts; `look_at_board` gives the picture alone with `lists: false`; `via_room` with
+  `moving` says of each place how `move_copper` gets the via there; the hot-loop warning says how near is near
+  enough (the two distances together, and that the check is content from 7 mm down).
+- The check of such pins, and what went wrong with it on the way. The first version asked where the pin's own
+  copper ends (the last piece the pin hangs on the rest by) and took the way of least resistance from there to the
+  pad for what is shared. That held on every board made up for it, and failed on what the router itself lays: a
+  track laid in steps shorter than it is wide touches itself two pieces on, so that no piece is one the pin hangs
+  by, and the last 0.3 mm of a pin's own track at the pad were taken for shared copper, 12 to 20 % at a pin that
+  was joined as it should be. The end of a wide track that stands out beside its pad, and the half millimetre
+  across a wide track to its middle line, were counted likewise. Every one of the warnings the new router's boards
+  still got was of the check's making. Hence the three ways of least resistance (Conventions), which ask nothing
+  about whose copper is whose: on copper without ways round it is exact, with ways round it is the most that can
+  be shared. A narrowing of the current's track is counted from either side and the mean taken; a pour is a
+  place that costs nothing and is said; a track lies in a pour only as far as it does (taken for the pour all
+  along, it cost the current nothing and halved what was shared).
+- The router, beyond what Conventions say: the pin's connection is known whichever pad the open connection names,
+  and what hangs together with the pin and carries none of the current goes along (a capacitor between the two
+  lines, a second chip that measures across the same resistor); it is laid at the ordinary width whatever the
+  net's; it asks twice for routes of other nets to be taken out of its way; it keeps out of the outline of a pour
+  of its net, copper or not; its vias stand clear of copper of its net on every layer (`noVia`); beside a pin
+  that is kept off, a wide track goes on narrower where a pad keeps it cool (`cap`); on a regulator's net such a
+  pin is none of its power parts, and a connection among power parts that turns out to be the pin's waits for
+  the turn of all the pads (`later`).
+- Built and taken out again: a stricter rule at the pad (the pin's track touching other copper only where that
+  lies on the pad, and beside the pad only with no other way). It was built while the check still counted the end
+  of a wide track beside its pad; with the check as it is, nothing it avoided is shared copper.
+- Found by measuring on the big board, where no made-up board shows it: the copper of the current ran over a pin
+  that was yet to be joined (the parts a current goes through do not include it); a via of the pin's track touched
+  copper of its net inside the board; kept off by its full width, a wide track found no way past a pin beside the
+  one it was after; the regulator's rules took an amplifier's input for a power pad and laid the wide track
+  through it; and the pin's track, taken out after the copper of the current, has to be asked for again by name
+  (`attempted`): on test boards the connection has another name by then and comes round by itself, on the big
+  board the usual order left a connection open after four rounds without that line and none after one with it.
+- Measured on a backup copy of the board of 267 parts routed from nothing, in ten orders (the usual one, `seed` 1
+  to 8, and the plane layers in use; before / now), every board judged by the check as it is now. Warnings about a
+  pin that measures: 50 / none (before, 4 to 7 of the board's ten such pins were joined to the copper of the current
+  some way off, each time). Connections open: none in any / none in eight and one in two (`seed` 1 and the plane
+  layers: see the limits). Work for all ten 498 000 / 717 000, in 19 / 23 rounds. Warnings about a current 7 / 14,
+  each about the power-ground pin of one of two converters with fewer vias than its current takes. Vias on solder
+  pads 39 / 48. No rule error in any. The usual order: none open after one round either way, work 19 900 / 23 100.
+  The finished boards by the same check: the owner's has 4 such warnings (2 % to 182 % too much), the first
+  trial's 4, the second's 4, the third's 3, two of those in pours.
+- The RP2040 board, 32 arrangements by work alone: the same tracks and vias arrangement for arrangement, with no
+  current stated (31 complete) and with 1 A on its two supplies (31). It has no such pin.
+- The check of these pins takes 35 to 55 ms on the big board (ten pins): two ways of least resistance a pin over the
+  copper of its net, which stop at the places that are asked about.
+- Checked: which pins, and what the check says, on boards made up for each case with figures worked out by hand
+  (`src/core/sense.test.ts`, 26 tests: the track of the current some way before the pad, under a fiftieth, a second
+  part the current comes from, a track that narrows, vias on one layer and through the board, copper inside the
+  board, pours and patches of pour, a pin that is not joined, a resistor with two pads on a side); the router on
+  made-up boards (`src/pcb/routeSense.test.ts`, 21 tests, a step-down converter with a measuring resistor behind
+  its bead and a four-layer board among them); the tools (`checkTools.test.ts`, `copperTools.test.ts`,
+  `areaTools.test.ts`, `boardTools.test.ts`, `keepBetter.test.ts`, `routeTools.test.ts`), the track under an area
+  (`pourCurrent.test.ts`), where a refusal points (`handRoute.test.ts`); and through the real MCP server and page
+  (`e2e/mcp.spec.ts`: a track that is short of its current is listed and not warned of; a pin led onto the track
+  of the current 7 mm before its resistor is said by `check_board` and in the panel, 57 % too much, and no longer
+  once it has a track of its own to the pad; the picture was looked at). Deliberate mistakes: of the first 107, 25
+  were not noticed. Most got tests (nothing had held a capacitor of the pin's right on the straight way of the
+  current, a small pad shared with what is laid after, a gap where the full width would lie on the pin, a via over
+  a track of the net inside the board, a converter with a measuring resistor behind it, a piece of the pin's
+  track inside a pour, which the check cannot see and a test now measures); six lines changed nothing and went;
+  and what was left concerned how the first version of the check found the pin's own copper, which was written
+  anew with its tests. In the end 123, all noticed (one only after a patch of pour that a track merely runs
+  through got its case) but five that are left in as they are. Three cost time only: what is read of a design
+  being read anew each time, the check going on past the places it was asked about, an area asking about a net
+  with no current stated. One is a cell beside copper that is kept off being open at a track's full width where
+  only a narrower one fits: no test board has such a cell out of reach of a pad that keeps a neck cool, where
+  alone it could show. And one is the pin's track not being asked for again by name once it was taken out, which
+  the big board shows and no test board does (above): that line was once taken out as changing nothing, the
+  tests passed, and the measurement brought it back.
+- Not checked: a fourth trial; the assistant inside the app; the user's open project (backup copies and the three
+  trial boards were read, never changed).
+- Limits. The tracks of these pins take room at the very chips whose ground pins want vias and ways out. On the
+  big board two orders in ten now leave one connection open where none did: a ground pin of a converter that the
+  pour joins only while three tracks are out; they come back the same way, and after six times the pin is left
+  (the to-and-fro that is a limit of the stage before, with more copper to bring it about). Routing again with
+  another `seed` closes it. And the warnings about too few vias at a converter's power-ground pin doubled.
+  Pins are found by what they are called or marked: a pin that measures and is called something else is
+  not seen until `set_pin_use` says so, and ground is not asked about (a resistor in the ground's way is measured
+  against ground by one pin). The ways are ways of least resistance, one each: where the current has two ways of
+  like resistance the share is said as if it all went the one, up to twice too much. Lengths are good to 0.05 mm
+  of track and to a hundredth of a track's length at the rim of a pour; what a pour drops is not worked out at
+  all, only said. A warning of this kind comes from 2 % of the resistor on, whatever the amplifier is for. The
+  check cannot see a pour that a track merely crosses (to it a pour is joined by what ends in it): a pin's track
+  through such a pour would pass, and the router keeps out of the outline for that reason. A resistor with
+  two pads on a side is taken at the pad nearer the pin, and the other pad of that side is the resistor too:
+  which of its pads are meant for measuring is not known. A pin with no way of its own is joined where it is nearest and said by the check;
+  nothing is moved to make room. The list of what is short of its current goes by the same parts as the check:
+  what the check cannot judge is not on it. Nothing between accepted and open; `copper_between` still counts a
+  piece of track whole wherever the way comes onto it; `get_board` and `get_design` are as long as they were.
+
 Done on 2026-12-15 (work queue agreed with the user):
 1. [x] Assistant can lay out a board (2026-12-15). `src/pcb/autoplace.ts` (placer; bypass capacitors
    are tied to the chip supply pin they serve, read from schematic proximity; connectors with a front
@@ -1379,10 +1521,11 @@ or a manufacturer's viewer, Digi-Key / Mouser keys.
 
 Known gaps / next:
 - Router and the assistant's hand-routing tools: what is not done is listed under "The rest of that list" and the
-  limits of "A trial by a fresh assistant", "A second trial" and "A router that frees the pins it shut in itself"
-  above
+  limits of "A trial by a fresh assistant", "A second trial", "A router that frees the pins it shut in itself" and
+  "A third trial" above
 - The current check and the router's trunks: their limits under "The current check", "The router, taught where
-  the current goes", "The current check, taught what a pour carries" and "The way back through ground" above;
+  the current goes", "The current check, taught what a pour carries", "The way back through ground" and, for the
+  pins that measure a current, "A third trial" above;
   what is left of the assistant's second list is named at the end of the first
 - Auto-layout does not place parts by heat, and knows nothing about noise and current paths outside switching regulators;
   differential pairs (USB D+/D-) are not matched; a via may land on a solder pad when there is no other way (DRC warns: `via-in-pad`)

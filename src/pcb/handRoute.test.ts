@@ -1,7 +1,7 @@
 // A track or via put down by hand, and the copper of other nets it may not come too close to.
 import { describe, expect, it } from 'vitest';
 import { produce } from 'immer';
-import { copperItems } from '../core/board';
+import { type CopperItem, copperItems } from '../core/board';
 import { newProject } from '../core/project';
 import { trackPrim, viaPrim } from '../core/shapes';
 import type { CopperLayer } from '../core/types';
@@ -48,10 +48,19 @@ describe('copper put down by hand', () => {
     const aslant = inTheWay(items, 'A', [track(9.3, 4, 11.3, 6)], 0.2)!;
     expect(aslant.item.id).toBe('b');
     expect([aslant.x, aslant.y]).toEqual([10, 5]);
-    // A track that passes a via slantwise: the via's middle, which is all there is of it.
+    // A track that passes over a via slantwise: where its middle line comes nearest the via's middle, which is on the via.
     const slant = inTheWay(items, 'A', [track(19, 4.4, 21, 5.2)], 0.2)!;
     expect(slant.item.id).toBe('d');
-    expect([slant.x, slant.y]).toEqual([20, 5]);
+    expect(slant.x).toBeCloseTo(19 + 2 * (2.48 / 4.64), 9);
+    expect(slant.y).toBeCloseTo(4.4 + 0.8 * (2.48 / 4.64), 9);
+    // A via beside a large pad: the pad's rim where it is nearest, not its middle, which is 2.4 mm off.
+    const big: CopperItem = { ...items.find((i) => i.id === 'd')!, id: 'p', key: 'p', kind: 'pad', label: 'U1.9', net: 'B', x: 30, y: 5, prim: { pts: [28, 3, 32, 3, 32, 7, 28, 7], r: 0 }, bbox: { x1: 28, y1: 3, x2: 32, y2: 7 } };
+    const rim = inTheWay([big], 'A', [via(32.4, 6)], 0.2)!;
+    expect(rim.item.id).toBe('p');
+    expect([rim.x, rim.y]).toEqual([32, 6]);
+    // And a via on that pad: where it stands.
+    const on = inTheWay([big], 'A', [via(31, 4)], 0.2)!;
+    expect([on.x, on.y]).toEqual([31, 4]);
   });
 
   it('is stopped where it would pass nearer than the clearance, and says how near', () => {
